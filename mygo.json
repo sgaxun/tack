@@ -1,0 +1,12 @@
+{
+  "name": "IMLock",
+  "identifier": "dev.sgaxun.imlock",
+  "version": "0.1.0",
+  "out": "build",
+  "macos": {
+    "minimumSystemVersion": "14.0",
+    "infoPlist": {
+      "LSUIElement": true
+    }
+  }
+}
