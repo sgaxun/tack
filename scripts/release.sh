@@ -86,18 +86,15 @@ check >/dev/null || { check; exit 1; }
 say "打包并签名（${IDENTITY}）…"
 go tool mygo build -sign "$IDENTITY"
 
-say "提交公证（${NOTARY_PROFILE}），通常 1–5 分钟…"
-xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+say "提交公证（${NOTARY_PROFILE}）…"
+out="$(xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" 2>&1)"
+printf '%s\n' "$out" | tail -4
+id="$(printf '%s\n' "$out" | awk -F': ' '/id: /{print $2; exit}' | tr -d ' ')"
+[ -n "$id" ] || { echo "提交没有返回 id"; exit 1; }
 
-say "把公证票据钉进 App 和 dmg…"
-xcrun stapler staple "$APP"
-xcrun stapler staple "$DMG"
-
-say "验证："
-xcrun stapler validate "$APP"
-xcrun stapler validate "$DMG"
-spctl -a -vvv -t exec "$APP"
-spctl -a -t open --context context:primary-signature -vv "$DMG"
+# Ask for the status instead of holding one long request: a dropped
+# connection then leaves nothing unwatched.
+./scripts/notarize-wait.sh "$id"
 
 say ""
 say "可以分发了：$DMG"
