@@ -33,7 +33,7 @@ csr() {
 	mkdir -p "$DIR"
 	chmod 700 "$DIR"
 	if [ -f "$CSR" ] && [ -f "$KEY" ]; then
-		echo "已存在，直接上传：$CSR"
+		echo "已存在，直接上传：${CSR}"
 		return 0
 	fi
 	openssl req -new -newkey rsa:2048 -nodes \
@@ -41,8 +41,8 @@ csr() {
 		-subj "/CN=Tack Developer ID/O=Tack/C=CN" 2>/dev/null
 	chmod 600 "$KEY"
 	echo "已生成："
-	echo "  私钥（留在这台机器，别外传）：$KEY"
-	echo "  上传给 Apple 的 CSR：$CSR"
+	echo "  私钥（留在这台机器，别外传）：${KEY}"
+	echo "  上传给 Apple 的 CSR：${CSR}"
 }
 
 import_cert() {
@@ -51,9 +51,12 @@ import_cert() {
 	[ -f "$cer" ] || { echo "找不到 $cer"; exit 2; }
 	[ -f "$KEY" ] || { echo "先运行 $0 csr 生成密钥"; exit 2; }
 
-	local pem
-	pem="$(mktemp)"
-	p12="$(mktemp)"
+	# security import decides the format by the file's extension: a temp
+	# file without .p12 fails with "Unknown format in import".
+	local tmpdir pem p12
+	tmpdir="$(mktemp -d)"
+	pem="$tmpdir/cert.pem"
+	p12="$tmpdir/id.p12"
 	if ! openssl x509 -inform DER -in "$cer" -out "$pem" 2>/dev/null; then
 		openssl x509 -in "$cer" -out "$pem"
 	fi
@@ -61,14 +64,14 @@ import_cert() {
 	# format of OpenSSL 3+ is "Unknown format in import".
 	if ! openssl pkcs12 -export -legacy -inkey "$KEY" -in "$pem" -out "$p12" -passout "pass:$P12PASS" 2>/dev/null; then
 		echo "生成 p12 失败：需要带 -legacy 的 openssl（3.x / 4.x）"
-		rm -f "$pem" "$p12"
+		rm -rf "$tmpdir"
 		exit 1
 	fi
 
 	# -T lets codesign use the key without asking every time.
 	security import "$p12" -k "$KEYCHAIN" -P "$P12PASS" \
 		-T /usr/bin/codesign -T /usr/bin/security -T /usr/bin/codesign_allocate >/dev/null
-	rm -f "$pem" "$p12"
+	rm -rf "$tmpdir"
 
 	echo "已导入。身份："
 	security find-identity -v -p codesigning | grep "Developer ID" || {
