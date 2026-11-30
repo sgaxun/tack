@@ -79,7 +79,7 @@ import_cert() {
 		exit 1
 	}
 	echo
-	echo "私钥已在钥匙串里，删除临时文件（$KEY）？"
+	echo "私钥已在钥匙串里，删除临时文件（${KEY}）？"
 	echo "  删了更安全，但如果证书要重装就得重新生成 CSR。"
 	echo "  rm '$KEY'"
 }

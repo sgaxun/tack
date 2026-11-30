@@ -83,10 +83,10 @@ fi
 
 check >/dev/null || { check; exit 1; }
 
-say "打包并签名（$IDENTITY）…"
+say "打包并签名（${IDENTITY}）…"
 go tool mygo build -sign "$IDENTITY"
 
-say "提交公证（$NOTARY_PROFILE），通常 1–5 分钟…"
+say "提交公证（${NOTARY_PROFILE}），通常 1–5 分钟…"
 xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
 
 say "把公证票据钉进 App 和 dmg…"
