@@ -139,13 +139,17 @@ IDENTITY="Developer ID Application: 你的名字 (TEAMID)" \
 NOTARY_PROFILE=你的凭据名 ./scripts/release.sh
 ```
 
-一次性准备：
+一次性准备（CSR 和导入都由脚本代劳）：
 
-1. developer.apple.com → Certificates, Identifiers & Profiles → Certificates → **+** →
-   Developer ID Application（选团队），上传 CSR（钥匙串访问 → 证书助理 → 从证书颁发机构请求证书），
-   下载 `.cer` 双击装进钥匙串。
-2. appleid.apple.com 生成 App 专用密码，然后
-   `xcrun notarytool store-credentials tack-notary --apple-id <AppleID> --team-id 578A2MW824 --password <专用密码>`。
+```sh
+./scripts/signing-setup.sh csr          # 生成私钥 + CSR，打印要上传的文件
+# 到 developer.apple.com 上传 CSR，下载 .cer
+./scripts/signing-setup.sh import ~/Downloads/developerID_application.cer
+xcrun notarytool store-credentials tack-notary \
+  --apple-id <AppleID> --team-id 578A2MW824 --password <App 专用密码>
+```
+
+`signing-setup.sh status` 随时显示钥匙串里有没有 Developer ID 身份。
 
 
 ## 代码结构
