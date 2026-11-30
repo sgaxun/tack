@@ -9,30 +9,30 @@ import (
 )
 
 func TestTrayIcon(t *testing.T) {
-	data := trayIcon()
+	data := trayPNG
 	img, err := png.Decode(bytes.NewReader(data))
 	if err != nil {
 		t.Fatalf("decode tray icon: %v", err)
 	}
-	if b := img.Bounds(); b.Dx() != 32 || b.Dy() != 32 {
-		t.Errorf("tray icon is %dx%d, want 32x32", b.Dx(), b.Dy())
+	if b := img.Bounds(); b.Dx() != 64 || b.Dy() != 64 {
+		t.Errorf("tray icon is %dx%d, want 64x64", b.Dx(), b.Dy())
 	}
 	ink := 0
-	for y := 0; y < 32; y++ {
-		for x := 0; x < 32; x++ {
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
 			if _, _, _, a := img.At(x, y).RGBA(); a > 0x8000 {
 				ink++
 			}
 		}
 	}
-	if ink < 150 {
+	if ink < 400 {
 		t.Errorf("tray icon has %d opaque pixels, want a drawn lock", ink)
 	}
 }
 
 func TestConfigRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	t.Setenv("IMLOCK_CONFIG", path)
+	t.Setenv("TACK_CONFIG", path)
 
 	a := &app{}
 	a.load()
@@ -54,18 +54,5 @@ func TestConfigRoundTrip(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Errorf("config not written: %v", err)
-	}
-}
-
-func TestShortName(t *testing.T) {
-	for name, want := range map[string]string{
-		"微信输入法": "微信",
-		"豆包输入法": "豆包",
-		"ABC":   "ABC",
-		"":      "?",
-	} {
-		if got := shortName(name); got != want {
-			t.Errorf("shortName(%q) = %q, want %q", name, got, want)
-		}
 	}
 }

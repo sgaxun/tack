@@ -1,6 +1,6 @@
 {
-  "name": "IMLock",
-  "identifier": "dev.sgaxun.imlock",
+  "name": "Tack",
+  "identifier": "dev.sgaxun.tack",
   "version": "0.1.0",
   "out": "build",
   "macos": {

@@ -1,25 +1,27 @@
-// IMLock keeps one input source, whichever app is in front: a menu bar app
-// written with MyGo, the Go desktop framework. It has no window: the menu of
-// its icon in the menu bar is the whole interface.
+// Tack pins one input source, whichever app is in front: a menu bar app
+// written with MyGo, the Go desktop framework. It has no window, and the menu
+// bar shows only its icon: the menu of that icon is the whole interface.
 package main
 
 import (
-	"bytes"
+	_ "embed"
 	"encoding/json"
-	"image"
-	"image/color"
-	"image/png"
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
 
-	"imlock/internal/tis"
+	"tack/internal/tis"
 )
+
+// trayPNG is the menu bar icon, the same pin as the app icon, in black and
+// transparent so that macOS tints it for the menu bar.
+//
+//go:embed resources/tray.png
+var trayPNG []byte
 
 // config is what the app keeps between launches.
 type config struct {
@@ -44,20 +46,26 @@ type app struct {
 }
 
 func configPath() string {
-	if p := os.Getenv("IMLOCK_CONFIG"); p != "" {
+	if p := os.Getenv("TACK_CONFIG"); p != "" {
 		return p
 	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		dir = os.TempDir()
 	}
-	return filepath.Join(dir, "IMLock", "config.json")
+	return filepath.Join(dir, "Tack", "config.json")
 }
 
 func (a *app) load() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	data, err := os.ReadFile(configPath())
+	if err != nil {
+		// The app was called IMLock at first: keep its settings.
+		if dir, derr := os.UserConfigDir(); derr == nil && os.Getenv("TACK_CONFIG") == "" {
+			data, err = os.ReadFile(filepath.Join(dir, "IMLock", "config.json"))
+		}
+	}
 	if err != nil {
 		a.firstRun = true
 		return
@@ -133,16 +141,6 @@ func (a *app) name(id string) string {
 	return id
 }
 
-// shortName is the name for the menu bar, where every point counts:
-// 输入法 drops off the name of an input method, which the icon already says.
-func shortName(name string) string {
-	name = strings.TrimSuffix(name, "输入法")
-	if name == "" {
-		return "?"
-	}
-	return name
-}
-
 func (a *app) setLocked(locked bool) {
 	a.mu.Lock()
 	a.cfg.Locked = locked
@@ -205,7 +203,7 @@ func (a *app) buildMenu() {
 		&mygo.MenuItem{ID: "login", Label: "开机自动启动", Type: mygo.MenuItemCheckbox, Click: func(item *mygo.MenuItem, _ *mygo.Window) {
 			a.setLogin(item.Checked)
 		}},
-		&mygo.MenuItem{Label: "关于 IMLock", Click: func(*mygo.MenuItem, *mygo.Window) {
+		&mygo.MenuItem{Label: "关于 Tack", Click: func(*mygo.MenuItem, *mygo.Window) {
 			mygo.App.ShowAboutPanel(mygo.AboutPanelOptions{})
 		}},
 		&mygo.MenuItem{Role: mygo.RoleQuit},
@@ -225,11 +223,9 @@ func (a *app) update() {
 
 	if a.tray != nil {
 		if st.cfg.Locked {
-			a.tray.SetTitle("锁 " + shortName(lockedName))
-			a.tray.SetToolTip("IMLock 正在锁定：" + lockedName + "（当前：" + currentName + "）")
+			a.tray.SetToolTip("Tack 正在锁定：" + lockedName + "（当前：" + currentName + "）")
 		} else {
-			a.tray.SetTitle(shortName(currentName))
-			a.tray.SetToolTip("IMLock 未锁定，当前：" + currentName)
+			a.tray.SetToolTip("Tack 未锁定，当前：" + currentName)
 		}
 	}
 	if a.menu == nil {
@@ -291,7 +287,7 @@ func (a *app) loop() {
 		if err != nil {
 			continue
 		}
-		if os.Getenv("IMLOCK_DEBUG") == "1" {
+		if os.Getenv("TACK_DEBUG") == "1" {
 			log.Printf("tick current=%q locked=%v target=%q", current, locked, target)
 		}
 		if current != previous {
@@ -316,7 +312,7 @@ func (a *app) loop() {
 			}
 			nextTry = time.Now().Add(300 * time.Millisecond << misses)
 			awaiting = time.Time{}
-			if os.Getenv("IMLOCK_DEBUG") == "1" {
+			if os.Getenv("TACK_DEBUG") == "1" {
 				log.Printf("%s came back, trying again in %s", target, time.Until(nextTry).Round(time.Millisecond))
 			}
 		}
@@ -335,65 +331,10 @@ func (a *app) loop() {
 			continue
 		}
 		awaiting = time.Now()
-		if os.Getenv("IMLOCK_DEBUG") == "1" {
+		if os.Getenv("TACK_DEBUG") == "1" {
 			log.Printf("selected %q", target)
 		}
 	}
-}
-
-// trayIcon draws a lock, black on transparent: macOS tints a template icon
-// for the menu bar, light or dark.
-func trayIcon() []byte {
-	const size = 32
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	ink := color.NRGBA{A: 255}
-	set := func(x, y int) {
-		if x >= 0 && y >= 0 && x < size && y < size {
-			img.SetNRGBA(x, y, ink)
-		}
-	}
-	// The body: a rounded rectangle from y=15 to y=27.
-	for y := 15; y <= 27; y++ {
-		for x := 9; x <= 23; x++ {
-			const corner = 3
-			dx, dy := 0, 0
-			switch {
-			case x < 9+corner && y < 15+corner:
-				dx, dy = 9+corner-x, 15+corner-y
-			case x > 23-corner && y < 15+corner:
-				dx, dy = x-(23-corner), 15+corner-y
-			case x < 9+corner && y > 27-corner:
-				dx, dy = 9+corner-x, y-(27-corner)
-			case x > 23-corner && y > 27-corner:
-				dx, dy = x-(23-corner), y-(27-corner)
-			}
-			if dx*dx+dy*dy <= corner*corner {
-				set(x, y)
-			}
-		}
-	}
-	// The shackle: a ring around (16, 15).
-	for y := 6; y <= 15; y++ {
-		for x := 8; x <= 24; x++ {
-			dx, dy := float64(x-16), float64(y-15)
-			d := dx*dx + dy*dy
-			if d >= 5*5 && d <= 7*7 {
-				set(x, y)
-			}
-		}
-	}
-	// The keyhole.
-	for y := 19; y <= 24; y++ {
-		for x := 14; x <= 18; x++ {
-			dx, dy := float64(x-16), float64(y-21)
-			if dx*dx+dy*dy <= 2.2*2.2 {
-				img.SetNRGBA(x, y, color.NRGBA{})
-			}
-		}
-	}
-	var b bytes.Buffer
-	_ = png.Encode(&b, img)
-	return b.Bytes()
 }
 
 func main() {
@@ -410,9 +351,9 @@ func main() {
 		a.mu.Unlock()
 
 		tray, err := mygo.NewTray(mygo.TrayOptions{
-			Icon:           trayIcon(),
+			Icon:           trayPNG,
 			IconIsTemplate: true,
-			ToolTip:        "IMLock",
+			ToolTip:        "Tack",
 		})
 		if err != nil {
 			log.Println("tray:", err)
