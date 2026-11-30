@@ -112,6 +112,42 @@ go tool mygo build   # 打包，产物在 build/darwin-arm64/
 当前没有 Developer ID 证书，所以是 ad-hoc 签名：本机运行没问题，发给别人会被 Gatekeeper 拦，
 需要 `xattr -dr com.apple.quarantine Tack.app`，或者自己签名 / 公证。
 
+## 签名与分发
+
+想直接把 App 发给别人装，签名程度决定对方要费多大劲：
+
+| 方式 | 别人安装时 |
+| --- | --- |
+| ad-hoc 签名（当前默认） | Gatekeeper 拦截，要右键 →「打开」，或 `xattr -dr com.apple.quarantine Tack.app` |
+| **Developer ID + 公证**（推荐） | 双击打开、拖进「应用程序」，没有任何警告 |
+| App Store | 要开沙盒、建 App Store Connect 记录、过审核；这个工具没必要 |
+
+`mygo build` 在用真实身份签名时会自动加 `--options runtime`（hardened runtime）和 `--timestamp`，
+已实测这种签名下 App 仍能正常切换输入法（purego 调 Carbon 不受影响）。
+
+公证需要两样东西：一张 **Developer ID Application** 证书，和一份 notarytool 凭据。
+
+```sh
+./scripts/release.sh --check   # 检查缺什么，并打印补齐步骤
+./scripts/release.sh           # 构建 → 签名 → 公证 → staple → 验证
+```
+
+默认用本机账户里的团队 `578A2MW824`；换团队或证书名：
+
+```sh
+IDENTITY="Developer ID Application: 你的名字 (TEAMID)" \
+NOTARY_PROFILE=你的凭据名 ./scripts/release.sh
+```
+
+一次性准备：
+
+1. developer.apple.com → Certificates, Identifiers & Profiles → Certificates → **+** →
+   Developer ID Application（选团队），上传 CSR（钥匙串访问 → 证书助理 → 从证书颁发机构请求证书），
+   下载 `.cer` 双击装进钥匙串。
+2. appleid.apple.com 生成 App 专用密码，然后
+   `xcrun notarytool store-credentials tack-notary --apple-id <AppleID> --team-id 578A2MW824 --password <专用密码>`。
+
+
 ## 代码结构
 
 ```
