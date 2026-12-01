@@ -122,6 +122,9 @@ go tool mygo build   # 打包，产物在 build/darwin-arm64/
 | **Developer ID + 公证**（推荐） | 双击打开、拖进「应用程序」，没有任何警告 |
 | App Store | 要开沙盒、建 App Store Connect 记录、过审核；这个工具没必要 |
 
+0.1.0 的 `Tack.app` 和 `tack-0.1.0-arm64.dmg` 已经用 Developer ID 签名、公证并 staple：
+`spctl` 判为 `source=Notarized Developer ID`，对方下载后双击即可安装，没有警告。
+
 `mygo build` 在用真实身份签名时会自动加 `--options runtime`（hardened runtime）和 `--timestamp`，
 已实测这种签名下 App 仍能正常切换输入法（purego 调 Carbon 不受影响）。
 
