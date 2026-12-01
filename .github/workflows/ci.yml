@@ -12,7 +12,9 @@ permissions:
 jobs:
   build:
     name: Build and test (macOS)
-    runs-on: macos-14
+    # A newer macOS image is used on purpose: the MyGo CLI installs Xcode's
+    # command line tools at build time, which the older images already lock.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
 
