@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 
 PROFILE="${NOTARY_PROFILE:-tack-notary}"
 APP="build/darwin-arm64/Tack.app"
-DMG="$(ls build/darwin-arm64/*.dmg | head -1)"
+DMG="$(find build/darwin-arm64 -maxdepth 1 -name '*.dmg' -print -quit)"
 IDS=("$@")
 [ ${#IDS[@]} -gt 0 ] || { echo "用法：$0 <submission-id> [...]"; exit 2; }
 

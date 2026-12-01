@@ -15,8 +15,7 @@ cd "$(dirname "$0")/.."
 
 IDENTITY="${IDENTITY:-Developer ID Application: Gong Xun Hu (578A2MW824)}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-tack-notary}"
-VERSION="$(python3 -c 'import json;print(json.load(open("mygo.json"))["version"])')"
-APP="build/darwin-arm64/Tack.app"
+VERSION="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' mygo.json)"
 DMG="build/darwin-arm64/tack-${VERSION}-arm64.dmg"
 
 say() { printf '%s\n' "$*"; }
