@@ -30,7 +30,7 @@ jobs:
         run: go test ./...
 
       - name: MyGo CLI version
-        run: go tool -n mygo       - name: Build the app bundle      - name: Build the app bundle go tool mygo version
+        run: go tool -n mygo; go tool mygo version
 
       - name: Build the app bundle
         run: go tool mygo build -skip-dmg
