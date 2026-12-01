@@ -6,6 +6,7 @@ package main
 import (
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -23,10 +24,19 @@ import (
 //go:embed resources/tray.png
 var trayPNG []byte
 
+// trayStruckPNG is the same pin, switched off: the lock is paused, and the
+// icon in the menu bar says so before the menu is opened.
+//
+//go:embed resources/tray-struck.png
+var trayStruckPNG []byte
+
 // config is what the app keeps between launches.
 type config struct {
 	Locked   bool   `json:"locked"`
 	LockedID string `json:"lockedID"`
+	// Seen lists the input sources at the last refresh, so that a source the
+	// user installs shows up without relaunching.
+	Seen string `json:"seen,omitempty"`
 }
 
 // app is the state of the app: the configuration, the input sources the
@@ -43,6 +53,12 @@ type app struct {
 
 	tray *mygo.Tray
 	menu *mygo.Menu
+
+	// The state the menu was last drawn from, to skip redraws that change
+	// nothing: update runs on every input source change.
+	drawn     string
+	debug     bool
+	scheduled bool // a menu refresh is pending on the main thread
 }
 
 func configPath() string {
@@ -81,7 +97,12 @@ func (a *app) save() {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
-	_ = os.WriteFile(path, append(data, '\n'), 0o644)
+	// Write and rename: a crash while writing leaves the old file, not a
+	// config that loads empty and forgets the lock.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err == nil {
+		_ = os.Rename(tmp, path)
+	}
 }
 
 type state struct {
@@ -107,20 +128,32 @@ func (a *app) refresh() {
 		return
 	}
 	names := make(map[string]string, len(sources))
+	ids := make([]string, 0, len(sources))
 	for _, s := range sources {
 		names[s.ID] = s.Name
+		ids = append(ids, s.ID)
 	}
+	seen := fmt.Sprint(ids)
 	a.mu.Lock()
 	a.sources = sources
 	a.names = names
 	a.current = current
+	a.cfg.Seen = seen
 	if cerr != nil {
 		a.lastErr = "读取当前输入法失败：" + cerr.Error()
 	}
 	if a.cfg.LockedID == "" && current != "" {
 		a.cfg.LockedID = current
 	}
+	stale := a.cfg.LockedID != "" && names[a.cfg.LockedID] == ""
 	a.mu.Unlock()
+
+	// The source the user locked is gone (uninstalled, or disabled in System
+	// Settings): keep hunting for it would switch to an ID that no longer
+	// exists, so say so instead.
+	if stale {
+		a.fail("锁定的输入法已不在系统中：" + tis.Name(a.cfg.LockedID))
+	}
 }
 
 func (a *app) fail(msg string) {
@@ -146,6 +179,7 @@ func (a *app) setLocked(locked bool) {
 	a.cfg.Locked = locked
 	a.mu.Unlock()
 	a.save()
+	a.syncIcon()
 	a.update()
 }
 
@@ -159,6 +193,7 @@ func (a *app) setSource(id string) {
 	} else {
 		a.mu.Lock()
 		a.current = id
+		a.lastErr = ""
 		a.mu.Unlock()
 	}
 	a.update()
@@ -174,6 +209,22 @@ func (a *app) setLogin(open bool) {
 		}
 	}
 	a.update()
+}
+
+// syncIcon shows whether the lock is on: the pin as is when it is, the pin
+// crossed out when it is paused.
+func (a *app) syncIcon() {
+	if a.tray == nil {
+		return
+	}
+	a.mu.Lock()
+	locked := a.cfg.Locked
+	a.mu.Unlock()
+	icon := trayStruckPNG
+	if locked {
+		icon = trayPNG
+	}
+	_ = a.tray.SetIcon(icon, true)
 }
 
 // buildMenu makes the menu once: its items are updated in place from then on,
@@ -199,6 +250,10 @@ func (a *app) buildMenu() {
 		})
 	}
 	items = append(items,
+		&mygo.MenuItem{
+			Label: "刷新输入法列表",
+			Click: func(*mygo.MenuItem, *mygo.Window) { mygo.RunOnMain(a.reload) },
+		},
 		mygo.Separator(),
 		&mygo.MenuItem{ID: "login", Label: "开机自动启动", Type: mygo.MenuItemCheckbox, Click: func(item *mygo.MenuItem, _ *mygo.Window) {
 			a.setLogin(item.Checked)
@@ -212,7 +267,47 @@ func (a *app) buildMenu() {
 	if a.tray != nil {
 		a.tray.SetMenu(a.menu)
 	}
+	a.syncIcon()
 	a.update()
+}
+
+// reload reads the input sources again, after the user installed one, and
+// redraws the menu with them.
+func (a *app) reload() {
+	a.refresh()
+	a.buildMenu()
+}
+
+// scheduleReload checks, off the ticker's thread, whether the input sources
+// changed in the system; a menu redraw on every tick would make the icon
+// flicker. It runs at most once a second.
+func (a *app) scheduleReload() {
+	a.mu.Lock()
+	if a.scheduled {
+		a.mu.Unlock()
+		return
+	}
+	a.scheduled = true
+	a.mu.Unlock()
+	time.AfterFunc(time.Second, func() {
+		a.mu.Lock()
+		a.scheduled = false
+		before := a.cfg.Seen
+		a.mu.Unlock()
+		mygo.RunOnMain(func() {
+			sources, err := tis.Keyboard()
+			if err != nil {
+				return
+			}
+			ids := make([]string, 0, len(sources))
+			for _, s := range sources {
+				ids = append(ids, s.ID)
+			}
+			if fmt.Sprint(ids) != before {
+				a.reload()
+			}
+		})
+	})
 }
 
 // update shows the state in the menu and in the menu bar.
@@ -220,6 +315,14 @@ func (a *app) update() {
 	st := a.state()
 	lockedName := a.name(st.cfg.LockedID)
 	currentName := a.name(st.current)
+
+	// Every edit of the menu is a round trip to AppKit; skip the ones that
+	// would set what is already set.
+	key := fmt.Sprintf("%v|%s|%s|%s|%v", st.cfg.Locked, st.cfg.LockedID, st.current, st.err, a.loginNow())
+	if key == a.drawn && a.menu != nil {
+		return
+	}
+	a.drawn = key
 
 	if a.tray != nil {
 		if st.cfg.Locked {
@@ -287,7 +390,7 @@ func (a *app) loop() {
 		if err != nil {
 			continue
 		}
-		if os.Getenv("TACK_DEBUG") == "1" {
+		if a.debug {
 			log.Printf("tick current=%q locked=%v target=%q", current, locked, target)
 		}
 		if current != previous {
@@ -296,11 +399,21 @@ func (a *app) loop() {
 			a.mu.Unlock()
 			mygo.RunOnMain(a.update)
 		}
+		a.scheduleReload()
 		if current == target {
 			misses, awaiting, nextTry = 0, time.Time{}, time.Time{}
 			continue
 		}
 		if !locked || target == "" {
+			continue
+		}
+		// A source that is no longer installed (uninstalled, or disabled in
+		// System Settings) cannot be selected: retrying it every 120ms would
+		// only log and fail, so the menu says so instead (see refresh).
+		a.mu.Lock()
+		installed := a.names[target] != ""
+		a.mu.Unlock()
+		if !installed {
 			continue
 		}
 		if !awaiting.IsZero() {
@@ -312,7 +425,7 @@ func (a *app) loop() {
 			}
 			nextTry = time.Now().Add(300 * time.Millisecond << misses)
 			awaiting = time.Time{}
-			if os.Getenv("TACK_DEBUG") == "1" {
+			if a.debug {
 				log.Printf("%s came back, trying again in %s", target, time.Until(nextTry).Round(time.Millisecond))
 			}
 		}
@@ -324,6 +437,7 @@ func (a *app) loop() {
 		if selErr == nil {
 			a.mu.Lock()
 			a.current = target
+			a.lastErr = ""
 			a.mu.Unlock()
 		}
 		if selErr != nil {
@@ -331,26 +445,27 @@ func (a *app) loop() {
 			continue
 		}
 		awaiting = time.Now()
-		if os.Getenv("TACK_DEBUG") == "1" {
+		if a.debug {
 			log.Printf("selected %q", target)
 		}
 	}
 }
 
 func main() {
-	a := &app{}
+	a := &app{debug: os.Getenv("TACK_DEBUG") == "1"}
 	a.load()
-	a.refresh()
 
 	mygo.App.WhenReady(func() {
 		// No Dock icon, no menu bar of its own: the icon in the menu bar is
 		// the whole app.
 		mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+		a.refresh()
 		a.mu.Lock()
 		a.login = mygo.App.OpenAtLogin()
 		a.mu.Unlock()
 
 		tray, err := mygo.NewTray(mygo.TrayOptions{
+			ID:             "main",
 			Icon:           trayPNG,
 			IconIsTemplate: true,
 			ToolTip:        "Tack",

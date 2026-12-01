@@ -292,4 +292,16 @@ func main() {
 	t := newCanvas(64 * 8)
 	t.stamp(-10, color.NRGBA{0, 0, 0, 255}, 1.55, 1.10, 0.690)
 	write("resources/tray.png", downsample(&t.img, 8))
+
+	// The same pin when the lock is paused: crossed out, as a lock that is
+	// off is drawn.
+	s := newCanvas(64 * 8)
+	s.stamp(-10, color.NRGBA{0, 0, 0, 255}, 1.55, 1.10, 0.690)
+	// A diagonal cut from the lower left to the upper right, with a gap
+	// around it so that the pin reads under it.
+	s.polygon([][2]float64{{0.12, 0.90}, {0.24, 0.98}, {0.90, 0.16}, {0.78, 0.08}},
+		color.NRGBA{255, 255, 255, 255})
+	s.polygon([][2]float64{{0.16, 0.88}, {0.24, 0.94}, {0.86, 0.18}, {0.78, 0.12}},
+		color.NRGBA{0, 0, 0, 255})
+	write("resources/tray-struck.png", downsample(&s.img, 8))
 }

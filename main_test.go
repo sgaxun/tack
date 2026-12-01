@@ -56,3 +56,14 @@ func TestConfigRoundTrip(t *testing.T) {
 		t.Errorf("config not written: %v", err)
 	}
 }
+
+func TestConfigPathUsesApplicationSupport(t *testing.T) {
+	t.Setenv("TACK_CONFIG", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	got := configPath()
+	want := filepath.Join(home, "Library", "Application Support", "Tack", "config.json")
+	if got != want {
+		t.Errorf("configPath() = %q, want %q", got, want)
+	}
+}
