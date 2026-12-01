@@ -9,7 +9,6 @@ each app silently restoring the one it remembers.
 Written entirely in Go with [MyGo](https://mygo.run) — no Objective-C, no Swift, no cgo, no
 webview. The menu bar shows a single pin and nothing else.
 
-[![CI](https://github.com/sgaxun/tack/actions/workflows/ci.yml/badge.svg)](https://github.com/sgaxun/tack/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black.svg)](#requirements)
 
@@ -130,7 +129,6 @@ cmd/icon/main.go           draws the app icon and the two menu bar icons
 cmd/tisctl/main.go         a small input source CLI, for debugging
 mygo.json                  name, identifier, version, LSUIElement
 scripts/                   signing, notarization, release
-.github/workflows/ci.yml   vet, test, build and sign a bundle on every push
 ```
 
 The configuration lives in `~/Library/Application Support/Tack/config.json`:
