@@ -1,40 +1,84 @@
-# Tack — 用 Go + MyGo 做的输入法锁定小工具
+# Tack
 
-一个 macOS 菜单栏 App：选定一个输入法后**钉住**它，切换到任何 App 都自动切回来，
-不再被每个 App 各自记住的输入法打乱。
+**Pin one input method. Stay in it, in every app.**
 
-参照 [InputLock](https://www.inputlock.app/)（$4.99 一次性买断）做的免费实现，
-全部是 Go 代码，菜单栏里只有一个图标，没有文字、没有窗口、没有 Dock 图标。
+Tack is a tiny macOS menu bar app that keeps your chosen input method locked. Switch apps,
+switch windows, paste from somewhere else — the input method you pinned stays put, instead of
+each app silently restoring the one it remembers.
 
-## 名字和图标
+Written entirely in Go with [MyGo](https://mygo.run) — no Objective-C, no Swift, no cgo, no
+webview. The menu bar shows a single pin and nothing else.
 
-**Tack** 就是英文的「图钉」：把输入法钉在一个地方，别让人动。选它有三个原因：
+[![CI](https://github.com/sgaxun/tack/actions/workflows/ci.yml/badge.svg)](https://github.com/sgaxun/tack/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black.svg)](#requirements)
 
-- 一眼能画出图形（图钉），图形在 18pt 的菜单栏里还认得出；
-- 短，一个音节，和菜单里的中文不冲突；
-- 动词 tack 本身就有「（用图钉）固定」的意思。
+---
 
-最早叫 `IMLock`，是 IME + Lock 的缩写——直白但很糙：缩写念不出声，
-而且「IM」在大多数人脑子里是「即时通讯」，不查代码根本猜不到这是输入法工具。
+## The problem
 
-图标就是那枚图钉：App 图标是靛紫渐变圆角方块上的白色图钉；
-菜单栏图标是同一枚图钉的黑色剪影（template image），macOS 会按菜单栏明暗自动反色。
-两者由同一个 `cmd/icon` 生成器画出来，所以永远是同一个形状：
+macOS remembers an input method **per app**, so the moment you move around you get a mix of
+ABC, Pinyin and whatever else each app last used. For people who type Chinese (or Japanese,
+Korean, Vietnamese) all day, that means correcting the input method dozens of times a day.
 
-```sh
-go run ./cmd/icon    # 重新生成 resources/icon.png 与 resources/tray.png
+Tack pins one source and puts it back whenever the system changes it.
+
+| | |
+| --- | --- |
+| ![App icon](resources/icon.png) | A pushpin: *tack* means to pin something in place. |
+
+## Install
+
+Download `tack-<version>-arm64.dmg` from the [latest release](https://github.com/sgaxun/tack/releases),
+open it, drag **Tack** into *Applications*, and launch it. The app is signed with a Developer ID
+certificate and notarized by Apple, so it opens without Gatekeeper warnings.
+
+Then click the pin in the menu bar and tick **锁定输入法** (Lock input method).
+
+Requires macOS 14 or later, Apple Silicon. To build it yourself, see [Development](#development).
+
+> The UI is in Simplified Chinese. Pull requests for a localized menu are welcome.
+
+## How it works
+
+macOS keeps one system-wide answer to "which input source is selected", and every app that
+comes to the front restores the one it remembers. There is no public "lock" API, so Tack polls
+that answer and puts it back:
+
+```
+every 120 ms, on the main thread:
+    current = TISCopyCurrentKeyboardInputSource()
+    if locked and current != lockedID:
+        TISSelectInputSource(lockedID)
 ```
 
-## 功能
+Details that matter, all learned the hard way:
 
-- **只有图标**：菜单栏里不显示任何文字，鼠标悬停才出现提示（当前/锁定的输入法）。
-- **锁定输入法**：勾选后每 120ms 检查一次，不是锁定的那个就切回去。
-- **菜单里换输入法**：菜单直接列出所有可选的键盘布局与输入法，点一下即切换并设为锁定目标。
-- **开机自动启动**：菜单里勾选，走系统登录项。
-- **不写系统偏好**：不改 `com.apple.HIToolbox` 之类的全局设置，退出即恢复原生行为。
-- **极轻**：无窗口、无 webview、无 cgo；空闲 CPU ≈0.1%，实际内存 ≈22MB（`phys_footprint`）。
+- **Carbon's Text Input Sources API, through `purego`.** No cgo and no Accessibility permission
+  is needed. `internal/tis` binds `TISCreateInputSourceList`, `TISGetInputSourceProperty` and
+  `TISSelectInputSource` by `dlopen`-ing the Carbon framework.
+- **`kTISProperty…` are variables, not functions.** They hold a `CFStringRef`; you must `dlsym`
+  the address and dereference it. Creating a new `CFString` with the same text returns NULL for
+  some of these properties.
+- **TIS belongs to the main thread.** Polling in a goroutine and calling TIS there is an instant
+  `SIGABRT`; Tack reads the state on the main thread through `mygo.RunOnMain`.
+- **Apps that fight back.** A few apps re-apply their own source right after the switch. Tack
+  detects a switch that did not hold and backs off — 300 ms, doubling to 4.8 s — instead of
+  hammering the system every tick.
+- **No system preferences are touched.** Tack does not write `com.apple.HIToolbox`. Quit it and
+  macOS behaves exactly as before; uninstalling leaves nothing behind.
 
-菜单长这样：
+## Features
+
+- **Lock** any keyboard layout or input method, from the menu.
+- **Switch** sources from the same menu — picking one makes it the lock target.
+- **Icon only** in the menu bar; the pin is crossed out while the lock is paused. Hover for the
+  current source.
+- **Live list**: install a new input method and the menu picks it up, or click *刷新输入法列表*.
+- **Launch at login**, from the menu.
+- **Light**: no windows, no webview, no cgo. Idle CPU ≈ 0.1 %, memory ≈ 22 MB (`phys_footprint`).
+
+### The menu
 
 ```
 当前：微信输入法
@@ -45,135 +89,110 @@ go run ./cmd/icon    # 重新生成 resources/icon.png 与 resources/tray.png
   ✓ 微信输入法
     ABC
     豆包输入法
+  刷新输入法列表
 ────────────
   开机自动启动
   关于 Tack
   退出
 ```
 
-## 原理
+## Requirements
 
-macOS 会**按 App 记住输入法**，所以「锁定」不能只设置一次，
-必须在每次前台 App 变化后把当前输入法拉回来。
+- macOS 14 or later (Apple Silicon; an Intel build needs `mygo build -platform darwin/amd64`)
+- To build: Go 1.27+ — MyGo needs nothing else, no Xcode, no Bun
 
-```
-每 120ms:
-    current = TISCopyCurrentKeyboardInputSource()
-    if 锁定 && current != 锁定目标:
-        TISSelectInputSource(目标)
-```
-
-- 用 [`purego`](https://github.com/ebitengine/purego) 直接 `dlopen` Carbon 框架，调用
-  `TISCreateInputSourceList` / `TISGetInputSourceProperty` / `TISSelectInputSource`，
-  所以 **不需要 cgo，也不需要辅助功能（Accessibility）权限**。
-- `kTISProperty…` 是「存放 CFStringRef 的全局变量」，必须 `dlsym` 读出指针本身
-  （现造一个 CFString 去查部分属性会返回 NULL），`internal/tis` 里处理了这点。
-- TIS 属于主线程：后台 goroutine 里检测到不一致后，用 `mygo.RunOnMain` 回主线程再切，
-  否则会 SIGABRT。轮询本身也在主线程读，避免读到旧的上下文。
-- 顽固的 App 会在切完后立刻把自己的输入法写回去，所以「切完没生效」时按 600ms → 1.2s →
-  2.4s → 4.8s 退避重试，而不是每个 tick 硬刚。
-
-## 实测
-
-用一个小探针 App（每 250ms 打印自己看到的输入法）在本机（macOS 27.2.1，Apple Silicon）验证：
-
-| 场景 | 结果 |
-| --- | --- |
-| 锁定 ABC，前台 App 为微信输入法 | <200ms 切成 ABC 并保持 |
-| 锁定微信输入法，前台 App 为 ABC | 切成微信输入法并保持 |
-| 外部（命令行）强行切走 | 被切回锁定值 |
-| 关闭锁定后强行切换 | 不干预 |
-| 空闲 CPU / 内存 | ≈0.1% / ≈22MB（phys_footprint） |
-
-## 已知限制
-
-- **锁定期间快捷键切输入法会被立刻切回**——这是「锁」的本意。想切语言请先在菜单里换锁定目标，
-  或先取消勾选「锁定输入法」。
-- 极少数会**强制**自己输入法的 App 可能在我们切换后又写回去，表现为偶尔闪一下；
-  退避机制会把重试间隔拉长到 4.8s，不会高频抖动。
-- 锁的是「当前输入法」，不区分 App；没有做 InputSourcePro 那种「按 App / 按网站」的规则。
-- macOS 的「安全键盘输入」（secure event input，如密码框）期间系统会拦输入法切换，属于系统行为。
-
-## 开发与构建
-
-需要 Go 1.27+（MyGo 0.10 的要求），不需要 Bun，也不需要 Xcode。
+## Development
 
 ```sh
-go tool mygo dev     # 开发，改 .go 自动重启
-go test ./...        # 单元测试（图标、配置读写）
-go tool mygo build   # 打包，产物在 build/darwin-arm64/
+go tool mygo dev      # run with live reload
+go test ./...         # unit tests: icon, config, path resolution
+go build ./...        # compile everything, including the tools
+go tool mygo build    # package Tack.app and a dmg into build/darwin-arm64/
 ```
 
-产物：
-
-- `build/darwin-arm64/Tack.app`（约 6.6MB，ad-hoc 签名，可直接双击运行）
-- `build/darwin-arm64/tack-0.1.0-arm64.dmg`
-
-当前没有 Developer ID 证书，所以是 ad-hoc 签名：本机运行没问题，发给别人会被 Gatekeeper 拦，
-需要 `xattr -dr com.apple.quarantine Tack.app`，或者自己签名 / 公证。
-
-## 签名与分发
-
-想直接把 App 发给别人装，签名程度决定对方要费多大劲：
-
-| 方式 | 别人安装时 |
-| --- | --- |
-| ad-hoc 签名（当前默认） | Gatekeeper 拦截，要右键 →「打开」，或 `xattr -dr com.apple.quarantine Tack.app` |
-| **Developer ID + 公证**（推荐） | 双击打开、拖进「应用程序」，没有任何警告 |
-| App Store | 要开沙盒、建 App Store Connect 记录、过审核；这个工具没必要 |
-
-0.1.0 的 `Tack.app` 和 `tack-0.1.0-arm64.dmg` 已经用 Developer ID 签名、公证并 staple：
-`spctl` 判为 `source=Notarized Developer ID`，对方下载后双击即可安装，没有警告。
-
-`mygo build` 在用真实身份签名时会自动加 `--options runtime`（hardened runtime）和 `--timestamp`，
-已实测这种签名下 App 仍能正常切换输入法（purego 调 Carbon 不受影响）。
-
-公证需要两样东西：一张 **Developer ID Application** 证书，和一份 notarytool 凭据。
+Handy tools:
 
 ```sh
-./scripts/release.sh --check   # 检查缺什么，并打印补齐步骤
-./scripts/release.sh           # 构建 → 签名 → 公证 → staple → 验证
+go run ./cmd/icon      # regenerate resources/icon.png, tray.png and tray-struck.png
+go run ./cmd/tisctl    # list input sources, marking the current one
+go run ./cmd/tisctl com.apple.keylayout.ABC   # select one, for debugging
 ```
 
-默认用本机账户里的团队 `578A2MW824`；换团队或证书名：
+Runtime knobs: `TACK_CONFIG` points the app at another config file, `TACK_DEBUG=1` logs every
+poll tick.
 
-```sh
-IDENTITY="Developer ID Application: 你的名字 (TEAMID)" \
-NOTARY_PROFILE=你的凭据名 ./scripts/release.sh
-```
-
-一次性准备（CSR 和导入都由脚本代劳）：
-
-```sh
-./scripts/signing-setup.sh csr          # 生成私钥 + CSR，打印要上传的文件
-# 到 developer.apple.com 上传 CSR，下载 .cer
-./scripts/signing-setup.sh import ~/Downloads/developerID_application.cer
-xcrun notarytool store-credentials tack-notary \
-  --apple-id <AppleID> --team-id 578A2MW824 --password <App 专用密码>
-```
-
-`signing-setup.sh status` 随时显示钥匙串里有没有 Developer ID 身份。
-
-
-## 代码结构
+### Project layout
 
 ```
-main.go                 应用状态、菜单、轮询与退避
-internal/tis/tis.go     Carbon TIS 的 purego 封装：列出 / 读取 / 切换输入法
-cmd/icon/main.go        画 App 图标和菜单栏图标
-main_test.go            图标、配置的测试
-mygo.json               名称、标识、版本、LSUIElement
+main.go                    state, menu, polling and back-off
+internal/tis/tis.go        purego bindings for Carbon's TIS API
+cmd/icon/main.go           draws the app icon and the two menu bar icons
+cmd/tisctl/main.go         a small input source CLI, for debugging
+mygo.json                  name, identifier, version, LSUIElement
+scripts/                   signing, notarization, release
+.github/workflows/ci.yml   vet, test, build and sign a bundle on every push
 ```
 
-配置写在 `~/Library/Application Support/Tack/config.json`：
+The configuration lives in `~/Library/Application Support/Tack/config.json`:
 
 ```json
-{ "locked": true, "lockedID": "com.tencent.inputmethod.wetype.pinyin" }
+{
+  "locked": true,
+  "lockedID": "com.tencent.inputmethod.wetype.pinyin"
+}
 ```
 
-（旧版 IMLock 的配置会自动沿用。）`TACK_CONFIG` 可以指向别的文件；`TACK_DEBUG=1` 会打印每个
-tick 的当前输入法。
+It is written atomically (write, then rename), so an interrupted save leaves the previous
+configuration intact rather than an empty one.
+
+## Signing and distribution
+
+| How it is signed | What someone else sees |
+| --- | --- |
+| ad hoc (`mygo build` without an identity) | Gatekeeper blocks it; right-click → Open, or clear the quarantine flag |
+| **Developer ID + notarization** | Double-click, drag to Applications, no warnings |
+
+`mygo build` adds `--options runtime` (hardened runtime) and a timestamp when given a real
+identity; the app was tested under the hardened runtime and keeps switching input sources.
+
+Releases are made with:
+
+```sh
+./scripts/release.sh --check   # what is missing on this Mac, and how to add it
+./scripts/release.sh           # build → sign → notarize → staple → verify
+```
+
+One-time setup — a **Developer ID Application** certificate and a notarytool keychain profile:
+
+```sh
+./scripts/signing-setup.sh csr                            # private key + CSR
+# upload the CSR at developer.apple.com, download the .cer
+./scripts/signing-setup.sh import ~/Downloads/developerID_application.cer
+xcrun notarytool store-credentials tack-notary \
+  --apple-id <Apple ID> --team-id <TEAM ID> --password <app-specific password>
+```
+
+`scripts/signing-setup.sh status` shows the code signing identities in the keychain.
+`scripts/release.sh` polls the notary service instead of holding one long request, so a dropped
+connection does not abandon a submission.
+
+## Limitations
+
+- While the lock is on, switching the input method with a system shortcut is undone within a
+  fraction of a second. That is the point of a lock; change the target in the menu first, or
+  untick it.
+- A handful of apps insist on their own source and may flicker; the back-off keeps it from
+  becoming a fight.
+- The lock is global. Per-app rules (like InputSourcePro) are not implemented.
+- During secure keyboard input (password fields) macOS blocks source switching; Tack cannot
+  override that.
+
+## Credits
+
+Inspired by [InputLock](https://www.inputlock.app/), which does the same thing as a paid app.
+The back-off idea and the focus-switch analysis come from reading how
+[InputSourcePro](https://github.com/runjuu/inputsourcepro) approaches source switching.
 
 ## License
 
-MIT
+[MIT](LICENSE) © 2026 Gong Xun Hu

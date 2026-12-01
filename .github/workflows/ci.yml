@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (macOS)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        # purego hands C pointers to the runtime on purpose; that check does
+        # not apply here.
+        run: go vet -unsafeptr=false ./...
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build the app bundle
+        run: go tool mygo build -skip-dmg
+
+      - name: Check the signature, ad hoc in CI
+        run: codesign --verify --deep --strict build/darwin-arm64/Tack.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tack.app
+          path: build/darwin-arm64/Tack.app
+          if-no-files-found: error
+
+  lint:
+    name: Shell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        uses: ludeeus/action-shellcheck@master
+        with:
+          scandir: ./scripts
