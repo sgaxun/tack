@@ -1,209 +1,151 @@
 # Tack
 
-**Pin one input method. Navigate with right-click gestures. Everywhere on macOS.**
+**Pin one input method. Navigate with mouse gestures & window switcher. Everywhere on macOS.**
 
-Tack is a tiny macOS menu bar app that keeps your chosen input method locked and adds customizable global right-click & scroll-wheel mouse gestures with a translucent trail and center-screen HUD.
+一款轻量级 macOS 菜单栏工具：锁定常用输入法、提供全局右键/滚轮手势、接管外接鼠标按键与独立滚轮方向/速度，并内置高效的应用与窗口切换面板。
 
-Written in Go and Swift with [MyGo](https://mygo.run) (`v1.0.0-beta.9`) — no cgo, no webview, no Electron. The menu bar shows a single pin and nothing else.
+基于 Go 与 Swift（[MyGo](https://mygo.run) `v1.0.0-beta.9`）构建 —— 无 cgo、无 WebView、无 Electron，菜单栏仅保留一枚图钉图标。
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black.svg)](#requirements)
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black.svg)](#系统要求)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-orange.svg)](#系统要求)
 
 ---
 
-## The problem
-
-macOS remembers an input method **per app**, so the moment you move around you get a mix of
-ABC, Pinyin and whatever else each app last used. For people who type Chinese (or Japanese,
-Korean, Vietnamese) all day, that means correcting the input method dozens of times a day.
-
-Tack pins one source and puts it back whenever the system changes it.
-
 | | |
 | --- | --- |
-| ![App icon](resources/icon.png) | A pushpin: *tack* means to pin something in place. |
+| <img src="resources/icon.png" alt="Tack icon" width="72" /> | **Tack** 意为“图钉”—— 把输入法稳稳钉在原地，同时让鼠标手势与窗口切换顺手直达。 |
 
-## Install
+---
 
-Download `tack-<version>-arm64.dmg` from the [latest release](https://github.com/sgaxun/tack/releases),
-open it, drag **Tack** into *Applications*, and launch it. The app is signed with a Developer ID
-certificate and notarized by Apple, so it opens without Gatekeeper warnings.
+## 核心特性
 
-Then click the pin in the menu bar and tick **锁定输入法** (Lock input method).
+### 1. 输入法锁定
+- **零侵入锁定**：通过 `purego` 直接调用 Carbon TIS API（`TISCreateInputSourceList` / `TISGetInputSourceProperty` / `TISSelectInputSource`）在主线程轮询与恢复，**不修改 `com.apple.HIToolbox` 等系统偏好**，退出或卸载后系统恢复原样。
+- **智能退避机制**：面对少数会在切换后立即抢回自身输入法的应用，自动触发指数退避（300 ms 起步，最高 4.8 s），避免高频对抗。
+- **菜单栏快速控制**：支持一键暂停/恢复锁定、直接切换目标输入法、自动同步新安装的输入法列表；暂停时菜单栏图标显示为带斜线的图钉。
 
-Requires macOS 14 or later, Apple Silicon. To build it yourself, see [Development](#development).
+### 2. 全局右键与滚轮手势
+- **8 方向轨迹 + 滚轮组合**：支持绘制 1–4 段的 8 方向轨迹（`↑ ↓ ← → ↖ ↗ ↙ ↘`），以及按住右键滚动滚轮（`⇅↑` / `⇅↓`）；未达到拖拽阈值时，系统原生右键菜单不受任何影响。
+- **透明轨迹与屏幕底部 HUD**：支持跨显示器与全屏应用实时绘制半透明手势轨迹，并在屏幕底部展示动作预览 HUD；设置页内附带动态方向预览与轨迹录制画板。
+- **随时取消**：手势过程中按 `Esc` 或停顿超时即可取消，避免误触发。
+- **丰富的动作类型**：
+  - **键盘快捷键**：内置快捷键录制器自定义任意组合键。
+  - **原生系统动作**：支持退出当前应用（绕过“按住 ⌘Q 退出”确认）、隐藏应用、隐藏其他应用、最小化窗口、最大化/填充屏幕、切换全屏、切换到上一个应用、调度中心（Mission Control）、锁定屏幕、桌面左/右切换、媒体播放/暂停、静音等。
+  - **打开应用 / 网址 / 命令**：启动指定 App、打开 URL 或执行 Shell 命令。
+- **分应用规则与黑名单**：支持针对特定应用覆盖全局手势，或在菜单栏与设置页中一键禁用指定应用的手势，并支持配置 JSON 导入/导出。
 
-> The UI is in Simplified Chinese. Pull requests for a localized menu are welcome.
+### 3. 鼠标按键自定义与罗技 HID++ 2.0 接管
+- **通用鼠标按键映射**：支持自定义滚轮中键、前侧键、后侧键，均可绑定为快捷键、系统动作或应用/命令。
+- **罗技 HID++ 2.0 接管**：自动识别并接管支持的罗技鼠标（如 MX Anywhere 3S 等）顶部的**模式切换键**，将其同样纳入自定义动作体系，无需安装庞大的官方驱动套件。
 
-## How it works
+### 4. 独立鼠标滚轮反转与调速
+- **鼠板分离**：仅对外接鼠标滚轮生效，**完全不影响触控板的“自然滚动”方向与手势**。
+- **多档滚轮速度**：提供 `0.5×`、`1.0×`、`1.5×`、`2.0×`、`3.0×` 滚轮倍率调节，适配不同外接鼠标手感。
 
-macOS keeps one system-wide answer to "which input source is selected", and every app that
-comes to the front restores the one it remembers. There is no public "lock" API, so Tack polls
-that answer and puts it back:
+### 5. 应用与窗口切换面板
+- **高效平铺切换**：展示置顶固定应用与当前运行中应用，支持直接点击切换。
+- **固定置顶与排序**：右键点击应用卡片即可固定/取消固定，并支持拖拽排序；未运行的固定应用点击即可快速启动。
+- **键盘直达与快捷退出**：置顶应用自动分配 `1–9` 数字快捷键直达，`Esc` 关闭面板，悬停卡片提供一键退出应用按钮。
+- **多窗口悬停缩略图预览**：当同一应用存在多个窗口时，卡片显示窗口数量角标，鼠标悬停可展开各窗口的实时缩略图并点击直达目标窗口。
 
-```
-every 120 ms, on the main thread:
-    current = TISCopyCurrentKeyboardInputSource()
-    if locked and current != lockedID:
-        TISSelectInputSource(lockedID)
-```
+### 6. 在线自动更新
+- 内置基于 **GitHub Releases** 的在线检查与自动更新机制，下载更新包后自动校验开发者签名与 Apple 公证状态，安全可靠。
 
-Details that matter, all learned the hard way:
+---
 
-- **Carbon's Text Input Sources API, through `purego`.** No cgo and no Accessibility permission
-  is needed. `internal/tis` binds `TISCreateInputSourceList`, `TISGetInputSourceProperty` and
-  `TISSelectInputSource` by `dlopen`-ing the Carbon framework.
-- **`kTISProperty…` are variables, not functions.** They hold a `CFStringRef`; you must `dlsym`
-  the address and dereference it. Creating a new `CFString` with the same text returns NULL for
-  some of these properties.
-- **TIS belongs to the main thread.** Polling in a goroutine and calling TIS there is an instant
-  `SIGABRT`; Tack reads the state on the main thread through `mygo.RunOnMain`.
-- **Apps that fight back.** A few apps re-apply their own source right after the switch. Tack
-  detects a switch that did not hold and backs off — 300 ms, doubling to 4.8 s — instead of
-  hammering the system every tick.
-- **No system preferences are touched.** Tack does not write `com.apple.HIToolbox`. Quit it and
-  macOS behaves exactly as before; uninstalling leaves nothing behind.
+## 界面预览
 
-## Features
+### 应用与窗口切换面板
+![应用与窗口切换面板](docs/screenshots/window-switcher.png)
 
-### Input Method Pinning
-- **Lock** any keyboard layout or input method, from the menu.
-- **Switch** sources from the same menu — picking one makes it the lock target.
-- **Icon only** in the menu bar; the pin is crossed out while the lock is paused. Hover for the
-  current source.
-- **Live list**: install a new input method and the menu picks it up, or click *刷新输入法列表*.
+### 手势设置（轨迹录制与分应用规则）
+![手势设置](docs/screenshots/settings-gestures.png)
 
-### Global Right-Click & Wheel Gestures
-- **Right-click stroke & wheel gestures**: draw 8-direction strokes (`↑ ↓ ← → ↖ ↗ ↙ ↘`, 1–4 segments) or hold right-click and scroll up/down (`⇅↑` / `⇅↓`). Normal right-click menus stay untouched below the drag threshold.
-- **Translucent trail & center-screen HUD**: real-time stroke trail and action preview on any display or fullscreen app, plus animated directional previews in Settings.
-- **Cancel anytime**: press `Esc` or pause moving (configurable idle timeout) to cancel mid-gesture.
-- **3 action types**:
-  - **Keyboard shortcuts** (customizable via built-in shortcut recorder)
-  - **11 native macOS system actions** (Quit App bypassing "Hold ⌘Q", Hide App, Hide Others, Minimize Window, Maximize/Fill Screen, Toggle Fullscreen, Switch to Previous App, Mission Control, Lock Screen, Media Play/Pause, Mute)
-  - **Open App / URL / Shell command**
-- **Per-app rules & exclusions**: configure app-specific gesture overrides, or exclude apps from the menu bar or Settings (with app icons & JSON import/export).
-- **Accessibility permission**: only required when mouse gestures are enabled; Tack detects permission changes live without restarting.
+### 鼠标与滚轮设置（独立滚轮与罗技 HID++ 接管）
+![鼠标与滚轮设置](docs/screenshots/settings-mouse.png)
 
-### General
-- **Launch at login**, from the menu.
-- **Light**: menu bar resident (`LSUIElement`), Settings window created on demand.
+---
 
-### The menu
+## 安装
 
-```
-已锁定：微信输入法　当前：微信输入法
-────────────
-✓ 锁定输入法
-  锁定到 ▸
-────────────
-✓ 启用右键手势
-  在「Finder」中禁用手势
-  手势设置…
-────────────
-  开机自动启动
-  关于 Tack
-  退出
-```
+1. 前往 [GitHub Releases](https://github.com/sgaxun/tack/releases) 下载最新版本的 `tack-<version>-arm64.dmg`。
+2. 打开 `.dmg` 镜像，将 **Tack** 拖入 **应用程序（Applications）** 文件夹。
+3. 直接启动应用：安装包已使用 **Developer ID** 证书签名并通过 **Apple 公证（Notarized）**，可无 Gatekeeper 警告直接打开。
+4. 点击菜单栏图钉图标，即可勾选 **锁定输入法** 或进入 **手势设置…**。
 
-## Requirements
+### 系统要求
+- **macOS 14.0（Sonoma）及以上**
+- **Apple Silicon（arm64）**（Intel 机型需自行通过 `mygo build -platform darwin/amd64` 编译）
 
-- macOS 14 or later (Apple Silicon; an Intel build needs `mygo build -platform darwin/amd64`)
-- To build: Go 1.27+ — MyGo needs nothing else, no Xcode, no Bun
+---
 
-## Development
+## 权限说明
+
+Tack 按功能按需申请系统权限，不启用对应功能则无需授予：
+
+| 权限 | 触发场景与用途 | 是否必需 |
+| --- | --- | --- |
+| **辅助功能（Accessibility）** | 用于全局鼠标手势识别、按键自定义、滚轮反转/调速，以及向系统或应用发送快捷键与系统动作。**仅使用输入法锁定时无需此权限。** | 使用手势/鼠标/窗口切换时必需 |
+| **输入监控（Input Monitoring）** | 用于通过罗技 HID++ 2.0 协议监听并接管罗技鼠标的**模式切换键**。 | 仅使用罗技模式切换键自定义时需要 |
+| **屏幕录制（Screen Recording）** | 用于在应用与窗口切换面板中，悬停多窗口卡片时通过 ScreenCaptureKit 渲染窗口实时缩略图预览。 | 可选（未授权时仍可正常切换应用与窗口） |
+
+---
+
+## 开发与构建
+
+构建环境仅需 **Go 1.27+**（MyGo 会自动处理 Swift 原生模块编译与打包，无需额外配置 Xcode 工程或 Node/Bun）。
+
+### 常用开发命令
 
 ```sh
-go tool mygo dev      # run with live reload
-go test ./...         # unit tests: icon, config, path resolution
-go build ./...        # compile everything, including the tools
-go tool mygo build    # package Tack.app and a dmg into build/darwin-arm64/
+go tool mygo dev      # 启动热重载开发模式
+go test ./...         # 运行单元测试
+go build ./...        # 编译全部 Go 包与辅助工具
+go tool mygo build    # 打包 Tack.app 与 dmg 至 build/darwin-arm64/
 ```
 
-Handy tools:
+### 辅助调试工具
 
 ```sh
-go run ./cmd/icon      # regenerate resources/icon.png, tray.png and tray-struck.png
-go run ./cmd/tisctl    # list input sources, marking the current one
-go run ./cmd/tisctl com.apple.keylayout.ABC   # select one, for debugging
+go run ./cmd/icon                               # 重新生成应用图标与菜单栏图标
+go run ./cmd/tisctl                             # 列出当前所有输入法并标记当前激活项
+go run ./cmd/tisctl com.apple.keylayout.ABC     # 切换到指定输入法（用于调试）
 ```
 
-Runtime knobs: `TACK_CONFIG` points the app at another config file, `TACK_DEBUG=1` logs every
-poll tick.
+运行时环境变量：`TACK_CONFIG` 可指定自定义配置文件路径；`TACK_DEBUG=1` 可开启轮询调试日志。
 
-### Project layout
-
-```
-main.go                         state, menu, TIS polling and gesture dispatch
-settings.go                     native MyGo UI Settings window
-internal/tis/tis.go             purego bindings for Carbon's TIS API
-internal/gesture/               8-direction + angular recognizer, rules, import/export
-modules/gesture/                MyGo Swift native module (CGEventTap, HUD, AX, media)
-cmd/icon/main.go                draws the app icon and the two menu bar icons
-cmd/tisctl/main.go              a small input source CLI, for debugging
-mygo.json                       name, identifier, version, LSUIElement
-scripts/                        signing, notarization, release
-```
-
-The configuration lives in `~/Library/Application Support/Tack/config.json`:
-
-```json
-{
-  "locked": true,
-  "lockedID": "com.tencent.inputmethod.wetype.pinyin"
-}
-```
-
-It is written atomically (write, then rename), so an interrupted save leaves the previous
-configuration intact rather than an empty one.
-
-## Signing and distribution
-
-| How it is signed | What someone else sees |
-| --- | --- |
-| ad hoc (`mygo build` without an identity) | Gatekeeper blocks it; right-click → Open, or clear the quarantine flag |
-| **Developer ID + notarization** | Double-click, drag to Applications, no warnings |
-
-`mygo build` adds `--options runtime` (hardened runtime) and a timestamp when given a real
-identity; the app was tested under the hardened runtime and keeps switching input sources.
-
-Releases are made with:
+### 发布与签名构建
 
 ```sh
-./scripts/release.sh --check   # what is missing on this Mac, and how to add it
-./scripts/release.sh           # build → sign → notarize → staple → verify
+./scripts/release.sh --check   # 检查本机签名证书与公证凭据是否完备
+./scripts/release.sh           # 执行构建 → Developer ID 签名 → 公证 → 装订 → 校验
 ```
 
-One-time setup — a **Developer ID Application** certificate and a notarytool keychain profile:
+### 目录结构
 
-```sh
-./scripts/signing-setup.sh csr                            # private key + CSR
-# upload the CSR at developer.apple.com, download the .cer
-./scripts/signing-setup.sh import ~/Downloads/developerID_application.cer
-xcrun notarytool store-credentials tack-notary \
-  --apple-id <Apple ID> --team-id <TEAM ID> --password <app-specific password>
+```text
+main.go                         应用入口、菜单栏状态、TIS 轮询与事件分发
+settings.go                     MyGo 原生设置窗口
+internal/tis/                   Carbon TIS API 的 purego 封装
+internal/gesture/               8 方向手势识别器、规则匹配与类型定义
+modules/gesture/                MyGo Swift 原生模块（CGEventTap、HUD、HID++、窗口切换面板）
+cmd/icon/                       图标生成工具
+cmd/tisctl/                     输入法列表与切换调试 CLI
+resources/                      应用图标与菜单栏图标资源
+scripts/                        签名、公证与发布脚本
+docs/screenshots/               README 展示截图
 ```
 
-`scripts/signing-setup.sh status` shows the code signing identities in the keychain.
-`scripts/release.sh` polls the notary service instead of holding one long request, so a dropped
-connection does not abandon a submission.
+配置文件默认保存于 `~/Library/Application Support/Tack/config.json`，采用原子写入（先写临时文件再重命名），避免异常退出导致配置损坏。
 
-## Limitations
+---
 
-- While the lock is on, switching the input method with a system shortcut is undone within a
-  fraction of a second. That is the point of a lock; change the target in the menu first, or
-  untick it.
-- A handful of apps insist on their own source and may flicker; the back-off keeps it from
-  becoming a fight.
-- The lock is global. Per-app rules (like InputSourcePro) are not implemented.
-- During secure keyboard input (password fields) macOS blocks source switching; Tack cannot
-  override that.
+## 致谢
 
-## Credits
+- 输入法锁定思路受 [InputLock](https://www.inputlock.app/) 启发。
+- 退避策略与焦点切换分析参考了 [InputSourcePro](https://github.com/runjuu/inputsourcepro) 的实现思路。
 
-Inspired by [InputLock](https://www.inputlock.app/), which does the same thing as a paid app.
-The back-off idea and the focus-switch analysis come from reading how
-[InputSourcePro](https://github.com/runjuu/inputsourcepro) approaches source switching.
-
-## License
+## 开源协议
 
 [MIT](LICENSE) © 2026 Gong Xun Hu

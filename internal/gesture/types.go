@@ -45,6 +45,9 @@ const (
 	SystemLockScreen       = "lock_screen"
 	SystemMediaPlayPause   = "media_play_pause"
 	SystemMediaMute        = "media_mute"
+	SystemSpaceLeft        = "space_left"
+	SystemSpaceRight       = "space_right"
+	SystemWindowSwitcher   = "window_switcher"
 )
 
 // SystemActionOption pairs a stable system action ID with its display label.
@@ -65,6 +68,30 @@ var systemActionOptions = []SystemActionOption{
 	{ID: SystemLockScreen, Label: "锁定屏幕"},
 	{ID: SystemMediaPlayPause, Label: "媒体：播放 / 暂停"},
 	{ID: SystemMediaMute, Label: "媒体：静音切换"},
+	{ID: SystemSpaceLeft, Label: "桌面向左"},
+	{ID: SystemSpaceRight, Label: "桌面向右"},
+	{ID: SystemWindowSwitcher, Label: "窗口切换面板"},
+}
+
+// MouseButtonID identifies a customizable mouse button trigger.
+type MouseButtonID string
+
+const (
+	ButtonMiddle        MouseButtonID = "middle"
+	ButtonForward       MouseButtonID = "forward"
+	ButtonBack          MouseButtonID = "back"
+	ButtonLogiModeShift MouseButtonID = "logi_mode_shift"
+)
+
+// ButtonRule maps a mouse button trigger to a shortcut, system action, or command.
+type ButtonRule struct {
+	Button       MouseButtonID `json:"button"`
+	Enabled      bool          `json:"enabled"`
+	Name         string        `json:"name"`
+	Action       ActionType    `json:"action"`
+	Shortcut     string        `json:"shortcut,omitempty"`
+	SystemAction string        `json:"systemAction,omitempty"`
+	Command      string        `json:"command,omitempty"`
 }
 
 // TriggerType identifies how a gesture rule is triggered.
@@ -76,7 +103,7 @@ const (
 	TriggerWheelDown TriggerType = "wheel_down"
 )
 
-const currentConfigVersion = 2
+const currentConfigVersion = 3
 
 // Rule maps a direction sequence or wheel trigger to an action.
 type Rule struct {
@@ -99,33 +126,92 @@ type ExcludedApp struct {
 	Name     string `json:"name"`
 }
 
+// PinnedApp identifies an application pinned in the Window Switcher grid.
+type PinnedApp struct {
+	BundleID string `json:"bundleId"`
+	Name     string `json:"name"`
+}
+
 // Config holds all user-configurable gesture settings and rules.
 type Config struct {
-	ConfigVersion int           `json:"configVersion,omitempty"`
-	Enabled       bool          `json:"enabled"`
-	Threshold     float64       `json:"threshold"`
-	IdleCancelMs  int           `json:"idleCancelMs,omitempty"`
-	ShowTrail     bool          `json:"showTrail"`
-	ShowHUD       bool          `json:"showHUD"`
-	TrailColor    string        `json:"trailColor"`
-	TrailWidth    float64       `json:"trailWidth"`
-	Rules         []Rule        `json:"rules"`
-	Excluded      []ExcludedApp `json:"excluded"`
+	ConfigVersion  int           `json:"configVersion,omitempty"`
+	Enabled        bool          `json:"enabled"`
+	Threshold      float64       `json:"threshold"`
+	IdleCancelMs   int           `json:"idleCancelMs,omitempty"`
+	ShowTrail      bool          `json:"showTrail"`
+	ShowHUD        bool          `json:"showHUD"`
+	TrailColor     string        `json:"trailColor"`
+	TrailWidth     float64       `json:"trailWidth"`
+	Rules          []Rule        `json:"rules"`
+	ButtonsEnabled bool          `json:"buttonsEnabled"`
+	Buttons        []ButtonRule  `json:"buttons,omitempty"`
+	ReverseScroll  bool          `json:"reverseScroll,omitempty"`
+	ScrollSpeed    float64       `json:"scrollSpeed,omitempty"`
+	Excluded       []ExcludedApp `json:"excluded"`
+	PinnedApps     []PinnedApp   `json:"pinnedApps,omitempty"`
 }
 
 // DefaultConfig returns the default gesture configuration.
 func DefaultConfig() Config {
 	return Config{
-		ConfigVersion: currentConfigVersion,
-		Enabled:       true,
-		Threshold:     12,
-		IdleCancelMs:  1000,
-		ShowTrail:     true,
-		ShowHUD:       true,
-		TrailColor:    "#38BDF8",
-		TrailWidth:    3.5,
-		Rules:         DefaultRules(),
+		ConfigVersion:  currentConfigVersion,
+		Enabled:        true,
+		Threshold:      12,
+		IdleCancelMs:   1000,
+		ShowTrail:      true,
+		ShowHUD:        true,
+		TrailColor:     "#38BDF8",
+		TrailWidth:     3.5,
+		Rules:          DefaultRules(),
+		ButtonsEnabled: true,
+		Buttons:        DefaultButtonRules(),
+		ReverseScroll:  false,
+		ScrollSpeed:    1.0,
 	}
+}
+
+// DefaultButtonRules returns the 4 built-in mouse button rules.
+func DefaultButtonRules() []ButtonRule {
+	return []ButtonRule{
+		{
+			Button:   ButtonMiddle,
+			Enabled:  true,
+			Name:     "滚轮中键",
+			Action:   ActionShortcut,
+			Shortcut: "F8",
+		},
+		{
+			Button:       ButtonForward,
+			Enabled:      true,
+			Name:         "前侧键",
+			Action:       ActionSystem,
+			SystemAction: SystemSpaceLeft,
+		},
+		{
+			Button:       ButtonBack,
+			Enabled:      true,
+			Name:         "后侧键",
+			Action:       ActionSystem,
+			SystemAction: SystemSpaceRight,
+		},
+		{
+			Button:   ButtonLogiModeShift,
+			Enabled:  true,
+			Name:     "模式切换键（罗技）",
+			Action:   ActionShortcut,
+			Shortcut: "Control+Tab",
+		},
+	}
+}
+
+// FindButtonRule returns the first rule matching id in buttons.
+func FindButtonRule(buttons []ButtonRule, id MouseButtonID) (ButtonRule, bool) {
+	for _, b := range buttons {
+		if b.Button == id {
+			return b, true
+		}
+	}
+	return ButtonRule{}, false
 }
 
 // DefaultRules returns the 5 built-in macOS gesture rules.
@@ -197,6 +283,13 @@ func NormalizeConfig(c *Config) {
 	if c.TrailWidth <= 0 {
 		c.TrailWidth = def.TrailWidth
 	}
+	if c.ScrollSpeed <= 0 || math.IsNaN(c.ScrollSpeed) || math.IsInf(c.ScrollSpeed, 0) {
+		c.ScrollSpeed = 1.0
+	} else if c.ScrollSpeed < 0.5 {
+		c.ScrollSpeed = 0.5
+	} else if c.ScrollSpeed > 4.0 {
+		c.ScrollSpeed = 4.0
+	}
 	if c.ConfigVersion < 1 {
 		for i := range c.Rules {
 			r := &c.Rules[i]
@@ -211,6 +304,10 @@ func NormalizeConfig(c *Config) {
 		if c.IdleCancelMs == 0 {
 			c.IdleCancelMs = def.IdleCancelMs
 		}
+	}
+	if c.ConfigVersion < 3 && len(c.Buttons) == 0 {
+		c.Buttons = DefaultButtonRules()
+		c.ButtonsEnabled = true
 	}
 	if c.IdleCancelMs < 0 {
 		c.IdleCancelMs = 0
@@ -507,6 +604,11 @@ func ParseAccelerator(accel string) (key string, cmd, opt, ctrl, shift bool, ok 
 	}
 	if len(k) == 1 && k[0] >= 'a' && k[0] <= 'z' {
 		k = strings.ToUpper(k)
+	} else if len(k) >= 2 && len(k) <= 3 && (k[0] == 'f' || k[0] == 'F') {
+		switch strings.ToUpper(k) {
+		case "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12":
+			k = strings.ToUpper(k)
+		}
 	}
 	return k, cmd, opt, ctrl, shift, true
 }

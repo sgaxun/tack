@@ -4,12 +4,15 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 
 	"tack/internal/gesture"
 	"tack/internal/tis"
+	"tack/internal/updater"
 	gesturemod "tack/modules/gesture"
 )
 
@@ -33,14 +37,50 @@ var trayPNG []byte
 //go:embed resources/tray-struck.png
 var trayStruckPNG []byte
 
+//go:embed mygo.json
+var mygoManifest []byte
+
+var appVersion = parseAppVersion(mygoManifest)
+
+func parseAppVersion(data []byte) string {
+	var meta struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return "0.2.0"
+	}
+	v := strings.TrimSpace(meta.Version)
+	v = strings.TrimPrefix(v, "v")
+	v = strings.TrimPrefix(v, "V")
+	if v == "" {
+		return "0.2.0"
+	}
+	return v
+}
+
 // config is what the app keeps between launches.
 type config struct {
 	Locked   bool   `json:"locked"`
 	LockedID string `json:"lockedID"`
 	// Seen lists the input sources at the last refresh, so that a source the
 	// user installs shows up without relaunching.
-	Seen    string         `json:"seen,omitempty"`
-	Gesture gesture.Config `json:"gesture"`
+	Seen            string         `json:"seen,omitempty"`
+	Gesture         gesture.Config `json:"gesture"`
+	AutoCheckUpdate *bool          `json:"autoCheckUpdate,omitempty"`
+}
+
+func (c config) autoCheckUpdateEnabled() bool {
+	if c.AutoCheckUpdate == nil {
+		return true
+	}
+	return *c.AutoCheckUpdate
+}
+
+type updateState struct {
+	checking   bool
+	installing bool
+	status     string
+	release    *updater.ReleaseInfo
 }
 
 // app is the state of the app: the configuration, the input sources the
@@ -64,12 +104,21 @@ type app struct {
 	lastHUDLabel    string
 	lastHUDDetail   string
 	lastHUDMatched  bool
-	tapRunning      bool
-	trusted         bool
-	lastFrontApp    gesturemod.AppInfo
-	settingsWin     *mygo.Window
-	settingsTrusted *ui.Signal[bool]
-	settingsSync    func(gesture.Config)
+	tapRunning           bool
+	trusted              bool
+	inputTrusted         bool
+	logiStatus           string
+	lastFrontApp         gesturemod.AppInfo
+	settingsWin          *mygo.Window
+	settingsTrusted      *ui.Signal[bool]
+	settingsInputTrusted *ui.Signal[bool]
+	settingsLogiStatus   *ui.Signal[string]
+	settingsTabSig       *ui.Signal[int]
+	settingsSync         func(gesture.Config)
+	settingsUpdateSync   func(updateState)
+
+	updateMu    sync.Mutex
+	updateState updateState
 
 	// The state the menu was last drawn from, to skip redraws that change
 	// nothing: update runs on every input source change.
@@ -300,6 +349,17 @@ func (a *app) buildMenu() {
 			},
 		},
 		&mygo.MenuItem{
+			ID:     "input_perm",
+			Label:  "⚠ 需要输入监控权限（罗技模式键，点击开启）",
+			Hidden: true,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				if a.gestureSvc != nil {
+					a.gestureSvc.RequestInputMonitoring()
+					_ = a.gestureSvc.OpenInputMonitoringSettings()
+				}
+			},
+		},
+		&mygo.MenuItem{
 			ID:    "gesture_exclude_front",
 			Label: "在当前应用中禁用手势",
 			Type:  mygo.MenuItemCheckbox,
@@ -307,17 +367,24 @@ func (a *app) buildMenu() {
 				a.toggleExcludeFrontApp(item.Checked)
 			},
 		},
+		mygo.Separator(),
 		&mygo.MenuItem{
 			ID:    "gesture_settings",
-			Label: "手势设置…",
+			Label: "设置…",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				mygo.RunOnMain(a.openSettings)
 			},
 		},
-		mygo.Separator(),
 		&mygo.MenuItem{ID: "login", Label: "开机自动启动", Type: mygo.MenuItemCheckbox, Click: func(item *mygo.MenuItem, _ *mygo.Window) {
 			a.setLogin(item.Checked)
 		}},
+		&mygo.MenuItem{
+			ID:    "check_update",
+			Label: "检查更新…",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				mygo.RunOnMain(a.openSettingsForUpdate)
+			},
+		},
 		&mygo.MenuItem{Label: "关于 Tack", Click: func(*mygo.MenuItem, *mygo.Window) {
 			mygo.App.ShowAboutPanel(mygo.AboutPanelOptions{})
 		}},
@@ -380,12 +447,21 @@ func (a *app) update() {
 	// would set what is already set.
 	a.mu.Lock()
 	trusted := a.trusted
+	inputTrusted := a.inputTrusted
 	front := a.lastFrontApp
 	a.mu.Unlock()
+	a.updateMu.Lock()
+	updateVer := ""
+	if a.updateState.release != nil {
+		updateVer = a.updateState.release.Version
+	}
+	a.updateMu.Unlock()
+	logiRule, logiOK := gesture.FindButtonRule(st.cfg.Gesture.Buttons, gesture.ButtonLogiModeShift)
+	needInputPerm := st.cfg.Gesture.ButtonsEnabled && logiOK && logiRule.Enabled && !inputTrusted
 	frontExcluded := isBundleExcluded(st.cfg.Gesture.Excluded, front.BundleID)
-	key := fmt.Sprintf("%v|%s|%s|%s|%v|%v|%v|%s|%v",
+	key := fmt.Sprintf("%v|%s|%s|%s|%v|%v|%v|%v|%s|%v|%s",
 		st.cfg.Locked, st.cfg.LockedID, st.current, st.err, a.loginNow(),
-		st.cfg.Gesture.Enabled, trusted, front.BundleID, frontExcluded)
+		st.cfg.Gesture.Enabled, trusted, needInputPerm, front.BundleID, frontExcluded, updateVer)
 	if key == a.drawn && a.menu != nil {
 		return
 	}
@@ -428,6 +504,9 @@ func (a *app) update() {
 	if it := a.menu.ItemByID("gesture_perm"); it != nil {
 		it.SetVisible(!trusted)
 	}
+	if it := a.menu.ItemByID("input_perm"); it != nil {
+		it.SetVisible(needInputPerm)
+	}
 	if it := a.menu.ItemByID("gesture_exclude_front"); it != nil {
 		if front.BundleID == "" {
 			it.SetLabel("在当前应用中禁用手势")
@@ -441,6 +520,13 @@ func (a *app) update() {
 			it.SetLabel("在「" + name + "」中禁用手势")
 			it.SetEnabled(true)
 			it.SetChecked(frontExcluded)
+		}
+	}
+	if it := a.menu.ItemByID("check_update"); it != nil {
+		if updateVer != "" {
+			it.SetLabel("发现新版本 v" + updateVer + "…")
+		} else {
+			it.SetLabel("检查更新…")
 		}
 	}
 }
@@ -563,14 +649,35 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 			excluded = append(excluded, ex.BundleID)
 		}
 	}
+	midRule, midOK := gesture.FindButtonRule(cfg.Buttons, gesture.ButtonMiddle)
+	backRule, backOK := gesture.FindButtonRule(cfg.Buttons, gesture.ButtonBack)
+	fwdRule, fwdOK := gesture.FindButtonRule(cfg.Buttons, gesture.ButtonForward)
+	logiRule, logiOK := gesture.FindButtonRule(cfg.Buttons, gesture.ButtonLogiModeShift)
+	pinned := make([]gesturemod.AppInfo, 0, len(cfg.PinnedApps))
+	for _, p := range cfg.PinnedApps {
+		if p.BundleID != "" {
+			pinned = append(pinned, gesturemod.AppInfo{
+				BundleID: p.BundleID,
+				Name:     p.Name,
+			})
+		}
+	}
 	return gesturemod.NativeConfig{
-		Threshold:         cfg.Threshold,
-		IdleCancelMs:      cfg.IdleCancelMs,
-		ShowTrail:         cfg.ShowTrail,
-		ShowHUD:           cfg.ShowHUD,
-		TrailColor:        cfg.TrailColor,
-		TrailWidth:        cfg.TrailWidth,
-		ExcludedBundleIDs: excluded,
+		Threshold:           cfg.Threshold,
+		IdleCancelMs:        cfg.IdleCancelMs,
+		ShowTrail:           cfg.ShowTrail,
+		ShowHUD:             cfg.ShowHUD,
+		TrailColor:          cfg.TrailColor,
+		TrailWidth:          cfg.TrailWidth,
+		ExcludedBundleIDs:   excluded,
+		ButtonsEnabled:      cfg.ButtonsEnabled,
+		InterceptMiddle:     midOK && midRule.Enabled,
+		InterceptBack:       backOK && backRule.Enabled,
+		InterceptForward:    fwdOK && fwdRule.Enabled,
+		DivertLogiModeShift: logiOK && logiRule.Enabled,
+		ReverseScroll:       cfg.ReverseScroll,
+		ScrollSpeed:         cfg.ScrollSpeed,
+		PinnedApps:          pinned,
 	}
 }
 
@@ -587,6 +694,8 @@ func (a *app) initGesture() {
 	cfg := a.cfg.Gesture
 	trusted := svc.IsTrusted()
 	a.trusted = trusted
+	a.inputTrusted = svc.IsInputMonitoringTrusted()
+	a.logiStatus = svc.LogiDeviceStatus()
 	front := svc.FrontmostApp()
 	if front.BundleID != "" && front.BundleID != "dev.sgaxun.tack" {
 		a.lastFrontApp = front
@@ -594,7 +703,8 @@ func (a *app) initGesture() {
 	a.mu.Unlock()
 
 	svc.SetConfig(a.toNativeGestureConfig(cfg))
-	if cfg.Enabled && trusted {
+	needTap := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0)
+	if needTap && trusted {
 		if err := svc.Start(a.handleGestureEvent); err == nil {
 			a.mu.Lock()
 			a.tapRunning = true
@@ -608,7 +718,8 @@ func (a *app) initGesture() {
 func (a *app) syncGestureTap() {
 	a.mu.Lock()
 	svc := a.gestureSvc
-	enabled := a.cfg.Gesture.Enabled
+	cfg := a.cfg.Gesture
+	enabled := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0)
 	trusted := a.trusted
 	running := a.tapRunning
 	a.mu.Unlock()
@@ -704,11 +815,17 @@ func (a *app) pollGestureState() {
 		return
 	}
 	trusted := svc.IsTrusted()
+	inputTrusted := svc.IsInputMonitoringTrusted()
+	logiStatus := svc.LogiDeviceStatus()
 	front := svc.FrontmostApp()
 
 	a.mu.Lock()
 	prevTrusted := a.trusted
 	a.trusted = trusted
+	prevInputTrusted := a.inputTrusted
+	a.inputTrusted = inputTrusted
+	prevLogiStatus := a.logiStatus
+	a.logiStatus = logiStatus
 	prevFront := a.lastFrontApp
 	if front.BundleID != "" && front.BundleID != "dev.sgaxun.tack" {
 		a.lastFrontApp = front
@@ -716,6 +833,8 @@ func (a *app) pollGestureState() {
 	curFront := a.lastFrontApp
 	win := a.settingsWin
 	trustedSig := a.settingsTrusted
+	inputTrustedSig := a.settingsInputTrusted
+	logiStatusSig := a.settingsLogiStatus
 	a.mu.Unlock()
 
 	if trusted != prevTrusted {
@@ -726,7 +845,22 @@ func (a *app) pollGestureState() {
 			})
 		}
 	}
-	if trusted != prevTrusted || curFront.BundleID != prevFront.BundleID {
+	if inputTrusted != prevInputTrusted {
+		if inputTrusted {
+			svc.ReconnectLogiDevices()
+		}
+		if win != nil && inputTrustedSig != nil {
+			win.Update(func() {
+				inputTrustedSig.Set(inputTrusted)
+			})
+		}
+	}
+	if logiStatus != prevLogiStatus && win != nil && logiStatusSig != nil {
+		win.Update(func() {
+			logiStatusSig.Set(logiStatus)
+		})
+	}
+	if trusted != prevTrusted || inputTrusted != prevInputTrusted || curFront.BundleID != prevFront.BundleID {
 		mygo.RunOnMain(a.update)
 	}
 }
@@ -817,6 +951,48 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		}
 		a.executeGestureRule(rule, svc)
 
+	case "button_middle", "button_back", "button_forward", "button_logi_mode_shift":
+		var btnID gesture.MouseButtonID
+		switch ev.Kind {
+		case "button_middle":
+			btnID = gesture.ButtonMiddle
+		case "button_back":
+			btnID = gesture.ButtonBack
+		case "button_forward":
+			btnID = gesture.ButtonForward
+		case "button_logi_mode_shift":
+			btnID = gesture.ButtonLogiModeShift
+		}
+		a.mu.Lock()
+		cfg := a.cfg.Gesture
+		svc := a.gestureSvc
+		a.mu.Unlock()
+
+		if !cfg.ButtonsEnabled {
+			return
+		}
+		btnRule, ok := gesture.FindButtonRule(cfg.Buttons, btnID)
+		if !ok || !btnRule.Enabled {
+			return
+		}
+		if svc != nil && cfg.ShowHUD {
+			svc.FlashHUD(btnRule.Name, buttonActionSummary(btnRule), true)
+		}
+		a.executeGestureRule(gesture.Rule{
+			Name:         btnRule.Name,
+			Enabled:      btnRule.Enabled,
+			Action:       btnRule.Action,
+			Shortcut:     btnRule.Shortcut,
+			SystemAction: btnRule.SystemAction,
+			Command:      btnRule.Command,
+		}, svc)
+
+	case "switcher_pin_toggle", "switcher_pin_left", "switcher_pin_right", "switcher_pin_move":
+		a.updatePinnedApp(ev.Kind, ev.BundleID, ev.Extra)
+
+	case "switcher_open_settings":
+		mygo.RunOnMain(a.openSettings)
+
 	case "cancel":
 		a.gestureMu.Lock()
 		a.gesturePoints = nil
@@ -825,6 +1001,63 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		a.lastHUDMatched = false
 		a.gestureMu.Unlock()
 	}
+}
+
+func (a *app) updatePinnedApp(kind, bundleID, name string) {
+	if bundleID == "" {
+		return
+	}
+	a.mu.Lock()
+	cfg := a.cfg.Gesture
+	pinned := append([]gesture.PinnedApp(nil), cfg.PinnedApps...)
+	a.mu.Unlock()
+
+	idx := -1
+	for i, p := range pinned {
+		if p.BundleID == bundleID {
+			idx = i
+			break
+		}
+	}
+
+	switch kind {
+	case "switcher_pin_toggle":
+		if idx >= 0 {
+			pinned = append(pinned[:idx], pinned[idx+1:]...)
+		} else {
+			if name == "" {
+				name = bundleID
+			}
+			pinned = append(pinned, gesture.PinnedApp{BundleID: bundleID, Name: name})
+		}
+	case "switcher_pin_left":
+		if idx > 0 {
+			pinned[idx-1], pinned[idx] = pinned[idx], pinned[idx-1]
+		}
+	case "switcher_pin_right":
+		if idx >= 0 && idx+1 < len(pinned) {
+			pinned[idx+1], pinned[idx] = pinned[idx], pinned[idx+1]
+		}
+	case "switcher_pin_move":
+		if idx >= 0 {
+			if target, err := strconv.Atoi(name); err == nil {
+				if target < 0 {
+					target = 0
+				}
+				if target >= len(pinned) {
+					target = len(pinned) - 1
+				}
+				if target != idx {
+					item := pinned[idx]
+					pinned = append(pinned[:idx], pinned[idx+1:]...)
+					pinned = append(pinned[:target], append([]gesture.PinnedApp{item}, pinned[target:]...)...)
+				}
+			}
+		}
+	}
+
+	cfg.PinnedApps = pinned
+	a.applyGestureConfig(cfg)
 }
 
 func (a *app) executeGestureRule(rule gesture.Rule, svc gesturemod.Service) {
@@ -858,7 +1091,199 @@ func (a *app) executeGestureRule(rule gesture.Rule, svc gesturemod.Service) {
 	}
 }
 
+func (a *app) setAutoCheckUpdate(enabled bool) {
+	a.mu.Lock()
+	v := enabled
+	a.cfg.AutoCheckUpdate = &v
+	a.mu.Unlock()
+	a.save()
+}
+
+func (a *app) syncUpdateUI() {
+	a.updateMu.Lock()
+	st := a.updateState
+	a.updateMu.Unlock()
+
+	a.mu.Lock()
+	win := a.settingsWin
+	syncFn := a.settingsUpdateSync
+	a.mu.Unlock()
+
+	if win != nil && syncFn != nil {
+		win.Update(func() {
+			syncFn(st)
+		})
+	}
+	mygo.RunOnMain(a.update)
+}
+
+func (a *app) startUpdateCheck() {
+	a.updateMu.Lock()
+	if a.updateState.checking || a.updateState.installing {
+		a.updateMu.Unlock()
+		return
+	}
+	a.updateState.checking = true
+	a.updateState.status = "正在检查更新…"
+	a.updateMu.Unlock()
+	a.syncUpdateUI()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		res, err := updater.CheckLatest(ctx, updater.DefaultRepo, appVersion)
+		a.updateMu.Lock()
+		a.updateState.checking = false
+		if err != nil {
+			a.updateState.status = "检查更新失败：" + err.Error()
+		} else if res == nil || !res.Available || res.Release == nil {
+			a.updateState.release = nil
+			a.updateState.status = fmt.Sprintf("当前已是最新版本（v%s）", appVersion)
+		} else {
+			a.updateState.release = res.Release
+			a.updateState.status = fmt.Sprintf("发现新版本 v%s", res.Release.Version)
+		}
+		a.updateMu.Unlock()
+		a.syncUpdateUI()
+	}()
+}
+
+func (a *app) startUpdateInstall() {
+	a.updateMu.Lock()
+	if a.updateState.installing || a.updateState.checking || a.updateState.release == nil {
+		a.updateMu.Unlock()
+		return
+	}
+	rel := *a.updateState.release
+	a.updateState.installing = true
+	a.updateState.status = "正在下载 0%…"
+	a.updateMu.Unlock()
+	a.syncUpdateUI()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+		defer cancel()
+
+		lastPct := -1
+		var lastReport time.Time
+		staged, tmpDir, err := updater.DownloadAndStage(ctx, &rel, func(downloaded, total int64) {
+			var status string
+			if total > 0 {
+				if downloaded >= total {
+					status = "正在校验签名并安装…"
+				} else {
+					pct := int(downloaded * 100 / total)
+					if pct == lastPct && time.Since(lastReport) < 200*time.Millisecond {
+						return
+					}
+					lastPct = pct
+					lastReport = time.Now()
+					status = fmt.Sprintf("正在下载 %d%%…", pct)
+				}
+			} else {
+				if time.Since(lastReport) < 250*time.Millisecond && downloaded > 0 {
+					return
+				}
+				lastReport = time.Now()
+				status = "正在下载…"
+			}
+			a.updateMu.Lock()
+			changed := a.updateState.status != status
+			a.updateState.status = status
+			a.updateMu.Unlock()
+			if changed {
+				a.syncUpdateUI()
+			}
+		})
+		if err != nil {
+			a.updateMu.Lock()
+			a.updateState.installing = false
+			a.updateState.status = "更新失败：" + err.Error()
+			a.updateMu.Unlock()
+			a.syncUpdateUI()
+			return
+		}
+
+		a.updateMu.Lock()
+		a.updateState.status = "正在校验签名并安装…"
+		a.updateMu.Unlock()
+		a.syncUpdateUI()
+
+		if err := updater.LaunchReplaceAndRestart(staged, updater.TargetAppBundlePath(), tmpDir, os.Getpid()); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			a.updateMu.Lock()
+			a.updateState.installing = false
+			a.updateState.status = "启动安装程序失败：" + err.Error()
+			a.updateMu.Unlock()
+			a.syncUpdateUI()
+			return
+		}
+		mygo.App.Quit()
+	}()
+}
+
+func handleCLIArgs(args []string) {
+	for _, arg := range args {
+		switch arg {
+		case "--version":
+			fmt.Println(appVersion)
+			os.Exit(0)
+		case "--self-update-now":
+			runSelfUpdateNow()
+			os.Exit(0)
+		}
+	}
+}
+
+func runSelfUpdateNow() {
+	checkCtx, checkCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer checkCancel()
+
+	res, err := updater.CheckLatest(checkCtx, updater.DefaultRepo, appVersion)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "检查更新失败: %v\n", err)
+		os.Exit(1)
+	}
+	if res == nil || !res.Available || res.Release == nil {
+		fmt.Printf("当前已是最新版本 v%s\n", appVersion)
+		return
+	}
+
+	fmt.Printf("发现新版本 v%s，开始下载 %s…\n", res.Release.Version, res.Release.AssetName)
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer dlCancel()
+
+	lastPct := -1
+	staged, tmpDir, err := updater.DownloadAndStage(dlCtx, res.Release, func(downloaded, total int64) {
+		if total > 0 {
+			pct := int(downloaded * 100 / total)
+			if pct >= lastPct+10 || pct == 100 {
+				lastPct = pct
+				fmt.Printf("下载进度: %d%% (%d/%d bytes)\n", pct, downloaded, total)
+			}
+		} else if downloaded > 0 && lastPct < 0 {
+			lastPct = 0
+			fmt.Printf("正在下载 (%d bytes)…\n", downloaded)
+		}
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "下载或校验更新失败: %v\n", err)
+		os.Exit(1)
+	}
+
+	target := updater.TargetAppBundlePath()
+	fmt.Printf("正在安装更新到 %s 并重启…\n", target)
+	if err := updater.LaunchReplaceAndRestart(staged, target, tmpDir, os.Getpid()); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		fmt.Fprintf(os.Stderr, "启动安装程序失败: %v\n", err)
+		os.Exit(1)
+	}
+}
+
 func main() {
+	handleCLIArgs(os.Args[1:])
+
 	a := &app{debug: os.Getenv("TACK_DEBUG") == "1"}
 	a.load()
 
@@ -885,6 +1310,12 @@ func main() {
 		a.initGesture()
 		a.buildMenu()
 		go a.loop()
+
+		time.AfterFunc(5*time.Second, func() {
+			if a.state().cfg.autoCheckUpdateEnabled() {
+				a.startUpdateCheck()
+			}
+		})
 	})
 	// The app lives in the menu bar, with no window to keep it running.
 	mygo.App.OnWindowAllClosed(func() {})

@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import Foundation
+import IOKit.hid
 
 private let kTackSyntheticTag: Int64 = 0x5441434B // "TACK"
 
@@ -35,7 +36,15 @@ final class MacGestureService: Service, @unchecked Sendable {
         showHUD: true,
         trailColor: "#38BDF8",
         trailWidth: 3.0,
-        excludedBundleIDs: []
+        excludedBundleIDs: [],
+        buttonsEnabled: false,
+        interceptMiddle: false,
+        interceptBack: false,
+        interceptForward: false,
+        divertLogiModeShift: false,
+        reverseScroll: false,
+        scrollSpeed: 1.0,
+        pinnedApps: []
     )
     private var onEvent: (@Sendable (Event) -> Void)?
 
@@ -55,6 +64,8 @@ final class MacGestureService: Service, @unchecked Sendable {
     private var downFlags: CGEventFlags = []
     private var downClickState: Int64 = 1
     private var idleWorkItem: DispatchWorkItem?
+    private var swallowedOtherButtons = Set<Int64>()
+    private var logiController: LogiHIDPPController?
 
     private var currentActiveBundleID: String?
     private var previousActiveBundleID: String?
@@ -62,6 +73,8 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     @MainActor
     private lazy var overlay = OverlayController()
+
+    private let switcher = WindowSwitcherController()
 
     init() {
         let selfID = Bundle.main.bundleIdentifier
@@ -112,6 +125,63 @@ final class MacGestureService: Service, @unchecked Sendable {
         if !NSWorkspace.shared.open(url) {
             throw GestureServiceError.failedToOpenSettings
         }
+    }
+
+    func isInputMonitoringTrusted() -> Bool {
+        if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
+            return false
+        }
+        lock.lock()
+        let controller = logiController
+        lock.unlock()
+        if let controller, controller.hasPermissionDenied() {
+            return false
+        }
+        return true
+    }
+
+    func requestInputMonitoring() -> Bool {
+        IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+    }
+
+    func openInputMonitoringSettings() throws {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") else {
+            throw GestureServiceError.failedToOpenSettings
+        }
+        if !NSWorkspace.shared.open(url) {
+            throw GestureServiceError.failedToOpenSettings
+        }
+    }
+
+    func logiDeviceStatus() -> String {
+        lock.lock()
+        let controller = logiController
+        let divert = config.buttonsEnabled && config.divertLogiModeShift
+        lock.unlock()
+        if let controller {
+            return controller.statusString(divertEnabled: divert, inputMonitoringTrusted: isInputMonitoringTrusted())
+        }
+        return "未检测到罗技 HID++ 鼠标"
+    }
+
+    func reconnectLogiDevices() {
+        lock.lock()
+        let old = logiController
+        let currentCfg = config
+        let hasCallback = onEvent != nil
+        logiController = nil
+        lock.unlock()
+
+        old?.stop()
+        guard hasCallback else { return }
+
+        let controller = LogiHIDPPController(divert: currentCfg.buttonsEnabled && currentCfg.divertLogiModeShift) { [weak self] in
+            self?.handleLogiModeShift()
+        }
+        lock.lock()
+        self.logiController = controller
+        lock.unlock()
+        controller.start()
     }
 
     func frontmostApp() -> AppInfo {
@@ -179,10 +249,14 @@ final class MacGestureService: Service, @unchecked Sendable {
     func setConfig(cfg: NativeConfig) {
         lock.lock()
         config = cfg
+        let controller = logiController
         lock.unlock()
+
+        controller?.setDivert(cfg.buttonsEnabled && cfg.divertLogiModeShift)
 
         Task { @MainActor [weak self] in
             self?.overlay.applyConfig(cfg)
+            self?.switcher.updatePinnedApps(cfg.pinnedApps)
         }
     }
 
@@ -202,6 +276,8 @@ final class MacGestureService: Service, @unchecked Sendable {
             (1 << CGEventType.rightMouseDown.rawValue) |
             (1 << CGEventType.rightMouseDragged.rawValue) |
             (1 << CGEventType.rightMouseUp.rawValue) |
+            (1 << CGEventType.otherMouseDown.rawValue) |
+            (1 << CGEventType.otherMouseUp.rawValue) |
             (1 << CGEventType.scrollWheel.rawValue) |
             (1 << CGEventType.keyDown.rawValue)
 
@@ -235,7 +311,10 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         let ready = DispatchSemaphore(value: 0)
         let thread = Thread { [weak self] in
-            let rl = CFRunLoopGetCurrent()
+            guard let rl = CFRunLoopGetCurrent() else {
+                ready.signal()
+                return
+            }
             if let source {
                 CFRunLoopAddSource(rl, source, .commonModes)
             }
@@ -257,6 +336,14 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         thread.start()
         ready.wait()
+
+        let controller = LogiHIDPPController(divert: currentCfg.buttonsEnabled && currentCfg.divertLogiModeShift) { [weak self] in
+            self?.handleLogiModeShift()
+        }
+        lock.lock()
+        self.logiController = controller
+        lock.unlock()
+        controller.start()
     }
 
     func stop() {
@@ -265,10 +352,12 @@ final class MacGestureService: Service, @unchecked Sendable {
         let source = runLoopSource
         let rl = tapRunLoop
         let work = idleWorkItem
+        let controller = logiController
         eventTap = nil
         runLoopSource = nil
         tapRunLoop = nil
         tapThread = nil
+        logiController = nil
         onEvent = nil
         isTracking = false
         isGestureActive = false
@@ -281,8 +370,10 @@ final class MacGestureService: Service, @unchecked Sendable {
         downFlags = []
         downClickState = 1
         idleWorkItem = nil
+        swallowedOtherButtons.removeAll()
         lock.unlock()
         work?.cancel()
+        controller?.stop()
 
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -326,6 +417,9 @@ final class MacGestureService: Service, @unchecked Sendable {
         if opt { flags.insert(.maskAlternate) }
         if ctrl { flags.insert(.maskControl) }
         if shift { flags.insert(.maskShift) }
+        if Self.needsSecondaryFn(for: keyCode) {
+            flags.insert(.maskSecondaryFn)
+        }
 
         let source = CGEventSource(stateID: .hidSystemState)
         guard
@@ -339,6 +433,18 @@ final class MacGestureService: Service, @unchecked Sendable {
         keyUp.flags = flags
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
+    }
+
+    private static func needsSecondaryFn(for keyCode: CGKeyCode) -> Bool {
+        switch Int(keyCode) {
+        case kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
+             kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12,
+             kVK_UpArrow, kVK_DownArrow, kVK_LeftArrow, kVK_RightArrow,
+             kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_ForwardDelete:
+            return true
+        default:
+            return false
+        }
     }
 
     func performSystemAction(action: String) throws {
@@ -398,6 +504,21 @@ final class MacGestureService: Service, @unchecked Sendable {
 
             case "media_mute":
                 Self.postMediaKey(7) // NX_KEYTYPE_MUTE
+
+            case "space_left":
+                Self.postKeyWithFlags(CGKeyCode(kVK_LeftArrow), flags: [.maskControl, .maskSecondaryFn])
+
+            case "space_right":
+                Self.postKeyWithFlags(CGKeyCode(kVK_RightArrow), flags: [.maskControl, .maskSecondaryFn])
+
+            case "window_switcher":
+                self.lock.lock()
+                let pinned = self.config.pinnedApps
+                let callback = self.onEvent
+                self.lock.unlock()
+                self.switcher.toggle(pinnedApps: pinned) { kind, bid, name in
+                    callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: name))
+                }
 
             default:
                 break
@@ -509,6 +630,20 @@ final class MacGestureService: Service, @unchecked Sendable {
         }
     }
 
+    private static func postKeyWithFlags(_ keyCode: CGKeyCode, flags: CGEventFlags) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard
+            let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+            let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
+        else {
+            return
+        }
+        keyDown.flags = flags
+        keyUp.flags = flags
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
+    }
+
     private static func postMediaKey(_ keyType: Int) {
         func post(down: Bool) {
             let flags = NSEvent.ModifierFlags(rawValue: down ? 0xa00 : 0xb00)
@@ -563,14 +698,24 @@ final class MacGestureService: Service, @unchecked Sendable {
         lock.unlock()
 
         let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-        if !tracking && isBundleExcluded(frontBundleID, excluded: cfg.excludedBundleIDs) {
-            return Unmanaged.passUnretained(event)
+        let isOtherMouse = (type == .otherMouseDown || type == .otherMouseUp)
+        if !tracking && type != .scrollWheel {
+            if isOtherMouse {
+                if !frontBundleID.isEmpty && cfg.excludedBundleIDs.contains(frontBundleID) {
+                    return Unmanaged.passUnretained(event)
+                }
+            } else if isBundleExcluded(frontBundleID, excluded: cfg.excludedBundleIDs) {
+                return Unmanaged.passUnretained(event)
+            }
         }
 
         let loc = event.location
 
         switch type {
         case .rightMouseDown:
+            if switcher.containsCGPoint(loc) {
+                return Unmanaged.passUnretained(event)
+            }
             lock.lock()
             idleWorkItem?.cancel()
             idleWorkItem = nil
@@ -612,8 +757,8 @@ final class MacGestureService: Service, @unchecked Sendable {
                     self?.overlay.begin(at: origin, config: cfg)
                     self?.overlay.appendPoint(loc)
                 }
-                callback?(Event(kind: "start", x: Double(origin.x), y: Double(origin.y), bundleID: bundleID))
-                callback?(Event(kind: "move", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID))
+                callback?(Event(kind: "start", x: Double(origin.x), y: Double(origin.y), bundleID: bundleID, extra: ""))
+                callback?(Event(kind: "move", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID, extra: ""))
                 return nil
             } else {
                 Task { @MainActor [weak self] in
@@ -629,7 +774,7 @@ final class MacGestureService: Service, @unchecked Sendable {
                     lock.lock()
                     lastEmittedPoint = loc
                     lock.unlock()
-                    callback?(Event(kind: "move", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID))
+                    callback?(Event(kind: "move", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID, extra: ""))
                 }
                 return nil
             }
@@ -655,14 +800,32 @@ final class MacGestureService: Service, @unchecked Sendable {
                 Task { @MainActor [weak self] in
                     self?.overlay.finish()
                 }
-                callback?(Event(kind: "end", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID))
+                callback?(Event(kind: "end", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID, extra: ""))
             } else {
                 replayRightClick(downAt: origin, upAt: loc, flags: savedFlags, clickState: savedClickState)
             }
             return nil
 
         case .scrollWheel:
-            guard tracking else {
+            if !tracking {
+                let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+                let sign: Double = cfg.reverseScroll ? -1.0 : 1.0
+                let speed: Double = cfg.scrollSpeed > 0 ? cfg.scrollSpeed : 1.0
+                let scale = sign * speed
+                if !isContinuous && scale != 1.0 {
+                    let d1 = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+                    let p1 = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+                    let f1 = event.getIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1)
+                    var newD1 = Int64((Double(d1) * scale).rounded())
+                    if d1 != 0 && newD1 == 0 {
+                        newD1 = (Double(d1) * scale) >= 0 ? 1 : -1
+                    }
+                    let newP1 = Int64((Double(p1) * scale).rounded())
+                    let newF1 = Int64((Double(f1) * scale).rounded())
+                    event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: newD1)
+                    event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: newP1)
+                    event.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1, value: newF1)
+                }
                 return Unmanaged.passUnretained(event)
             }
             var deltaY = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
@@ -694,9 +857,41 @@ final class MacGestureService: Service, @unchecked Sendable {
             }
             if shouldEmit {
                 let kind = deltaY > 0 ? "wheel_up" : "wheel_down"
-                callback?(Event(kind: kind, x: Double(loc.x), y: Double(loc.y), bundleID: bundleID))
+                callback?(Event(kind: kind, x: Double(loc.x), y: Double(loc.y), bundleID: bundleID, extra: ""))
             }
             return nil
+
+        case .otherMouseDown:
+            guard cfg.buttonsEnabled else {
+                return Unmanaged.passUnretained(event)
+            }
+            let btn = event.getIntegerValueField(.mouseEventButtonNumber)
+            let kind: String?
+            switch btn {
+            case 2 where cfg.interceptMiddle:
+                kind = "button_middle"
+            case 3 where cfg.interceptBack:
+                kind = "button_back"
+            case 4 where cfg.interceptForward:
+                kind = "button_forward"
+            default:
+                kind = nil
+            }
+            guard let kind else {
+                return Unmanaged.passUnretained(event)
+            }
+            lock.lock()
+            swallowedOtherButtons.insert(btn)
+            lock.unlock()
+            callback?(Event(kind: kind, x: Double(loc.x), y: Double(loc.y), bundleID: frontBundleID, extra: ""))
+            return nil
+
+        case .otherMouseUp:
+            let btn = event.getIntegerValueField(.mouseEventButtonNumber)
+            lock.lock()
+            let wasSwallowed = swallowedOtherButtons.remove(btn) != nil
+            lock.unlock()
+            return wasSwallowed ? nil : Unmanaged.passUnretained(event)
 
         case .keyDown:
             guard tracking else {
@@ -720,7 +915,7 @@ final class MacGestureService: Service, @unchecked Sendable {
                 Task { @MainActor [weak self] in
                     self?.overlay.finish()
                 }
-                callback?(Event(kind: "cancel", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID))
+                callback?(Event(kind: "cancel", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID, extra: ""))
             }
             return nil
 
@@ -755,7 +950,7 @@ final class MacGestureService: Service, @unchecked Sendable {
                 Task { @MainActor [weak self] in
                     self?.overlay.finish()
                 }
-                callback?(Event(kind: "cancel", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID))
+                callback?(Event(kind: "cancel", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID, extra: ""))
             }
         }
         idleWorkItem = item
@@ -764,6 +959,20 @@ final class MacGestureService: Service, @unchecked Sendable {
             deadline: .now() + .milliseconds(timeoutMs),
             execute: item
         )
+    }
+
+    private func handleLogiModeShift() {
+        lock.lock()
+        let cfg = config
+        let callback = onEvent
+        lock.unlock()
+
+        guard cfg.buttonsEnabled, cfg.divertLogiModeShift else { return }
+        let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        if !frontBundleID.isEmpty && cfg.excludedBundleIDs.contains(frontBundleID) {
+            return
+        }
+        callback?(Event(kind: "button_logi_mode_shift", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
     }
 
     private func isBundleExcluded(_ frontID: String, excluded: [String]) -> Bool {
@@ -1161,7 +1370,7 @@ private final class OverlayCanvasView: NSView {
         let pillHeight = contentHeight + verticalPad * 2
         let pillRect = NSRect(
             x: (bounds.width - pillWidth) * 0.5,
-            y: (bounds.height - pillHeight) * 0.5,
+            y: min(bounds.height - pillHeight - 40.0, max(96.0, bounds.height * 0.15)),
             width: pillWidth,
             height: pillHeight
         )
@@ -1191,6 +1400,316 @@ private final class OverlayCanvasView: NSView {
                 y: cursorY
             )
             detailStr.draw(at: detailOrigin)
+        }
+    }
+}
+
+// MARK: - Logitech HID++ 2.0 Mode Shift Controller
+
+private final class LogiHIDPPController: @unchecked Sendable {
+    private final class TrackedDevice {
+        let device: IOHIDDevice
+        let product: String
+        let devIdx: UInt8
+        let buffer: UnsafeMutablePointer<UInt8>
+        let bufferSize: Int
+        var isOpen = false
+        var permissionDenied = false
+        var reprogIdx: UInt8 = 0
+        var modeShiftPressed = false
+        weak var owner: LogiHIDPPController?
+
+        init(device: IOHIDDevice, product: String, devIdx: UInt8, bufferSize: Int, owner: LogiHIDPPController) {
+            self.device = device
+            self.product = product
+            self.devIdx = devIdx
+            self.bufferSize = max(bufferSize, 20)
+            self.buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: self.bufferSize)
+            self.buffer.initialize(repeating: 0, count: self.bufferSize)
+            self.owner = owner
+        }
+
+        deinit {
+            buffer.deallocate()
+        }
+    }
+
+    private let lock = NSLock()
+    private var divertEnabled: Bool
+    private let onModeShift: @Sendable () -> Void
+
+    private var manager: IOHIDManager?
+    private var runLoop: CFRunLoop?
+    private var thread: Thread?
+    private var devices: [IOHIDDevice: TrackedDevice] = [:]
+
+    init(divert: Bool, onModeShift: @escaping @Sendable () -> Void) {
+        self.divertEnabled = divert
+        self.onModeShift = onModeShift
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        let ready = DispatchSemaphore(value: 0)
+        let t = Thread { [weak self] in
+            guard let self else {
+                ready.signal()
+                return
+            }
+            guard let rl = CFRunLoopGetCurrent() else {
+                ready.signal()
+                return
+            }
+            let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+            let matchDict: [String: Any] = [kIOHIDVendorIDKey: 0x046D]
+            IOHIDManagerSetDeviceMatching(mgr, matchDict as CFDictionary)
+
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            IOHIDManagerRegisterDeviceMatchingCallback(mgr, { ctx, _, _, device in
+                guard let ctx else { return }
+                let ctrl = Unmanaged<LogiHIDPPController>.fromOpaque(ctx).takeUnretainedValue()
+                ctrl.deviceMatched(device)
+            }, ctx)
+            IOHIDManagerRegisterDeviceRemovalCallback(mgr, { ctx, _, _, device in
+                guard let ctx else { return }
+                let ctrl = Unmanaged<LogiHIDPPController>.fromOpaque(ctx).takeUnretainedValue()
+                ctrl.deviceRemoved(device)
+            }, ctx)
+
+            IOHIDManagerScheduleWithRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
+            IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+
+            self.lock.lock()
+            self.manager = mgr
+            self.runLoop = rl
+            self.lock.unlock()
+
+            ready.signal()
+            CFRunLoopRun()
+
+            self.closeAllDevicesOnRunLoop()
+            IOHIDManagerUnscheduleFromRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
+            IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+        t.name = "tack.gesture.logihidpp"
+        t.qualityOfService = QualityOfService.userInteractive
+
+        lock.lock()
+        self.thread = t
+        lock.unlock()
+
+        t.start()
+        ready.wait()
+    }
+
+    func stop() {
+        lock.lock()
+        let rl = runLoop
+        runLoop = nil
+        manager = nil
+        thread = nil
+        lock.unlock()
+
+        if let rl {
+            CFRunLoopStop(rl)
+        }
+    }
+
+    func setDivert(_ enabled: Bool) {
+        lock.lock()
+        let changed = (divertEnabled != enabled)
+        divertEnabled = enabled
+        let rl = runLoop
+        lock.unlock()
+
+        guard changed, let rl else { return }
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+            self?.applyDivertToAll(enabled: enabled)
+        }
+        CFRunLoopWakeUp(rl)
+    }
+
+    func statusString(divertEnabled: Bool, inputMonitoringTrusted: Bool) -> String {
+        lock.lock()
+        let trackedList = Array(devices.values)
+        lock.unlock()
+
+        guard let primary = trackedList.first else {
+            return "未检测到罗技 HID++ 鼠标"
+        }
+
+        if !inputMonitoringTrusted || trackedList.contains(where: { $0.permissionDenied && !$0.isOpen }) {
+            return "已连接：\(primary.product)（需输入监控权限）"
+        }
+        if divertEnabled && trackedList.contains(where: { $0.isOpen && $0.reprogIdx != 0 }) {
+            return "已连接：\(primary.product)（HID++ 已接管）"
+        }
+        return "已连接：\(primary.product)（未开启接管）"
+    }
+
+    func hasPermissionDenied() -> Bool {
+        lock.lock()
+        let denied = devices.values.contains { $0.permissionDenied && !$0.isOpen }
+        lock.unlock()
+        return denied
+    }
+
+    // MARK: - HID RunLoop Callbacks
+
+    private func deviceMatched(_ device: IOHIDDevice) {
+        let maxIn = (IOHIDDeviceGetProperty(device, kIOHIDMaxInputReportSizeKey as CFString) as? NSNumber)?.intValue ?? 0
+        let usagePage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
+        guard maxIn >= 20 || usagePage == 0xFF43 else {
+            return
+        }
+
+        let transport = (IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String) ?? ""
+        let product = (IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String) ?? "Logitech HID++"
+        let devIdx: UInt8 = (usagePage == 0xFF43 || transport == "Bluetooth Low Energy") ? 0xFF : 0x01
+
+        let tracked = TrackedDevice(device: device, product: product, devIdx: devIdx, bufferSize: maxIn, owner: self)
+        let openResult = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
+        if openResult == kIOReturnSuccess {
+            tracked.isOpen = true
+            let ctx = Unmanaged.passUnretained(tracked).toOpaque()
+            IOHIDDeviceRegisterInputReportCallback(
+                device,
+                tracked.buffer,
+                tracked.bufferSize,
+                { ctx, _, _, _, _, report, reportLength in
+                    guard let ctx else { return }
+                    let td = Unmanaged<TrackedDevice>.fromOpaque(ctx).takeUnretainedValue()
+                    td.owner?.handleInputReport(td, report: report, length: reportLength)
+                },
+                ctx
+            )
+            queryReprogFeature(td: tracked)
+        } else if openResult == kIOReturnNotPermitted {
+            tracked.permissionDenied = true
+        }
+
+        lock.lock()
+        devices[device] = tracked
+        lock.unlock()
+    }
+
+    private func deviceRemoved(_ device: IOHIDDevice) {
+        lock.lock()
+        let removed = devices.removeValue(forKey: device)
+        lock.unlock()
+
+        if let td = removed, td.isOpen {
+            IOHIDDeviceRegisterInputReportCallback(device, td.buffer, td.bufferSize, nil, nil)
+            IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+    }
+
+    private func closeAllDevicesOnRunLoop() {
+        lock.lock()
+        let all = Array(devices.values)
+        devices.removeAll()
+        lock.unlock()
+
+        for td in all where td.isOpen {
+            if td.reprogIdx != 0 {
+                sendSetCidReporting(td: td, cid: 0x00C4, divert: false)
+            }
+            IOHIDDeviceRegisterInputReportCallback(td.device, td.buffer, td.bufferSize, nil, nil)
+            IOHIDDeviceClose(td.device, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+    }
+
+    private func applyDivertToAll(enabled: Bool) {
+        lock.lock()
+        let all = Array(devices.values)
+        lock.unlock()
+
+        for td in all where td.isOpen && td.reprogIdx != 0 {
+            sendSetCidReporting(td: td, cid: 0x0052, divert: false)
+            sendSetCidReporting(td: td, cid: 0x0053, divert: false)
+            sendSetCidReporting(td: td, cid: 0x0056, divert: false)
+            sendSetCidReporting(td: td, cid: 0x00C4, divert: enabled)
+        }
+    }
+
+    private func queryReprogFeature(td: TrackedDevice) {
+        var packet = [UInt8](repeating: 0, count: 20)
+        packet[0] = 0x11
+        packet[1] = td.devIdx
+        packet[2] = 0x00 // IRoot
+        packet[3] = 0x0F // getFeature | swID 0x0F
+        packet[4] = 0x1B // 0x1B04
+        packet[5] = 0x04
+        _ = packet.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return kIOReturnError }
+            return IOHIDDeviceSetReport(td.device, kIOHIDReportTypeOutput, 0x11, base, 20)
+        }
+    }
+
+    private func sendSetCidReporting(td: TrackedDevice, cid: UInt16, divert: Bool) {
+        guard td.reprogIdx != 0 else { return }
+        let flags: UInt8 = divert ? 0x03 : 0x02 // 0x03 = divert | dvalid, 0x02 = dvalid only
+        var packet = [UInt8](repeating: 0, count: 20)
+        packet[0] = 0x11
+        packet[1] = td.devIdx
+        packet[2] = td.reprogIdx
+        packet[3] = 0x3F // setCidReporting (func 3) | swID 0x0F
+        packet[4] = UInt8((cid >> 8) & 0xFF)
+        packet[5] = UInt8(cid & 0xFF)
+        packet[6] = flags
+        _ = packet.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return kIOReturnError }
+            return IOHIDDeviceSetReport(td.device, kIOHIDReportTypeOutput, 0x11, base, 20)
+        }
+    }
+
+    private func handleInputReport(_ td: TrackedDevice, report: UnsafeMutablePointer<UInt8>, length: CFIndex) {
+        guard length >= 20, report[0] == 0x11 else { return }
+
+        // IRoot getFeature(0x1B04) response
+        if report[2] == 0x00 && (report[3] & 0x0F) == 0x0F {
+            let featureIdx = report[4]
+            if featureIdx != 0 {
+                lock.lock()
+                td.reprogIdx = featureIdx
+                let shouldDivert = divertEnabled
+                lock.unlock()
+                // Restore standard OS mouse button events for Middle (0x0052), Back (0x0053),
+                // and Forward (0x0056) in case Logi Options+ left them diverted in mouse RAM.
+                sendSetCidReporting(td: td, cid: 0x0052, divert: false)
+                sendSetCidReporting(td: td, cid: 0x0053, divert: false)
+                sendSetCidReporting(td: td, cid: 0x0056, divert: false)
+                sendSetCidReporting(td: td, cid: 0x00C4, divert: shouldDivert)
+            }
+            return
+        }
+
+        // Diverted button notification from 0x1B04
+        let reprogIdx = td.reprogIdx
+        if reprogIdx != 0 && report[2] == reprogIdx && (report[3] & 0xF0) == 0x00 {
+            var foundModeShift = false
+            var i = 4
+            while i + 1 <= 11 {
+                let cid = (UInt16(report[i]) << 8) | UInt16(report[i + 1])
+                if cid == 0x00C4 {
+                    foundModeShift = true
+                    break
+                }
+                if cid == 0 {
+                    break
+                }
+                i += 2
+            }
+
+            if foundModeShift && !td.modeShiftPressed {
+                td.modeShiftPressed = true
+                onModeShift()
+            } else if !foundModeShift {
+                td.modeShiftPressed = false
+            }
         }
     }
 }

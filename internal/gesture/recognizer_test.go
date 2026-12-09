@@ -364,8 +364,17 @@ func TestSystemActionDefaultsAndMigration(t *testing.T) {
 	}
 	opts := SystemActionOptions()
 	labels := SystemActionLabels()
-	if len(opts) != 11 || len(labels) != 11 {
-		t.Fatalf("expected 11 system actions, got %d opts / %d labels", len(opts), len(labels))
+	if len(opts) != 14 || len(labels) != 14 {
+		t.Fatalf("expected 14 system actions, got %d opts / %d labels", len(opts), len(labels))
+	}
+	if got := FormatSystemAction(SystemWindowSwitcher); got != "窗口切换面板" {
+		t.Fatalf("FormatSystemAction(SystemWindowSwitcher) = %q", got)
+	}
+	if got := FormatSystemAction(SystemSpaceLeft); got != "桌面向左" {
+		t.Fatalf("FormatSystemAction(SystemSpaceLeft) = %q", got)
+	}
+	if got := FormatSystemAction(SystemSpaceRight); got != "桌面向右" {
+		t.Fatalf("FormatSystemAction(SystemSpaceRight) = %q", got)
 	}
 	for i, opt := range opts {
 		if FormatSystemAction(opt.ID) != opt.Label || labels[i] != opt.Label {
@@ -384,7 +393,7 @@ func TestSystemActionDefaultsAndMigration(t *testing.T) {
 		},
 	}
 	NormalizeConfig(&v0)
-	if v0.ConfigVersion != 2 || v0.Rules[0].Action != ActionSystem || v0.Rules[0].SystemAction != SystemQuitApp || v0.Rules[0].Shortcut != "" || v0.IdleCancelMs != 1000 {
+	if v0.ConfigVersion != 3 || v0.Rules[0].Action != ActionSystem || v0.Rules[0].SystemAction != SystemQuitApp || v0.IdleCancelMs != 1000 {
 		t.Fatalf("v0 migration failed: %+v", v0)
 	}
 
@@ -399,8 +408,8 @@ func TestSystemActionDefaultsAndMigration(t *testing.T) {
 	if v1.Rules[0].Action != ActionShortcut || v1.Rules[0].Shortcut != "Super+Q" {
 		t.Fatalf("v1 explicit shortcut was unexpectedly overwritten: %+v", v1.Rules[0])
 	}
-	if v1.ConfigVersion != 2 || v1.IdleCancelMs != 1000 {
-		t.Fatalf("v1 -> v2 IdleCancelMs migration failed: %+v", v1)
+	if v1.ConfigVersion != 3 || v1.IdleCancelMs != 1000 {
+		t.Fatalf("v1 -> v3 IdleCancelMs migration failed: %+v", v1)
 	}
 }
 
@@ -481,5 +490,69 @@ func TestPerAppWheelConflictAndImportExport(t *testing.T) {
 	}
 	if imported.IdleCancelMs != 1500 || len(imported.Rules) != len(rules) {
 		t.Fatalf("ImportConfigJSON mismatch: %+v", imported)
+	}
+}
+
+func TestMouseButtonsAndV2ToV3Migration(t *testing.T) {
+	defs := DefaultButtonRules()
+	if len(defs) != 4 {
+		t.Fatalf("DefaultButtonRules len = %d, want 4", len(defs))
+	}
+	if r, ok := FindButtonRule(defs, ButtonMiddle); !ok || !r.Enabled || r.Action != ActionShortcut || r.Shortcut != "F8" {
+		t.Fatalf("ButtonMiddle = (%+v, %v)", r, ok)
+	}
+	if r, ok := FindButtonRule(defs, ButtonForward); !ok || !r.Enabled || r.Action != ActionSystem || r.SystemAction != SystemSpaceLeft {
+		t.Fatalf("ButtonForward = (%+v, %v)", r, ok)
+	}
+	if r, ok := FindButtonRule(defs, ButtonBack); !ok || !r.Enabled || r.Action != ActionSystem || r.SystemAction != SystemSpaceRight {
+		t.Fatalf("ButtonBack = (%+v, %v)", r, ok)
+	}
+	if r, ok := FindButtonRule(defs, ButtonLogiModeShift); !ok || !r.Enabled || r.Action != ActionShortcut || r.Shortcut != "Control+Tab" {
+		t.Fatalf("ButtonLogiModeShift = (%+v, %v)", r, ok)
+	}
+	if _, ok := FindButtonRule(defs, MouseButtonID("nonexistent")); ok {
+		t.Fatal("FindButtonRule unexpectedly matched nonexistent button")
+	}
+
+	// Bare function keys F1-F12
+	for _, fk := range []string{"F1", "F8", "F12", "f8"} {
+		k, cmd, opt, ctrl, shift, ok := ParseAccelerator(fk)
+		if !ok || cmd || opt || ctrl || shift {
+			t.Fatalf("ParseAccelerator(%q) = (%q, %v,%v,%v,%v, ok=%v)", fk, k, cmd, opt, ctrl, shift, ok)
+		}
+		if got := FormatShortcut(fk); got != k {
+			t.Fatalf("FormatShortcut(%q) = %q, want %q", fk, got, k)
+		}
+	}
+	if got := FormatShortcut("F8"); got != "F8" {
+		t.Fatalf("FormatShortcut(\"F8\") = %q, want \"F8\"", got)
+	}
+
+	// ConfigVersion 2 -> 3 migration populates Buttons and ButtonsEnabled when empty
+	v2 := Config{
+		ConfigVersion: 2,
+		Enabled:       true,
+		IdleCancelMs:  1000,
+		Rules:         DefaultRules(),
+	}
+	NormalizeConfig(&v2)
+	if v2.ConfigVersion != 3 || !v2.ButtonsEnabled || len(v2.Buttons) != 4 {
+		t.Fatalf("v2 -> v3 migration failed: %+v", v2)
+	}
+
+	// Existing v3 config with disabled ButtonsEnabled and custom buttons is preserved
+	v3 := Config{
+		ConfigVersion:  3,
+		Enabled:        true,
+		IdleCancelMs:   1000,
+		Rules:          DefaultRules(),
+		ButtonsEnabled: false,
+		Buttons: []ButtonRule{
+			{Button: ButtonMiddle, Enabled: false, Name: "滚轮中键", Action: ActionShortcut, Shortcut: "F9"},
+		},
+	}
+	NormalizeConfig(&v3)
+	if v3.ButtonsEnabled || len(v3.Buttons) != 1 || v3.Buttons[0].Shortcut != "F9" {
+		t.Fatalf("v3 custom buttons unexpectedly altered: %+v", v3)
 	}
 }

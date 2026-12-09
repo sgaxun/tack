@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"sync"
@@ -52,6 +53,21 @@ func cloneExcluded(in []gesture.ExcludedApp) []gesture.ExcludedApp {
 	out := make([]gesture.ExcludedApp, len(in))
 	copy(out, in)
 	return out
+}
+
+func cloneButtonRules(in []gesture.ButtonRule) []gesture.ButtonRule {
+	out := make([]gesture.ButtonRule, len(in))
+	copy(out, in)
+	return out
+}
+
+func buttonActionSummary(r gesture.ButtonRule) string {
+	return ruleActionSummary(gesture.Rule{
+		Action:       r.Action,
+		Shortcut:     r.Shortcut,
+		SystemAction: r.SystemAction,
+		Command:      r.Command,
+	})
 }
 
 func ruleActionSummary(r gesture.Rule) string {
@@ -423,9 +439,29 @@ func filterRulesByScope(rules []gesture.Rule, scopeBundleID string) []gesture.Ru
 
 // openSettings opens (or focuses) the Tack gesture settings window on the main thread.
 func (a *app) openSettings() {
-	if a.settingsWin != nil {
-		a.settingsWin.Show()
-		a.settingsWin.Focus()
+	a.openSettingsTab(0, false)
+}
+
+func (a *app) openSettingsForUpdate() {
+	a.openSettingsTab(2, true)
+}
+
+func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
+	a.mu.Lock()
+	existingWin := a.settingsWin
+	existingTabSig := a.settingsTabSig
+	a.mu.Unlock()
+	if existingWin != nil {
+		if triggerUpdateCheck {
+			existingWin.Update(func() {
+				if existingTabSig != nil {
+					existingTabSig.Set(initialTab)
+				}
+			})
+			a.startUpdateCheck()
+		}
+		existingWin.Show()
+		existingWin.Focus()
 		return
 	}
 
@@ -434,9 +470,15 @@ func (a *app) openSettings() {
 	gesture.NormalizeConfig(&cfg)
 
 	trustedInitial := false
+	inputTrustedInitial := false
+	logiStatusInitial := "未检测到罗技 HID++ 鼠标"
 	var runningInitial []gesturemod.AppInfo
 	if a.gestureSvc != nil {
 		trustedInitial = a.gestureSvc.IsTrusted()
+		inputTrustedInitial = a.gestureSvc.IsInputMonitoringTrusted()
+		if st := a.gestureSvc.LogiDeviceStatus(); st != "" {
+			logiStatusInitial = st
+		}
 		runningInitial = a.gestureSvc.RunningApps()
 	}
 
@@ -464,8 +506,13 @@ func (a *app) openSettings() {
 
 	trustedSig := ui.NewSignal(trustedInitial)
 	a.settingsTrusted = trustedSig
+	inputTrustedSig := ui.NewSignal(inputTrustedInitial)
+	a.settingsInputTrusted = inputTrustedSig
+	logiStatusSig := ui.NewSignal(logiStatusInitial)
+	a.settingsLogiStatus = logiStatusSig
 
-	tabSig := ui.NewSignal(0)
+	tabSig := ui.NewSignal(initialTab)
+	a.settingsTabSig = tabSig
 
 	// Tab 0 state: scope + rules + editor
 	rulesSig := ui.NewSignalFunc(cloneRules(cfg.Rules), deepEqual)
@@ -511,7 +558,70 @@ func (a *app) openSettings() {
 	rulePatternSig := ui.NewSignalFunc(append([]gesture.Dir(nil), firstRule.Pattern...), gesture.PatternEqual)
 	conflictSig := ui.NewSignal("")
 
-	// Tab 1 state: general, import/export, exclusions
+	// Tab 1 state: mouse buttons
+	buttonsEnabledSig := ui.NewSignal(cfg.ButtonsEnabled)
+	reverseScrollSig := ui.NewSignal(cfg.ReverseScroll)
+	scrollSpeedOptions := []float64{0.5, 1.0, 1.5, 2.0, 3.0}
+	scrollSpeedToIdx := func(v float64) int {
+		best := 1
+		bestDiff := math.Abs(v - scrollSpeedOptions[1])
+		for i, opt := range scrollSpeedOptions {
+			if d := math.Abs(v - opt); d < bestDiff {
+				best = i
+				bestDiff = d
+			}
+		}
+		return best
+	}
+	scrollSpeedIdxSig := ui.NewSignal(scrollSpeedToIdx(cfg.ScrollSpeed))
+	buttonsSig := ui.NewSignalFunc(cloneButtonRules(cfg.Buttons), deepEqual)
+	type buttonEditSignals struct {
+		id        gesture.MouseButtonID
+		title     string
+		subtitle  string
+		enabled   *ui.Signal[bool]
+		actionIdx *ui.Signal[int]
+		shortcut  *ui.Signal[string]
+		sysLabel  *ui.Signal[string]
+		command   *ui.Signal[string]
+	}
+	buttonSpecs := []struct {
+		id       gesture.MouseButtonID
+		title    string
+		subtitle string
+	}{
+		{gesture.ButtonMiddle, "滚轮中键", "标准中键（button 2）"},
+		{gesture.ButtonForward, "前侧键", "标准前侧键（button 4）"},
+		{gesture.ButtonBack, "后侧键", "标准后侧键（button 3）"},
+		{gesture.ButtonLogiModeShift, "模式切换键（罗技）", "罗技 HID++ 2.0（需退出 Logi Options+）"},
+	}
+	buttonEditors := make([]buttonEditSignals, len(buttonSpecs))
+	for i, sp := range buttonSpecs {
+		r, _ := gesture.FindButtonRule(cfg.Buttons, sp.id)
+		actIdx := 0
+		switch r.Action {
+		case gesture.ActionSystem:
+			actIdx = 1
+		case gesture.ActionCommand:
+			actIdx = 2
+		}
+		sysAct := r.SystemAction
+		if sysAct == "" {
+			sysAct = gesture.SystemQuitApp
+		}
+		buttonEditors[i] = buttonEditSignals{
+			id:        sp.id,
+			title:     sp.title,
+			subtitle:  sp.subtitle,
+			enabled:   ui.NewSignal(r.Enabled),
+			actionIdx: ui.NewSignal(actIdx),
+			shortcut:  ui.NewSignal(r.Shortcut),
+			sysLabel:  ui.NewSignal(gesture.FormatSystemAction(sysAct)),
+			command:   ui.NewSignal(r.Command),
+		}
+	}
+
+	// Tab 2 state: general, import/export, exclusions, software update
 	enabledSig := ui.NewSignal(cfg.Enabled)
 	showTrailSig := ui.NewSignal(cfg.ShowTrail)
 	showHUDSig := ui.NewSignal(cfg.ShowHUD)
@@ -523,21 +633,60 @@ func (a *app) openSettings() {
 	runningSig := ui.NewSignalFunc(runningInitial, deepEqual)
 	ioStatusSig := ui.NewSignal("")
 
+	a.updateMu.Lock()
+	initialUpdate := a.updateState
+	a.updateMu.Unlock()
+	autoCheckUpdateSig := ui.NewSignal(st.cfg.autoCheckUpdateEnabled())
+	updateCheckingSig := ui.NewSignal(initialUpdate.checking)
+	updateInstallingSig := ui.NewSignal(initialUpdate.installing)
+	updateStatusSig := ui.NewSignal(initialUpdate.status)
+	updateReleaseSig := ui.NewSignal(initialUpdate.release)
+
 	syncingEditor := false
 	syncingGeneral := false
+	syncingButtons := false
+
+	loadButtonsToSignals := func(buttons []gesture.ButtonRule) {
+		syncingButtons = true
+		defer func() { syncingButtons = false }()
+		for _, ed := range buttonEditors {
+			r, _ := gesture.FindButtonRule(buttons, ed.id)
+			ed.enabled.Set(r.Enabled)
+			switch r.Action {
+			case gesture.ActionSystem:
+				ed.actionIdx.Set(1)
+			case gesture.ActionCommand:
+				ed.actionIdx.Set(2)
+			default:
+				ed.actionIdx.Set(0)
+			}
+			sysAct := r.SystemAction
+			if sysAct == "" {
+				sysAct = gesture.SystemQuitApp
+			}
+			ed.sysLabel.Set(gesture.FormatSystemAction(sysAct))
+			ed.shortcut.Set(r.Shortcut)
+			ed.command.Set(r.Command)
+		}
+	}
 
 	persistConfig := func() {
 		next := gesture.Config{
-			ConfigVersion: cfg.ConfigVersion,
-			Enabled:       enabledSig.Peek(),
-			Threshold:     thresholdSig.Peek(),
-			IdleCancelMs:  int(math.Round(idleCancelMsSig.Peek())),
-			ShowTrail:     showTrailSig.Peek(),
-			ShowHUD:       showHUDSig.Peek(),
-			TrailColor:    trailColorSig.Peek(),
-			TrailWidth:    trailWidthSig.Peek(),
-			Rules:         cloneRules(rulesSig.Peek()),
-			Excluded:      cloneExcluded(excludedSig.Peek()),
+			ConfigVersion:  cfg.ConfigVersion,
+			Enabled:        enabledSig.Peek(),
+			Threshold:      thresholdSig.Peek(),
+			IdleCancelMs:   int(math.Round(idleCancelMsSig.Peek())),
+			ShowTrail:      showTrailSig.Peek(),
+			ShowHUD:        showHUDSig.Peek(),
+			TrailColor:     trailColorSig.Peek(),
+			TrailWidth:     trailWidthSig.Peek(),
+			Rules:          cloneRules(rulesSig.Peek()),
+			Excluded:       cloneExcluded(excludedSig.Peek()),
+			ButtonsEnabled: buttonsEnabledSig.Peek(),
+			Buttons:        cloneButtonRules(buttonsSig.Peek()),
+			ReverseScroll:  reverseScrollSig.Peek(),
+			ScrollSpeed:    scrollSpeedOptions[scrollSpeedIdxSig.Peek()],
+			PinnedApps:     append([]gesture.PinnedApp(nil), a.state().cfg.Gesture.PinnedApps...),
 		}
 		gesture.NormalizeConfig(&next)
 		a.applyGestureConfigWithSource(next, true)
@@ -611,7 +760,13 @@ func (a *app) openSettings() {
 		trailWidthSig.Set(next.TrailWidth)
 		trailColorSig.Set(next.TrailColor)
 		excludedSig.Set(cloneExcluded(next.Excluded))
+		buttonsEnabledSig.Set(next.ButtonsEnabled)
+		reverseScrollSig.Set(next.ReverseScroll)
+		scrollSpeedIdxSig.Set(scrollSpeedToIdx(next.ScrollSpeed))
 		syncingGeneral = false
+
+		buttonsSig.Set(cloneButtonRules(next.Buttons))
+		loadButtonsToSignals(next.Buttons)
 
 		rulesSig.Set(cloneRules(next.Rules))
 		scopeBundleSig.Set("")
@@ -635,7 +790,20 @@ func (a *app) openSettings() {
 		trailWidthSig.Set(next.TrailWidth)
 		trailColorSig.Set(next.TrailColor)
 		excludedSig.Set(cloneExcluded(next.Excluded))
+		buttonsEnabledSig.Set(next.ButtonsEnabled)
+		reverseScrollSig.Set(next.ReverseScroll)
+		scrollSpeedIdxSig.Set(scrollSpeedToIdx(next.ScrollSpeed))
 		syncingGeneral = false
+
+		buttonsSig.Set(cloneButtonRules(next.Buttons))
+		loadButtonsToSignals(next.Buttons)
+	}
+
+	a.settingsUpdateSync = func(ust updateState) {
+		updateCheckingSig.Set(ust.checking)
+		updateInstallingSig.Set(ust.installing)
+		updateStatusSig.Set(ust.status)
+		updateReleaseSig.Set(ust.release)
 	}
 
 	scopeLabelsMemo := ui.NewMemoFunc(func() []string {
@@ -663,7 +831,7 @@ func (a *app) openSettings() {
 	var win *mygo.Window
 
 	opts := mygo.WindowOptions{
-		Title:     "Tack 手势设置",
+		Title:     "Tack 设置",
 		Width:     780,
 		Height:    560,
 		MinWidth:  700,
@@ -781,6 +949,16 @@ func (a *app) openSettings() {
 				persistConfig()
 			})
 
+			initAutoUpdateEffect := true
+			ui.Effect(func() {
+				enabled := autoCheckUpdateSig.Get()
+				if initAutoUpdateEffect {
+					initAutoUpdateEffect = false
+					return
+				}
+				a.setAutoCheckUpdate(enabled)
+			})
+
 			ui.Column().Style(
 				s.Width(s.Fill),
 				s.Height(s.Fill),
@@ -822,6 +1000,48 @@ func (a *app) openSettings() {
 					})
 				})
 
+				// Top input monitoring permission banner (for Logitech HID++)
+				ui.Show(func() bool {
+					if !buttonsEnabledSig.Get() {
+						return false
+					}
+					r, ok := gesture.FindButtonRule(buttonsSig.Get(), gesture.ButtonLogiModeShift)
+					if !ok || !r.Enabled {
+						return false
+					}
+					return !inputTrustedSig.Get() || strings.Contains(logiStatusSig.Get(), "需输入监控权限")
+				}, func() {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.NoShrink(true),
+						s.Align(s.Center),
+						s.Gap(12),
+						s.Padding(10, 14),
+						s.Radius(8),
+						s.Background(s.RGBA(245, 158, 11, 0.14)),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Warning),
+					).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+							ui.Text("罗技模式切换键需要「输入监控」权限").Style(
+								s.FontSize(13),
+								s.FontWeight(s.Semibold),
+								s.TextColor(s.Palette.Text),
+							)
+							ui.Text("开启后 Tack 会自动接管罗技 HID++ 按键，无需重启应用。").Style(
+								s.FontSize(11),
+								s.TextColor(s.Palette.TextMuted),
+							)
+						})
+						ui.PrimaryButton("打开输入监控设置").OnClick(func() {
+							if a.gestureSvc != nil {
+								a.gestureSvc.RequestInputMonitoring()
+								_ = a.gestureSvc.OpenInputMonitoringSettings()
+							}
+						})
+					})
+				})
+
 				// Header & Tab selector
 				ui.Row().Style(
 					s.Width(s.Fill),
@@ -829,12 +1049,12 @@ func (a *app) openSettings() {
 					s.Align(s.Center),
 					s.Justify(s.SpaceBetween),
 				).Children(func() {
-					ui.Text("手势与偏好设置").Style(
+					ui.Text("Tack 设置").Style(
 						s.FontSize(16),
 						s.FontWeight(s.Semibold),
 						s.TextColor(s.Palette.Text),
 					)
-					ui.Segmented(tabSig, "手势", "常规与排除").Label("设置标签页")
+					ui.Segmented(tabSig, "手势", "鼠标与滚轮", "常规与排除").Label("设置标签页")
 				})
 
 				// Tab panels
@@ -1363,7 +1583,244 @@ func (a *app) openSettings() {
 						})
 					},
 
-					// Tab 1: General & Exclusions
+					// Tab 1: Mouse & Scroll Wheel
+					func() {
+						initBtnMasterEffect := true
+						ui.Effect(func() {
+							buttonsEnabledSig.Get()
+							reverseScrollSig.Get()
+							scrollSpeedIdxSig.Get()
+							if initBtnMasterEffect {
+								initBtnMasterEffect = false
+								return
+							}
+							if syncingGeneral {
+								return
+							}
+							persistConfig()
+						})
+
+						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+								// Scroll wheel settings card
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(14),
+									s.Gap(10),
+								).Children(func() {
+									ui.Text("鼠标滚轮").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Column().Style(s.Gap(2)).Children(func() {
+											ui.Text("反转鼠标滚轮方向").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+											ui.Text("仅对外接鼠标滚轮生效，不影响触控板自然滚动").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Switch(reverseScrollSig, "").Label("反转鼠标滚轮方向")
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Text("滚轮速度").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+										ui.Segmented(scrollSpeedIdxSig, "0.5×", "1.0×", "1.5×", "2.0×", "3.0×").Label("滚轮速度")
+									})
+								})
+
+								// Top status & permission card
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(14),
+									s.Gap(10),
+								).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Text("启用鼠标按键自定义").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+										ui.Switch(buttonsEnabledSig, "").Label("启用鼠标按键自定义")
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+										ui.Text(func() string {
+											return "罗技 HID++ 状态：" + logiStatusSig.Get()
+										}).Style(s.Grow(1), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+										ui.Button("刷新").OnClick(func() {
+											if a.gestureSvc == nil {
+												return
+											}
+											go func() {
+												a.gestureSvc.ReconnectLogiDevices()
+												time.Sleep(250 * time.Millisecond)
+												status := a.gestureSvc.LogiDeviceStatus()
+												trusted := a.gestureSvc.IsInputMonitoringTrusted()
+												if w := a.settingsWin; w != nil {
+													w.Update(func() {
+														logiStatusSig.Set(status)
+														inputTrustedSig.Set(trusted)
+													})
+												}
+											}()
+										})
+									})
+
+									ui.Show(func() bool {
+										if inputTrustedSig.Get() && !strings.Contains(logiStatusSig.Get(), "需输入监控权限") {
+											return false
+										}
+										r, ok := gesture.FindButtonRule(buttonsSig.Get(), gesture.ButtonLogiModeShift)
+										return ok && r.Enabled
+									}, func() {
+										ui.Row().Style(
+											s.Width(s.Fill),
+											s.Align(s.Center),
+											s.Gap(12),
+											s.Padding(10, 12),
+											s.Radius(8),
+											s.Background(s.RGBA(245, 158, 11, 0.14)),
+											s.BorderWidth(1),
+											s.BorderColor(s.Palette.Warning),
+										).Children(func() {
+											ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+												ui.Text("罗技模式切换键需要「输入监控」权限").Style(
+													s.FontSize(12),
+													s.FontWeight(s.Semibold),
+													s.TextColor(s.Palette.Text),
+												)
+												ui.Text("授权后无需重启；若同时运行了 Logi Options+，请先退出以免冲突。").Style(
+													s.FontSize(11),
+													s.TextColor(s.Palette.TextMuted),
+												)
+											})
+											ui.PrimaryButton("开启输入监控权限").OnClick(func() {
+												if a.gestureSvc != nil {
+													a.gestureSvc.RequestInputMonitoring()
+													_ = a.gestureSvc.OpenInputMonitoringSettings()
+												}
+											})
+										})
+									})
+								})
+
+								// 4 customizable button cards
+								for _, ed := range buttonEditors {
+									ed := ed
+									initEdEffect := true
+									ui.Effect(func() {
+										en := ed.enabled.Get()
+										actIdx := ed.actionIdx.Get()
+										sc := ed.shortcut.Get()
+										sysLabel := ed.sysLabel.Get()
+										cmd := ed.command.Get()
+										if initEdEffect {
+											initEdEffect = false
+											return
+										}
+										if syncingButtons {
+											return
+										}
+										list := cloneButtonRules(buttonsSig.Peek())
+										updated := false
+										for i := range list {
+											if list[i].Button == ed.id {
+												list[i].Enabled = en
+												switch actIdx {
+												case 1:
+													list[i].Action = gesture.ActionSystem
+												case 2:
+													list[i].Action = gesture.ActionCommand
+												default:
+													list[i].Action = gesture.ActionShortcut
+												}
+												list[i].Shortcut = sc
+												list[i].SystemAction = gesture.ParseSystemActionLabel(sysLabel)
+												list[i].Command = cmd
+												updated = true
+												break
+											}
+										}
+										if !updated {
+											act := gesture.ActionShortcut
+											switch actIdx {
+											case 1:
+												act = gesture.ActionSystem
+											case 2:
+												act = gesture.ActionCommand
+											}
+											list = append(list, gesture.ButtonRule{
+												Button:       ed.id,
+												Name:         ed.title,
+												Enabled:      en,
+												Action:       act,
+												Shortcut:     sc,
+												SystemAction: gesture.ParseSystemActionLabel(sysLabel),
+												Command:      cmd,
+											})
+										}
+										buttonsSig.Set(list)
+										persistConfig()
+									})
+
+									ui.Column().Style(
+										s.Width(s.Fill),
+										s.Background(s.Palette.Surface),
+										s.BorderWidth(1),
+										s.BorderColor(s.Palette.Border),
+										s.Radius(10),
+										s.Padding(12, 14),
+										s.Gap(10),
+									).Children(func() {
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+											ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+												ui.Text(ed.title).Style(s.FontSize(13), s.FontWeight(s.Semibold))
+												ui.Text(ed.subtitle).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+											})
+											ui.Switch(ed.enabled, "").Label(ed.title)
+										})
+
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+											ui.Text("触发动作").Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+											ui.Segmented(ed.actionIdx, "键盘快捷键", "系统动作", "打开应用 / 网址 / 命令").Label(ed.title + "动作类型")
+										})
+
+										ui.Dynamic(func() {
+											switch ed.actionIdx.Get() {
+											case 0:
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+													ui.Text("快捷键").Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+													shortcutRecorderField(ed.shortcut)
+												})
+											case 1:
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+													ui.Text("系统动作").Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+													ui.Select(ed.sysLabel, gesture.SystemActionLabels()).Label(ed.title + "系统动作").Style(s.Grow(1))
+												})
+											default:
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+													ui.Text("目标").Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+													ui.TextInput(ed.command).Placeholder("例如：https://... 或 /Applications/Safari.app 或 shell 命令").Style(s.Grow(1))
+												})
+											}
+										})
+									})
+								}
+
+								// Bottom reset button
+								ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
+									ui.Button("恢复默认按键").OnClick(func() {
+										defs := gesture.DefaultButtonRules()
+										buttonsSig.Set(defs)
+										loadButtonsToSignals(defs)
+										persistConfig()
+									})
+								})
+							})
+						})
+					},
+
+					// Tab 2: General & Exclusions
 					func() {
 						ui.Column().Style(
 							s.Width(s.Fill),
@@ -1372,6 +1829,87 @@ func (a *app) openSettings() {
 							s.MinHeight(0),
 							s.Gap(10),
 						).Children(func() {
+							// Software update card
+							ui.Column().Style(
+								s.Width(s.Fill),
+								s.NoShrink(true),
+								s.Background(s.Palette.Surface),
+								s.BorderWidth(1),
+								s.BorderColor(s.Palette.Border),
+								s.Radius(10),
+								s.Padding(12, 14),
+								s.Gap(8),
+							).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+										ui.Text("软件更新").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+										ui.Text("当前版本：v"+appVersion).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+									})
+									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+										ui.Switch(autoCheckUpdateSig, "").Label("启动时自动检查更新")
+										ui.Text("启动时自动检查更新").Style(s.FontSize(13))
+									})
+								})
+
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
+									ui.Text(func() string {
+										if st := updateStatusSig.Get(); st != "" {
+											return st
+										}
+										return "点击「检查更新」获取最新版本"
+									}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Width(0), s.Grow(1), s.MaxLines(2))
+
+									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+										ui.Button("检查更新").Disabled(func() bool {
+											return updateCheckingSig.Get() || updateInstallingSig.Get()
+										}).OnClick(func() {
+											a.startUpdateCheck()
+										})
+										ui.Show(func() bool {
+											rel := updateReleaseSig.Get()
+											return rel != nil && rel.HTMLURL != ""
+										}, func() {
+											ui.Button("查看发布页").OnClick(func() {
+												if rel := updateReleaseSig.Peek(); rel != nil && rel.HTMLURL != "" {
+													_ = exec.Command("open", rel.HTMLURL).Start()
+												}
+											})
+										})
+										ui.Show(func() bool {
+											return updateReleaseSig.Get() != nil
+										}, func() {
+											ui.PrimaryButton("立即更新并重启").Disabled(func() bool {
+												return updateInstallingSig.Get() || updateCheckingSig.Get()
+											}).OnClick(func() {
+												a.startUpdateInstall()
+											})
+										})
+									})
+								})
+
+								ui.Show(func() bool {
+									rel := updateReleaseSig.Get()
+									return rel != nil && strings.TrimSpace(rel.Body) != ""
+								}, func() {
+									ui.ScrollView().Style(
+										s.Width(s.Fill),
+										s.MaxHeight(68),
+										s.Background(s.Palette.Background),
+										s.BorderWidth(1),
+										s.BorderColor(s.Palette.Border),
+										s.Radius(6),
+										s.Padding(8, 10),
+									).Children(func() {
+										ui.Text(func() string {
+											if rel := updateReleaseSig.Get(); rel != nil {
+												return strings.TrimSpace(rel.Body)
+											}
+											return ""
+										}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									})
+								})
+							})
+
 							// Compact general settings card
 							ui.Column().Style(
 								s.Width(s.Fill),
@@ -1659,9 +2197,15 @@ func (a *app) openSettings() {
 
 	win.OnClose(func(*mygo.CloseEvent) {
 		stopAnimOnce.Do(func() { close(stopAnim) })
+		a.mu.Lock()
 		a.settingsWin = nil
 		a.settingsTrusted = nil
+		a.settingsInputTrusted = nil
+		a.settingsLogiStatus = nil
+		a.settingsTabSig = nil
 		a.settingsSync = nil
+		a.settingsUpdateSync = nil
+		a.mu.Unlock()
 	})
 
 	go func() {
@@ -1681,7 +2225,12 @@ func (a *app) openSettings() {
 		}
 	}()
 
+	a.mu.Lock()
 	a.settingsWin = win
+	a.mu.Unlock()
 	win.Show()
 	win.Focus()
+	if triggerUpdateCheck {
+		a.startUpdateCheck()
+	}
 }

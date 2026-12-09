@@ -141,3 +141,84 @@ func TestToggleExcludeFrontAppAndNativeConfig(t *testing.T) {
 		t.Errorf("reloaded rules = %d, want 6", len(b.cfg.Gesture.Rules))
 	}
 }
+
+func TestNativeButtonConfigAndSummary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("TACK_CONFIG", path)
+
+	a := &app{}
+	a.load()
+
+	native := a.toNativeGestureConfig(a.cfg.Gesture)
+	if !native.ButtonsEnabled || !native.InterceptMiddle || !native.InterceptBack || !native.InterceptForward || !native.DivertLogiModeShift {
+		t.Fatalf("expected all button intercepts enabled by default, got %+v", native)
+	}
+
+	// Disable back button and verify native config reflects it.
+	for i := range a.cfg.Gesture.Buttons {
+		if a.cfg.Gesture.Buttons[i].Button == gesture.ButtonBack {
+			a.cfg.Gesture.Buttons[i].Enabled = false
+		}
+	}
+	native = a.toNativeGestureConfig(a.cfg.Gesture)
+	if native.InterceptBack {
+		t.Errorf("expected InterceptBack = false after disabling ButtonBack")
+	}
+
+	if got := buttonActionSummary(gesture.ButtonRule{Action: gesture.ActionSystem, SystemAction: gesture.SystemSpaceLeft}); got != "桌面向左" {
+		t.Errorf("buttonActionSummary(space_left) = %q, want 桌面向左", got)
+	}
+	if got := buttonActionSummary(gesture.ButtonRule{Action: gesture.ActionShortcut, Shortcut: "F8"}); got != "F8" {
+		t.Errorf("buttonActionSummary(F8) = %q, want F8", got)
+	}
+}
+
+func TestAppVersionParsing(t *testing.T) {
+	if appVersion != "0.2.0" {
+		t.Errorf("appVersion = %q, want %q", appVersion, "0.2.0")
+	}
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"semver", `{"version":"1.2.3"}`, "1.2.3"},
+		{"leading_v", `{"version":"v1.2.3"}`, "1.2.3"},
+		{"whitespace", `{"version":"  V0.4.1  "}`, "0.4.1"},
+		{"empty_version", `{"version":""}`, "0.2.0"},
+		{"missing_version", `{"name":"Tack"}`, "0.2.0"},
+		{"invalid_json", `{not json`, "0.2.0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseAppVersion([]byte(tc.raw)); got != tc.want {
+				t.Errorf("parseAppVersion(%s) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAutoCheckUpdateDefaultAndRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("TACK_CONFIG", path)
+
+	a := &app{}
+	a.load()
+	if !a.state().cfg.autoCheckUpdateEnabled() {
+		t.Fatal("expected AutoCheckUpdate to default to true")
+	}
+
+	a.setAutoCheckUpdate(false)
+	b := &app{}
+	b.load()
+	if b.state().cfg.AutoCheckUpdate == nil || b.state().cfg.autoCheckUpdateEnabled() {
+		t.Fatalf("expected AutoCheckUpdate = false after round-trip, got %+v", b.state().cfg.AutoCheckUpdate)
+	}
+
+	b.setAutoCheckUpdate(true)
+	c := &app{}
+	c.load()
+	if c.state().cfg.AutoCheckUpdate == nil || !c.state().cfg.autoCheckUpdateEnabled() {
+		t.Fatalf("expected AutoCheckUpdate = true after round-trip, got %+v", c.state().cfg.AutoCheckUpdate)
+	}
+}

@@ -16,16 +16,27 @@ type NativeConfig struct {
 	ShowHUD           bool
 	TrailColor        string
 	TrailWidth        float64
-	ExcludedBundleIDs []string
+	ExcludedBundleIDs   []string
+	ButtonsEnabled      bool
+	InterceptMiddle     bool
+	InterceptBack       bool
+	InterceptForward    bool
+	DivertLogiModeShift bool
+	ReverseScroll       bool
+	ScrollSpeed         float64
+	PinnedApps          []AppInfo
 }
 
 // Event represents a pointer gesture event emitted from the native event tap.
-// Kind is one of "start", "move", "end", "cancel", "wheel_up", or "wheel_down".
+// Kind is one of "start", "move", "end", "cancel", "wheel_up", "wheel_down",
+// "button_middle", "button_back", "button_forward", "button_logi_mode_shift",
+// "switcher_pin_toggle", "switcher_pin_left", or "switcher_pin_right".
 type Event struct {
 	Kind     string
 	X        float64
 	Y        float64
 	BundleID string
+	Extra    string
 }
 
 // Service is the native macOS gesture and input service.
@@ -35,6 +46,11 @@ type Service interface {
 	IsTrusted() bool
 	PromptTrust() bool
 	OpenAccessibilitySettings() error
+	IsInputMonitoringTrusted() bool
+	RequestInputMonitoring() bool
+	OpenInputMonitoringSettings() error
+	LogiDeviceStatus() string
+	ReconnectLogiDevices()
 	FrontmostApp() AppInfo
 	RunningApps() []AppInfo
 	AppIconPNG(bundleID string) []byte
