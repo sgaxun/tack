@@ -1,13 +1,10 @@
 # Tack
 
-**Pin one input method. Stay in it, in every app.**
+**Pin one input method. Navigate with right-click gestures. Everywhere on macOS.**
 
-Tack is a tiny macOS menu bar app that keeps your chosen input method locked. Switch apps,
-switch windows, paste from somewhere else — the input method you pinned stays put, instead of
-each app silently restoring the one it remembers.
+Tack is a tiny macOS menu bar app that keeps your chosen input method locked and adds customizable global right-click & scroll-wheel mouse gestures with a translucent trail and center-screen HUD.
 
-Written entirely in Go with [MyGo](https://mygo.run) — no Objective-C, no Swift, no cgo, no
-webview. The menu bar shows a single pin and nothing else.
+Written in Go and Swift with [MyGo](https://mygo.run) (`v1.0.0-beta.9`) — no cgo, no webview, no Electron. The menu bar shows a single pin and nothing else.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black.svg)](#requirements)
@@ -69,26 +66,39 @@ Details that matter, all learned the hard way:
 
 ## Features
 
+### Input Method Pinning
 - **Lock** any keyboard layout or input method, from the menu.
 - **Switch** sources from the same menu — picking one makes it the lock target.
 - **Icon only** in the menu bar; the pin is crossed out while the lock is paused. Hover for the
   current source.
 - **Live list**: install a new input method and the menu picks it up, or click *刷新输入法列表*.
+
+### Global Right-Click & Wheel Gestures
+- **Right-click stroke & wheel gestures**: draw 8-direction strokes (`↑ ↓ ← → ↖ ↗ ↙ ↘`, 1–4 segments) or hold right-click and scroll up/down (`⇅↑` / `⇅↓`). Normal right-click menus stay untouched below the drag threshold.
+- **Translucent trail & center-screen HUD**: real-time stroke trail and action preview on any display or fullscreen app, plus animated directional previews in Settings.
+- **Cancel anytime**: press `Esc` or pause moving (configurable idle timeout) to cancel mid-gesture.
+- **3 action types**:
+  - **Keyboard shortcuts** (customizable via built-in shortcut recorder)
+  - **11 native macOS system actions** (Quit App bypassing "Hold ⌘Q", Hide App, Hide Others, Minimize Window, Maximize/Fill Screen, Toggle Fullscreen, Switch to Previous App, Mission Control, Lock Screen, Media Play/Pause, Mute)
+  - **Open App / URL / Shell command**
+- **Per-app rules & exclusions**: configure app-specific gesture overrides, or exclude apps from the menu bar or Settings (with app icons & JSON import/export).
+- **Accessibility permission**: only required when mouse gestures are enabled; Tack detects permission changes live without restarting.
+
+### General
 - **Launch at login**, from the menu.
-- **Light**: no windows, no webview, no cgo. Idle CPU ≈ 0.1 %, memory ≈ 22 MB (`phys_footprint`).
+- **Light**: menu bar resident (`LSUIElement`), Settings window created on demand.
 
 ### The menu
 
 ```
-当前：微信输入法
+已锁定：微信输入法　当前：微信输入法
 ────────────
 ✓ 锁定输入法
+  锁定到 ▸
 ────────────
-锁定到
-  ✓ 微信输入法
-    ABC
-    豆包输入法
-  刷新输入法列表
+✓ 启用右键手势
+  在「Finder」中禁用手势
+  手势设置…
 ────────────
   开机自动启动
   关于 Tack
@@ -123,12 +133,15 @@ poll tick.
 ### Project layout
 
 ```
-main.go                    state, menu, polling and back-off
-internal/tis/tis.go        purego bindings for Carbon's TIS API
-cmd/icon/main.go           draws the app icon and the two menu bar icons
-cmd/tisctl/main.go         a small input source CLI, for debugging
-mygo.json                  name, identifier, version, LSUIElement
-scripts/                   signing, notarization, release
+main.go                         state, menu, TIS polling and gesture dispatch
+settings.go                     native MyGo UI Settings window
+internal/tis/tis.go             purego bindings for Carbon's TIS API
+internal/gesture/               8-direction + angular recognizer, rules, import/export
+modules/gesture/                MyGo Swift native module (CGEventTap, HUD, AX, media)
+cmd/icon/main.go                draws the app icon and the two menu bar icons
+cmd/tisctl/main.go              a small input source CLI, for debugging
+mygo.json                       name, identifier, version, LSUIElement
+scripts/                        signing, notarization, release
 ```
 
 The configuration lives in `~/Library/Application Support/Tack/config.json`:

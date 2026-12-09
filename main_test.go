@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"tack/internal/gesture"
+	gesturemod "tack/modules/gesture"
 )
 
 func TestTrayIcon(t *testing.T) {
@@ -65,5 +68,76 @@ func TestConfigPathUsesApplicationSupport(t *testing.T) {
 	want := filepath.Join(home, "Library", "Application Support", "Tack", "config.json")
 	if got != want {
 		t.Errorf("configPath() = %q, want %q", got, want)
+	}
+}
+
+func TestLoadNormalizesGestureConfigAndPreservesLegacyFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("TACK_CONFIG", path)
+
+	// Missing file (first run) still normalizes gesture defaults.
+	first := &app{}
+	first.load()
+	if !first.firstRun {
+		t.Fatal("expected firstRun = true")
+	}
+	if len(first.cfg.Gesture.Rules) != 5 {
+		t.Errorf("first-run gesture rules = %d, want 5", len(first.cfg.Gesture.Rules))
+	}
+	if !first.cfg.Gesture.Enabled {
+		t.Error("expected first-run gesture enabled = true")
+	}
+
+	// Legacy config without "gesture" key preserves locked/lockedID and populates defaults.
+	if err := os.WriteFile(path, []byte(`{"locked":true,"lockedID":"com.apple.keylayout.ABC"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacy := &app{}
+	legacy.load()
+	if !legacy.cfg.Locked || legacy.cfg.LockedID != "com.apple.keylayout.ABC" {
+		t.Errorf("legacy fields lost: %+v", legacy.cfg)
+	}
+	if len(legacy.cfg.Gesture.Rules) != 5 || legacy.cfg.Gesture.Threshold != 12 {
+		t.Errorf("gesture defaults not normalized: %+v", legacy.cfg.Gesture)
+	}
+}
+
+func TestToggleExcludeFrontAppAndNativeConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("TACK_CONFIG", path)
+
+	a := &app{}
+	a.load()
+	a.lastFrontApp = gesturemod.AppInfo{BundleID: "com.apple.Safari", Name: "Safari"}
+
+	a.toggleExcludeFrontApp(true)
+	if !isBundleExcluded(a.cfg.Gesture.Excluded, "com.apple.Safari") {
+		t.Fatal("expected com.apple.Safari to be excluded")
+	}
+	native := a.toNativeGestureConfig(a.cfg.Gesture)
+	if len(native.ExcludedBundleIDs) != 1 || native.ExcludedBundleIDs[0] != "com.apple.Safari" {
+		t.Errorf("ExcludedBundleIDs = %v, want [com.apple.Safari]", native.ExcludedBundleIDs)
+	}
+
+	a.toggleExcludeFrontApp(false)
+	if isBundleExcluded(a.cfg.Gesture.Excluded, "com.apple.Safari") {
+		t.Fatal("expected com.apple.Safari to be removed from exclusions")
+	}
+
+	// Verify custom rule round-trips through save/load.
+	a.cfg.Gesture.Rules = append(a.cfg.Gesture.Rules, gesture.Rule{
+		ID:      "custom-1",
+		Name:    "Open URL",
+		Enabled: true,
+		Pattern: []gesture.Dir{gesture.DirU, gesture.DirR},
+		Action:  gesture.ActionCommand,
+		Command: "https://example.com",
+	})
+	a.save()
+
+	b := &app{}
+	b.load()
+	if len(b.cfg.Gesture.Rules) != 6 {
+		t.Errorf("reloaded rules = %d, want 6", len(b.cfg.Gesture.Rules))
 	}
 }

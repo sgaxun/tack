@@ -14,8 +14,11 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 
+	"tack/internal/gesture"
 	"tack/internal/tis"
+	gesturemod "tack/modules/gesture"
 )
 
 // trayPNG is the menu bar icon, the same pin as the app icon, in black and
@@ -36,7 +39,8 @@ type config struct {
 	LockedID string `json:"lockedID"`
 	// Seen lists the input sources at the last refresh, so that a source the
 	// user installs shows up without relaunching.
-	Seen string `json:"seen,omitempty"`
+	Seen    string         `json:"seen,omitempty"`
+	Gesture gesture.Config `json:"gesture"`
 }
 
 // app is the state of the app: the configuration, the input sources the
@@ -53,6 +57,19 @@ type app struct {
 
 	tray *mygo.Tray
 	menu *mygo.Menu
+
+	gestureSvc      gesturemod.Service
+	gestureMu       sync.Mutex
+	gesturePoints   []gesture.Point
+	lastHUDLabel    string
+	lastHUDDetail   string
+	lastHUDMatched  bool
+	tapRunning      bool
+	trusted         bool
+	lastFrontApp    gesturemod.AppInfo
+	settingsWin     *mygo.Window
+	settingsTrusted *ui.Signal[bool]
+	settingsSync    func(gesture.Config)
 
 	// The state the menu was last drawn from, to skip redraws that change
 	// nothing: update runs on every input source change.
@@ -74,7 +91,6 @@ func configPath() string {
 
 func (a *app) load() {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	data, err := os.ReadFile(configPath())
 	if err != nil {
 		// The app was called IMLock at first: keep its settings.
@@ -84,9 +100,18 @@ func (a *app) load() {
 	}
 	if err != nil {
 		a.firstRun = true
+		gesture.NormalizeConfig(&a.cfg.Gesture)
+		a.mu.Unlock()
 		return
 	}
 	_ = json.Unmarshal(data, &a.cfg)
+	prevVer := a.cfg.Gesture.ConfigVersion
+	gesture.NormalizeConfig(&a.cfg.Gesture)
+	migrated := a.cfg.Gesture.ConfigVersion != prevVer
+	a.mu.Unlock()
+	if migrated {
+		a.save()
+	}
 }
 
 func (a *app) save() {
@@ -255,6 +280,41 @@ func (a *app) buildMenu() {
 			Click: func(*mygo.MenuItem, *mygo.Window) { mygo.RunOnMain(a.reload) },
 		},
 		mygo.Separator(),
+		&mygo.MenuItem{
+			ID:    "gesture_enabled",
+			Label: "启用右键手势",
+			Type:  mygo.MenuItemCheckbox,
+			Click: func(item *mygo.MenuItem, _ *mygo.Window) {
+				a.setGestureEnabled(item.Checked)
+			},
+		},
+		&mygo.MenuItem{
+			ID:     "gesture_perm",
+			Label:  "⚠ 需要辅助功能权限（点击开启）",
+			Hidden: true,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				if a.gestureSvc != nil {
+					a.gestureSvc.PromptTrust()
+					_ = a.gestureSvc.OpenAccessibilitySettings()
+				}
+			},
+		},
+		&mygo.MenuItem{
+			ID:    "gesture_exclude_front",
+			Label: "在当前应用中禁用手势",
+			Type:  mygo.MenuItemCheckbox,
+			Click: func(item *mygo.MenuItem, _ *mygo.Window) {
+				a.toggleExcludeFrontApp(item.Checked)
+			},
+		},
+		&mygo.MenuItem{
+			ID:    "gesture_settings",
+			Label: "手势设置…",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				mygo.RunOnMain(a.openSettings)
+			},
+		},
+		mygo.Separator(),
 		&mygo.MenuItem{ID: "login", Label: "开机自动启动", Type: mygo.MenuItemCheckbox, Click: func(item *mygo.MenuItem, _ *mygo.Window) {
 			a.setLogin(item.Checked)
 		}},
@@ -318,7 +378,14 @@ func (a *app) update() {
 
 	// Every edit of the menu is a round trip to AppKit; skip the ones that
 	// would set what is already set.
-	key := fmt.Sprintf("%v|%s|%s|%s|%v", st.cfg.Locked, st.cfg.LockedID, st.current, st.err, a.loginNow())
+	a.mu.Lock()
+	trusted := a.trusted
+	front := a.lastFrontApp
+	a.mu.Unlock()
+	frontExcluded := isBundleExcluded(st.cfg.Gesture.Excluded, front.BundleID)
+	key := fmt.Sprintf("%v|%s|%s|%s|%v|%v|%v|%s|%v",
+		st.cfg.Locked, st.cfg.LockedID, st.current, st.err, a.loginNow(),
+		st.cfg.Gesture.Enabled, trusted, front.BundleID, frontExcluded)
 	if key == a.drawn && a.menu != nil {
 		return
 	}
@@ -355,6 +422,27 @@ func (a *app) update() {
 	if it := a.menu.ItemByID("login"); it != nil {
 		it.SetChecked(a.loginNow())
 	}
+	if it := a.menu.ItemByID("gesture_enabled"); it != nil {
+		it.SetChecked(st.cfg.Gesture.Enabled)
+	}
+	if it := a.menu.ItemByID("gesture_perm"); it != nil {
+		it.SetVisible(!trusted)
+	}
+	if it := a.menu.ItemByID("gesture_exclude_front"); it != nil {
+		if front.BundleID == "" {
+			it.SetLabel("在当前应用中禁用手势")
+			it.SetEnabled(false)
+			it.SetChecked(false)
+		} else {
+			name := front.Name
+			if name == "" {
+				name = front.BundleID
+			}
+			it.SetLabel("在「" + name + "」中禁用手势")
+			it.SetEnabled(true)
+			it.SetChecked(frontExcluded)
+		}
+	}
 }
 
 func (a *app) loginNow() bool {
@@ -373,11 +461,16 @@ func (a *app) loop() {
 	ticker := time.NewTicker(120 * time.Millisecond)
 	defer ticker.Stop()
 	var (
-		misses   int       // selects that came back
-		awaiting time.Time // when the last select was made
-		nextTry  time.Time
+		misses          int       // selects that came back
+		awaiting        time.Time // when the last select was made
+		nextTry         time.Time
+		lastGesturePoll time.Time
 	)
 	for range ticker.C {
+		if a.gestureSvc != nil && time.Since(lastGesturePoll) >= time.Second {
+			lastGesturePoll = time.Now()
+			a.pollGestureState()
+		}
 		a.mu.Lock()
 		locked := a.cfg.Locked
 		target := a.cfg.LockedID
@@ -451,6 +544,320 @@ func (a *app) loop() {
 	}
 }
 
+func isBundleExcluded(list []gesture.ExcludedApp, bundleID string) bool {
+	if bundleID == "" {
+		return false
+	}
+	for _, ex := range list {
+		if ex.BundleID == bundleID {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig {
+	excluded := make([]string, 0, len(cfg.Excluded))
+	for _, ex := range cfg.Excluded {
+		if ex.BundleID != "" {
+			excluded = append(excluded, ex.BundleID)
+		}
+	}
+	return gesturemod.NativeConfig{
+		Threshold:         cfg.Threshold,
+		IdleCancelMs:      cfg.IdleCancelMs,
+		ShowTrail:         cfg.ShowTrail,
+		ShowHUD:           cfg.ShowHUD,
+		TrailColor:        cfg.TrailColor,
+		TrailWidth:        cfg.TrailWidth,
+		ExcludedBundleIDs: excluded,
+	}
+}
+
+func (a *app) initGesture() {
+	svc, err := gesturemod.NewService()
+	if err != nil {
+		if a.debug {
+			log.Println("gesture service:", err)
+		}
+		return
+	}
+	a.mu.Lock()
+	a.gestureSvc = svc
+	cfg := a.cfg.Gesture
+	trusted := svc.IsTrusted()
+	a.trusted = trusted
+	front := svc.FrontmostApp()
+	if front.BundleID != "" && front.BundleID != "dev.sgaxun.tack" {
+		a.lastFrontApp = front
+	}
+	a.mu.Unlock()
+
+	svc.SetConfig(a.toNativeGestureConfig(cfg))
+	if cfg.Enabled && trusted {
+		if err := svc.Start(a.handleGestureEvent); err == nil {
+			a.mu.Lock()
+			a.tapRunning = true
+			a.mu.Unlock()
+		} else if a.debug {
+			log.Println("gesture start:", err)
+		}
+	}
+}
+
+func (a *app) syncGestureTap() {
+	a.mu.Lock()
+	svc := a.gestureSvc
+	enabled := a.cfg.Gesture.Enabled
+	trusted := a.trusted
+	running := a.tapRunning
+	a.mu.Unlock()
+
+	if svc == nil {
+		return
+	}
+	if enabled && trusted && !running {
+		if err := svc.Start(a.handleGestureEvent); err == nil {
+			a.mu.Lock()
+			a.tapRunning = true
+			a.mu.Unlock()
+		} else if a.debug {
+			log.Println("gesture start:", err)
+		}
+	} else if (!enabled || !trusted) && running {
+		svc.Stop()
+		a.mu.Lock()
+		a.tapRunning = false
+		a.mu.Unlock()
+	}
+}
+
+func (a *app) applyGestureConfig(cfg gesture.Config) {
+	a.applyGestureConfigWithSource(cfg, false)
+}
+
+func (a *app) applyGestureConfigWithSource(cfg gesture.Config, fromSettings bool) {
+	gesture.NormalizeConfig(&cfg)
+	a.mu.Lock()
+	a.cfg.Gesture = cfg
+	svc := a.gestureSvc
+	win := a.settingsWin
+	syncFn := a.settingsSync
+	a.mu.Unlock()
+
+	a.save()
+	if svc != nil {
+		svc.SetConfig(a.toNativeGestureConfig(cfg))
+	}
+	a.syncGestureTap()
+	if !fromSettings && win != nil && syncFn != nil {
+		win.Update(func() {
+			syncFn(cfg)
+		})
+	}
+	if mygo.App.IsReady() {
+		mygo.RunOnMain(a.update)
+	}
+}
+
+func (a *app) setGestureEnabled(enabled bool) {
+	a.mu.Lock()
+	cfg := a.cfg.Gesture
+	cfg.Enabled = enabled
+	svc := a.gestureSvc
+	trusted := a.trusted
+	a.mu.Unlock()
+	if enabled && svc != nil && !trusted {
+		svc.PromptTrust()
+	}
+	a.applyGestureConfig(cfg)
+}
+
+func (a *app) toggleExcludeFrontApp(exclude bool) {
+	a.mu.Lock()
+	front := a.lastFrontApp
+	cfg := a.cfg.Gesture
+	a.mu.Unlock()
+
+	if front.BundleID == "" {
+		return
+	}
+	next := make([]gesture.ExcludedApp, 0, len(cfg.Excluded)+1)
+	for _, ex := range cfg.Excluded {
+		if ex.BundleID != front.BundleID {
+			next = append(next, ex)
+		}
+	}
+	if exclude {
+		next = append(next, gesture.ExcludedApp{
+			BundleID: front.BundleID,
+			Name:     front.Name,
+		})
+	}
+	cfg.Excluded = next
+	a.applyGestureConfig(cfg)
+}
+
+func (a *app) pollGestureState() {
+	svc := a.gestureSvc
+	if svc == nil {
+		return
+	}
+	trusted := svc.IsTrusted()
+	front := svc.FrontmostApp()
+
+	a.mu.Lock()
+	prevTrusted := a.trusted
+	a.trusted = trusted
+	prevFront := a.lastFrontApp
+	if front.BundleID != "" && front.BundleID != "dev.sgaxun.tack" {
+		a.lastFrontApp = front
+	}
+	curFront := a.lastFrontApp
+	win := a.settingsWin
+	trustedSig := a.settingsTrusted
+	a.mu.Unlock()
+
+	if trusted != prevTrusted {
+		a.syncGestureTap()
+		if win != nil && trustedSig != nil {
+			win.Update(func() {
+				trustedSig.Set(trusted)
+			})
+		}
+	}
+	if trusted != prevTrusted || curFront.BundleID != prevFront.BundleID {
+		mygo.RunOnMain(a.update)
+	}
+}
+
+func (a *app) handleGestureEvent(ev gesturemod.Event) {
+	switch ev.Kind {
+	case "start":
+		a.gestureMu.Lock()
+		a.gesturePoints = []gesture.Point{{X: ev.X, Y: ev.Y}}
+		a.lastHUDLabel = ""
+		a.lastHUDDetail = ""
+		a.lastHUDMatched = false
+		a.gestureMu.Unlock()
+		if a.gestureSvc != nil {
+			a.gestureSvc.UpdateHUD("", "", false)
+		}
+
+	case "move":
+		a.gestureMu.Lock()
+		a.gesturePoints = append(a.gesturePoints, gesture.Point{X: ev.X, Y: ev.Y})
+		pts := append([]gesture.Point(nil), a.gesturePoints...)
+		a.gestureMu.Unlock()
+
+		if a.gestureSvc == nil {
+			return
+		}
+		a.mu.Lock()
+		rules := a.cfg.Gesture.Rules
+		a.mu.Unlock()
+
+		var label, detail string
+		var matched bool
+		if rule, pat, ok := gesture.MatchPointsForApp(rules, pts, ev.BundleID); ok {
+			label, detail, matched = rule.Name, ruleActionSummary(rule), true
+			_ = pat
+		} else if len(pat) > 0 {
+			label, detail, matched = gesture.PatternDisplay(pat), "未匹配手势", false
+		}
+
+		a.gestureMu.Lock()
+		changed := label != a.lastHUDLabel || detail != a.lastHUDDetail || matched != a.lastHUDMatched
+		if changed {
+			a.lastHUDLabel = label
+			a.lastHUDDetail = detail
+			a.lastHUDMatched = matched
+		}
+		a.gestureMu.Unlock()
+		if changed {
+			a.gestureSvc.UpdateHUD(label, detail, matched)
+		}
+
+	case "end":
+		a.gestureMu.Lock()
+		pts := append(append([]gesture.Point(nil), a.gesturePoints...), gesture.Point{X: ev.X, Y: ev.Y})
+		a.gesturePoints = nil
+		a.lastHUDLabel = ""
+		a.lastHUDDetail = ""
+		a.lastHUDMatched = false
+		a.gestureMu.Unlock()
+
+		a.mu.Lock()
+		rules := a.cfg.Gesture.Rules
+		svc := a.gestureSvc
+		a.mu.Unlock()
+
+		rule, _, ok := gesture.MatchPointsForApp(rules, pts, ev.BundleID)
+		if !ok {
+			return
+		}
+		a.executeGestureRule(rule, svc)
+
+	case "wheel_up", "wheel_down":
+		trigger := gesture.TriggerWheelUp
+		if ev.Kind == "wheel_down" {
+			trigger = gesture.TriggerWheelDown
+		}
+		a.mu.Lock()
+		rules := a.cfg.Gesture.Rules
+		svc := a.gestureSvc
+		a.mu.Unlock()
+
+		rule, ok := gesture.MatchWheelForApp(rules, trigger, ev.BundleID)
+		if !ok {
+			return
+		}
+		if svc != nil {
+			svc.FlashHUD(rule.Name, ruleActionSummary(rule), true)
+		}
+		a.executeGestureRule(rule, svc)
+
+	case "cancel":
+		a.gestureMu.Lock()
+		a.gesturePoints = nil
+		a.lastHUDLabel = ""
+		a.lastHUDDetail = ""
+		a.lastHUDMatched = false
+		a.gestureMu.Unlock()
+	}
+}
+
+func (a *app) executeGestureRule(rule gesture.Rule, svc gesturemod.Service) {
+	if rule.Action == gesture.ActionCommand {
+		cmd := rule.Command
+		go func() {
+			if err := gesture.RunCommand(cmd); err != nil && a.debug {
+				log.Println("gesture command:", err)
+			}
+		}()
+		return
+	}
+	if svc == nil {
+		return
+	}
+	if rule.Action == gesture.ActionSystem {
+		sysAct := rule.SystemAction
+		go func() {
+			if err := svc.PerformSystemAction(sysAct); err != nil && a.debug {
+				log.Println("gesture system action:", err)
+			}
+		}()
+		return
+	}
+	if key, cmd, opt, ctrl, shift, ok := gesture.ParseAccelerator(rule.Shortcut); ok {
+		go func() {
+			if err := svc.SendShortcut(key, cmd, opt, ctrl, shift); err != nil && a.debug {
+				log.Println("gesture shortcut:", err)
+			}
+		}()
+	}
+}
+
 func main() {
 	a := &app{debug: os.Getenv("TACK_DEBUG") == "1"}
 	a.load()
@@ -475,6 +882,7 @@ func main() {
 			return
 		}
 		a.tray = tray
+		a.initGesture()
 		a.buildMenu()
 		go a.loop()
 	})
