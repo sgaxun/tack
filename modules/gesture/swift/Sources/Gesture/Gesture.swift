@@ -983,7 +983,8 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         if type == .keyDown && !tracking && !cfg.switcherHotkeyKey.isEmpty {
             let isSelfFront = (Bundle.main.bundleIdentifier != nil && frontBundleID == Bundle.main.bundleIdentifier)
-            if !isSelfFront || switcher.isVisible {
+            let isCmdTab = cfg.switcherHotkeyCmd && !cfg.switcherHotkeyOpt && !cfg.switcherHotkeyCtrl && !cfg.switcherHotkeyShift && cfg.switcherHotkeyKey.lowercased() == "tab"
+            if !isSelfFront || switcher.isVisible || isCmdTab {
                 if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
                    let wantCode = Self.virtualKeyCode(for: cfg.switcherHotkeyKey),
                    CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {

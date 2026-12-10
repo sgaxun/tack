@@ -315,6 +315,27 @@ func formatAcceleratorFromKeyEvent(ev ui.KeyEvent) (string, bool) {
 	return strings.Join(parts, "+"), true
 }
 
+func switcherHotkeyWarning(accel string) string {
+	key, cmd, opt, ctrl, shift, ok := gesture.ParseAccelerator(accel)
+	if !ok {
+		return ""
+	}
+	switch {
+	case cmd && !opt && !ctrl && !shift && key == "tab":
+		return "提示：⌘⇥ 在 Tack 运行期间将自动接管 macOS 原生应用切换器；若同时使用 AltTab、Raycast 等工具请避免重复占用"
+	case cmd && !opt && !ctrl && !shift && key == "space":
+		return "注意：⌘Space 通常为 macOS 聚焦搜索或输入法切换快捷键，设置后将被 Tack 全局拦截"
+	case ctrl && !cmd && !opt && !shift && key == "space":
+		return "注意：⌃Space 通常为 macOS 输入法切换快捷键，设置后将被 Tack 全局拦截"
+	case cmd && !opt && !ctrl && !shift && (key == "q" || key == "w" || key == "h" || key == "m" || key == "c" || key == "v" || key == "z"):
+		return "注意：该快捷键为常用系统/编辑快捷键，设置后将在全局被 Tack 拦截"
+	case ctrl && !cmd && !opt && !shift && (key == "up" || key == "down" || key == "left" || key == "right"):
+		return "注意：该快捷键为 macOS 调度中心/桌面切换快捷键，设置后将被 Tack 全局拦截"
+	default:
+		return ""
+	}
+}
+
 func shortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
 	recording := ui.NewSignal(false)
 	var field ui.Element
@@ -350,7 +371,7 @@ func shortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
 			}
 			return false
 		}
-		if ev.Key == ui.KeyTab {
+		if ev.Key == ui.KeyTab && ev.Mods&(ui.Super|ui.Ctrl|ui.Alt|ui.Shift) == 0 {
 			recording.Set(false)
 			return false
 		}
@@ -2537,8 +2558,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
 							pageHeader("窗口切换", "固定常用应用顺序、悬停查看多窗口缩略图与未读消息角标")
-							// Compact single-row hotkey bar
-							ui.Row().Style(
+							// Hotkey bar with quick presets and system-shortcut conflict notice
+							ui.Column().Style(
 								s.Width(s.Fill),
 								s.NoShrink(true),
 								s.Background(s.Palette.Surface),
@@ -2546,18 +2567,36 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								s.BorderColor(s.Palette.Border),
 								s.Radius(10),
 								s.Padding(10, 14),
-								s.Align(s.Center),
-								s.Gap(10),
+								s.Gap(6),
 							).Children(func() {
-								ui.Text("呼出快捷键").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.NoShrink(true))
-								shortcutRecorderField(switcherShortcutSig)
-								ui.Button("测试呼出").OnClick(func() {
-									if a.gestureSvc == nil {
-										return
-									}
-									go func() {
-										_ = a.gestureSvc.PerformSystemAction(gesture.SystemWindowSwitcher)
-									}()
+								ui.Row().Style(
+									s.Width(s.Fill),
+									s.Align(s.Center),
+									s.Gap(10),
+								).Children(func() {
+									ui.Text("呼出快捷键").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.NoShrink(true))
+									shortcutRecorderField(switcherShortcutSig)
+									ui.Button("设为 ⌘⇥").OnClick(func() {
+										switcherShortcutSig.Set("Super+Tab")
+									})
+									ui.Button("设为 ⌥⇥").OnClick(func() {
+										switcherShortcutSig.Set("Alt+Tab")
+									})
+									ui.Button("测试呼出").OnClick(func() {
+										if a.gestureSvc == nil {
+											return
+										}
+										go func() {
+											_ = a.gestureSvc.PerformSystemAction(gesture.SystemWindowSwitcher)
+										}()
+									})
+								})
+								ui.Show(func() bool {
+									return switcherHotkeyWarning(switcherShortcutSig.Get()) != ""
+								}, func() {
+									ui.Text(func() string {
+										return switcherHotkeyWarning(switcherShortcutSig.Get())
+									}).Style(s.FontSize(11), s.TextColor(s.Palette.Warning))
 								})
 							})
 
