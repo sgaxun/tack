@@ -87,6 +87,7 @@ func (c config) autoCheckUpdateEnabled() bool {
 func exportFullConfigJSON(c config) ([]byte, error) {
 	gesture.NormalizeConfig(&c.Gesture)
 	c.Display = display.NormalizeConfig(c.Display)
+	c.BLE = ble.NormalizeConfig(c.BLE)
 	return json.MarshalIndent(c, "", "  ")
 }
 
@@ -102,6 +103,7 @@ func importFullConfigJSON(data []byte, fallback config) (config, error) {
 		}
 		gesture.NormalizeConfig(&next.Gesture)
 		next.Display = display.NormalizeConfig(next.Display)
+		next.BLE = ble.NormalizeConfig(next.BLE)
 		return next, nil
 	}
 	gcfg, err := gesture.ImportConfigJSON(data)
@@ -153,8 +155,9 @@ type app struct {
 	settingsTabSig       *ui.Signal[int]
 	settingsSync         func(gesture.Config)
 	settingsUpdateSync   func(updateState)
-	settingsInputSync    func(locked bool, lockedID, current string, sources []tis.Source)
-	settingsDisplaySync  func()
+	settingsInputSync     func(locked bool, lockedID, current string, sources []tis.Source)
+	settingsDisplaySync   func()
+	settingsBluetoothSync func()
 
 	updateMu    sync.Mutex
 	updateState updateState
@@ -792,6 +795,7 @@ func (a *app) initGesture() {
 	svc.SetAuxEventHandler(a.handleGestureEvent)
 	svc.SetConfig(a.toNativeGestureConfig(cfg))
 	_ = svc.SetBLEConfig(toNativeBLEConfig(bleCfg))
+	_ = svc.SetBluetoothDeviceSettings(toNativeBluetoothDeviceSettings(bleCfg))
 	_ = svc.SetSyncExternalBrightness(dispCfg.SyncExternalBrightness)
 	a.restoreKeepAwake(svc)
 	a.applyAutoDisconnectBuiltIn()
@@ -1363,6 +1367,53 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		a.mu.Unlock()
 		a.setBLEConfig(bleCfg)
 
+	case "bt_devices_changed":
+		go func() {
+			a.syncControlCenter()
+			a.notifySettingsBluetoothSync()
+		}()
+
+	case "cc_bt_connect":
+		if ev.Extra != "" {
+			a.mu.Lock()
+			svc := a.gestureSvc
+			a.mu.Unlock()
+			if svc != nil {
+				go func(id string) {
+					_ = svc.ConnectBluetoothDevice(id)
+					a.syncControlCenter()
+					a.notifySettingsBluetoothSync()
+				}(ev.Extra)
+			}
+		}
+
+	case "cc_bt_disconnect":
+		if ev.Extra != "" {
+			a.mu.Lock()
+			svc := a.gestureSvc
+			a.mu.Unlock()
+			if svc != nil {
+				go func(id string) {
+					_ = svc.DisconnectBluetoothDevice(id)
+					a.syncControlCenter()
+					a.notifySettingsBluetoothSync()
+				}(ev.Extra)
+			}
+		}
+
+	case "cc_bt_audio_output":
+		if ev.Extra != "" {
+			a.mu.Lock()
+			svc := a.gestureSvc
+			a.mu.Unlock()
+			if svc != nil {
+				go func(id string) {
+					_ = svc.SetBluetoothAudioOutput(id)
+					a.syncControlCenter()
+				}(ev.Extra)
+			}
+		}
+
 	case "cc_lock_now":
 		a.mu.Lock()
 		svc := a.gestureSvc
@@ -1414,6 +1465,15 @@ func toNativeBLEConfig(cfg ble.Config) gesturemod.BLEConfig {
 	}
 }
 
+func toNativeBluetoothDeviceSettings(cfg ble.Config) gesturemod.BluetoothDeviceSettings {
+	return gesturemod.BluetoothDeviceSettings{
+		ShowConnectHUD:         cfg.ShowConnectHUD,
+		LowBatteryAlertEnabled: cfg.LowBatteryAlertEnabled,
+		LowBatteryThreshold:    cfg.LowBatteryThreshold,
+		HiddenDeviceIDs:        append([]string(nil), cfg.HiddenDeviceIDs...),
+	}
+}
+
 func (a *app) setBLEConfig(cfg ble.Config) {
 	cfg = ble.NormalizeConfig(cfg)
 	a.mu.Lock()
@@ -1423,6 +1483,7 @@ func (a *app) setBLEConfig(cfg ble.Config) {
 	a.save()
 	if svc != nil {
 		_ = svc.SetBLEConfig(toNativeBLEConfig(cfg))
+		_ = svc.SetBluetoothDeviceSettings(toNativeBluetoothDeviceSettings(cfg))
 	}
 	a.syncControlCenter()
 }
@@ -1527,6 +1588,20 @@ func (a *app) syncControlCenterForce() {
 		})
 	}
 
+	var btDevices []gesturemod.BluetoothDeviceBattery
+	if st.cfg.BLE.ShowDevicesInControlCenter {
+		allBT, _ := svc.GetBluetoothDevices()
+		hidden := make(map[string]struct{}, len(st.cfg.BLE.HiddenDeviceIDs))
+		for _, id := range st.cfg.BLE.HiddenDeviceIDs {
+			hidden[id] = struct{}{}
+		}
+		for _, d := range allBT {
+			if _, ok := hidden[d.ID]; !ok {
+				btDevices = append(btDevices, d)
+			}
+		}
+	}
+
 	_ = svc.UpdateControlCenter(gesturemod.ControlCenterState{
 		BLEEnabled:        st.cfg.BLE.Enabled,
 		BLEDeviceName:     deviceName,
@@ -1554,6 +1629,8 @@ func (a *app) syncControlCenterForce() {
 		KeyboardBacklightOff:   visState.KeyboardBacklightOff,
 		SyncExternalBrightness: st.cfg.Display.SyncExternalBrightness,
 		DisplayPresets:         presetSummaries,
+		ShowBluetoothDevices:   st.cfg.BLE.ShowDevicesInControlCenter,
+		BluetoothDevices:       btDevices,
 	})
 }
 
@@ -1616,6 +1693,15 @@ func (a *app) reconnectBuiltInDisplayIfDisabled() {
 func (a *app) notifySettingsDisplaySync() {
 	a.mu.Lock()
 	syncFn := a.settingsDisplaySync
+	a.mu.Unlock()
+	if syncFn != nil {
+		syncFn()
+	}
+}
+
+func (a *app) notifySettingsBluetoothSync() {
+	a.mu.Lock()
+	syncFn := a.settingsBluetoothSync
 	a.mu.Unlock()
 	if syncFn != nil {
 		syncFn()

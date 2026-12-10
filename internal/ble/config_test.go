@@ -16,6 +16,9 @@ func TestDefaultConfig(t *testing.T) {
 	if !cfg.WakeOnProximity || !cfg.PauseMediaOnLock {
 		t.Fatalf("expected WakeOnProximity and PauseMediaOnLock true by default")
 	}
+	if !cfg.DeviceSettingsInitialized || !cfg.ShowConnectHUD || !cfg.ShowDevicesInControlCenter || !cfg.LowBatteryAlertEnabled || cfg.LowBatteryThreshold != 15 {
+		t.Fatalf("unexpected device settings defaults: %+v", cfg)
+	}
 }
 
 func TestNormalizeConfig(t *testing.T) {
@@ -26,13 +29,19 @@ func TestNormalizeConfig(t *testing.T) {
 	if cfg.LockDelaySeconds != 5 || cfg.NoSignalTimeoutSeconds != 10 {
 		t.Fatalf("zero timing should fill defaults: %+v", cfg)
 	}
+	if !cfg.DeviceSettingsInitialized || !cfg.ShowConnectHUD || !cfg.ShowDevicesInControlCenter || !cfg.LowBatteryAlertEnabled || cfg.LowBatteryThreshold != 15 {
+		t.Fatalf("legacy config should migrate device settings defaults: %+v", cfg)
+	}
 
 	clamped := NormalizeConfig(Config{
-		LockRSSI:               -50,
-		UnlockRSSI:             -70,
-		MinRSSI:                -150,
-		LockDelaySeconds:       200,
-		NoSignalTimeoutSeconds: 300,
+		LockRSSI:                  -50,
+		UnlockRSSI:                -70,
+		MinRSSI:                   -150,
+		LockDelaySeconds:          200,
+		NoSignalTimeoutSeconds:    300,
+		DeviceSettingsInitialized: true,
+		LowBatteryThreshold:       80,
+		HiddenDeviceIDs:           []string{" AA:BB ", "", "AA:BB", "CC:DD"},
 	})
 	if clamped.UnlockRSSI != clamped.LockRSSI {
 		t.Fatalf("expected UnlockRSSI >= LockRSSI, got %d < %d", clamped.UnlockRSSI, clamped.LockRSSI)
@@ -42,5 +51,11 @@ func TestNormalizeConfig(t *testing.T) {
 	}
 	if clamped.LockDelaySeconds != 60 || clamped.NoSignalTimeoutSeconds != 120 {
 		t.Fatalf("expected timings clamped to 60/120, got %d/%d", clamped.LockDelaySeconds, clamped.NoSignalTimeoutSeconds)
+	}
+	if clamped.LowBatteryThreshold != 50 {
+		t.Fatalf("expected LowBatteryThreshold clamped to 50, got %d", clamped.LowBatteryThreshold)
+	}
+	if len(clamped.HiddenDeviceIDs) != 2 || clamped.HiddenDeviceIDs[0] != "AA:BB" || clamped.HiddenDeviceIDs[1] != "CC:DD" {
+		t.Fatalf("expected deduplicated HiddenDeviceIDs, got %+v", clamped.HiddenDeviceIDs)
 	}
 }

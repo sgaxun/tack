@@ -88,6 +88,7 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     private let switcher = WindowSwitcherController()
     private let bleController = BLEUnlockController()
+    private let btDevicesController = BluetoothDevicesController()
     private let keepAwakeController = KeepAwakeController()
     private let displayManager = DisplayManager()
     @MainActor
@@ -100,6 +101,13 @@ final class MacGestureService: Service, @unchecked Sendable {
             let callback = self.auxEventHandler ?? self.onEvent
             self.lock.unlock()
             callback?(Event(kind: "ble_status_changed", x: 0, y: 0, bundleID: "", extra: ""))
+        }
+        btDevicesController.onDevicesChanged = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let callback = self.auxEventHandler ?? self.onEvent
+            self.lock.unlock()
+            callback?(Event(kind: "bt_devices_changed", x: 0, y: 0, bundleID: "", extra: ""))
         }
         keepAwakeController.onStatusChange = { [weak self] in
             guard let self else { return }
@@ -686,6 +694,30 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     func lockScreenNow() throws {
         bleController.lockScreenNow()
+    }
+
+    func setBluetoothDeviceSettings(cfg: BluetoothDeviceSettings) throws {
+        btDevicesController.setSettings(cfg)
+    }
+
+    func getBluetoothDevices() throws -> [BluetoothDeviceBattery] {
+        btDevicesController.getDevices()
+    }
+
+    func connectBluetoothDevice(deviceID: String) throws {
+        btDevicesController.connectDevice(id: deviceID)
+    }
+
+    func disconnectBluetoothDevice(deviceID: String) throws {
+        btDevicesController.disconnectDevice(id: deviceID)
+    }
+
+    func setBluetoothAudioOutput(deviceID: String) throws {
+        btDevicesController.setAudioOutput(id: deviceID)
+    }
+
+    func previewBluetoothHUD() throws {
+        btDevicesController.previewHUD()
     }
 
     func setAuxEventHandler(onEvent: @escaping @Sendable (Event) -> Void) {

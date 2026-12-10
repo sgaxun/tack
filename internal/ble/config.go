@@ -1,34 +1,47 @@
 package ble
 
-// Config configures Bluetooth proximity auto-lock and auto-unlock.
+import "strings"
+
+// Config configures Bluetooth proximity auto-lock/unlock and Bluetooth device battery/HUD.
 type Config struct {
-	Enabled                 bool   `json:"enabled"`
-	DeviceID                string `json:"deviceId"`
-	DeviceName              string `json:"deviceName"`
-	LockRSSI                int    `json:"lockRssi"`
-	UnlockRSSI              int    `json:"unlockRssi"`
-	MinRSSI                 int    `json:"minRssi"`
-	LockDelaySeconds        int    `json:"lockDelaySeconds"`
-	NoSignalTimeoutSeconds  int    `json:"noSignalTimeoutSeconds"`
-	WakeOnProximity         bool   `json:"wakeOnProximity"`
-	WakeWithoutUnlock       bool   `json:"wakeWithoutUnlock"`
-	PauseMediaOnLock        bool   `json:"pauseMediaOnLock"`
-	UseScreensaverToLock    bool   `json:"useScreensaverToLock"`
-	TurnOffDisplayOnLock    bool   `json:"turnOffDisplayOnLock"`
-	PassiveMode             bool   `json:"passiveMode"`
+	Enabled                    bool     `json:"enabled"`
+	DeviceID                   string   `json:"deviceId"`
+	DeviceName                 string   `json:"deviceName"`
+	LockRSSI                   int      `json:"lockRssi"`
+	UnlockRSSI                 int      `json:"unlockRssi"`
+	MinRSSI                    int      `json:"minRssi"`
+	LockDelaySeconds           int      `json:"lockDelaySeconds"`
+	NoSignalTimeoutSeconds     int      `json:"noSignalTimeoutSeconds"`
+	WakeOnProximity            bool     `json:"wakeOnProximity"`
+	WakeWithoutUnlock          bool     `json:"wakeWithoutUnlock"`
+	PauseMediaOnLock           bool     `json:"pauseMediaOnLock"`
+	UseScreensaverToLock       bool     `json:"useScreensaverToLock"`
+	TurnOffDisplayOnLock       bool     `json:"turnOffDisplayOnLock"`
+	PassiveMode                bool     `json:"passiveMode"`
+	DeviceSettingsInitialized  bool     `json:"deviceSettingsInitialized"`
+	ShowConnectHUD             bool     `json:"showConnectHud"`
+	ShowDevicesInControlCenter bool     `json:"showDevicesInControlCenter"`
+	LowBatteryAlertEnabled     bool     `json:"lowBatteryAlertEnabled"`
+	LowBatteryThreshold        int      `json:"lowBatteryThreshold"`
+	HiddenDeviceIDs            []string `json:"hiddenDeviceIds,omitempty"`
 }
 
 // DefaultConfig returns sensible defaults modeled after BLEUnlock.
 func DefaultConfig() Config {
 	return Config{
-		Enabled:                false,
-		LockRSSI:               -80,
-		UnlockRSSI:             -60,
-		MinRSSI:                -90,
-		LockDelaySeconds:       5,
-		NoSignalTimeoutSeconds: 10,
-		WakeOnProximity:        true,
-		PauseMediaOnLock:       true,
+		Enabled:                    false,
+		LockRSSI:                   -80,
+		UnlockRSSI:                 -60,
+		MinRSSI:                    -90,
+		LockDelaySeconds:           5,
+		NoSignalTimeoutSeconds:     10,
+		WakeOnProximity:            true,
+		PauseMediaOnLock:           true,
+		DeviceSettingsInitialized:  true,
+		ShowConnectHUD:             true,
+		ShowDevicesInControlCenter: true,
+		LowBatteryAlertEnabled:     true,
+		LowBatteryThreshold:        15,
 	}
 }
 
@@ -70,6 +83,38 @@ func NormalizeConfig(cfg Config) Config {
 		cfg.NoSignalTimeoutSeconds = 10
 	} else if cfg.NoSignalTimeoutSeconds > 120 {
 		cfg.NoSignalTimeoutSeconds = 120
+	}
+	if !cfg.DeviceSettingsInitialized {
+		cfg.ShowConnectHUD = true
+		cfg.ShowDevicesInControlCenter = true
+		cfg.LowBatteryAlertEnabled = true
+		if cfg.LowBatteryThreshold <= 0 {
+			cfg.LowBatteryThreshold = 15
+		}
+		cfg.DeviceSettingsInitialized = true
+	}
+	if cfg.LowBatteryThreshold <= 0 {
+		cfg.LowBatteryThreshold = 15
+	} else if cfg.LowBatteryThreshold < 5 {
+		cfg.LowBatteryThreshold = 5
+	} else if cfg.LowBatteryThreshold > 50 {
+		cfg.LowBatteryThreshold = 50
+	}
+	if len(cfg.HiddenDeviceIDs) > 0 {
+		seen := make(map[string]struct{}, len(cfg.HiddenDeviceIDs))
+		cleaned := make([]string, 0, len(cfg.HiddenDeviceIDs))
+		for _, id := range cfg.HiddenDeviceIDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			cleaned = append(cleaned, id)
+		}
+		cfg.HiddenDeviceIDs = cleaned
 	}
 	return cfg
 }

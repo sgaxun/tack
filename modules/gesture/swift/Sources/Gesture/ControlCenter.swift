@@ -34,7 +34,9 @@ final class ControlCenterController: NSObject {
         autoBrightness: false,
         keyboardBacklightOff: false,
         syncExternalBrightness: false,
-        displayPresets: []
+        displayPresets: [],
+        showBluetoothDevices: false,
+        bluetoothDevices: []
     )
 
     var onAction: ((String, String) -> Void)?
@@ -54,6 +56,13 @@ final class ControlCenterController: NSObject {
     private var kbBacklightToggle: CircleToggleButton?
     private var presetButton: NSButton?
     private var expandedDisplayIDs = Set<UInt32>()
+
+    private var btDevicesCard: NSView?
+    private var btDevicesStack: NSStackView?
+    private var btDevicesExpanded: Bool = true
+    private var btDisconnectedExpanded: Bool = false
+    private var lastBTDevicesKey: String = ""
+    private var connectingDeviceIDs = Set<String>()
 
     private var bleIconBg: NSView?
     private var bleIconView: NSImageView?
@@ -193,6 +202,24 @@ final class ControlCenterController: NSObject {
         ])
         displaysCard.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
         displaysStack = dStack
+
+        // 0.5 Bluetooth Devices & Battery Card
+        let btCard = makeCardView()
+        let btStack = NSStackView()
+        btStack.orientation = .vertical
+        btStack.alignment = .leading
+        btStack.spacing = 4
+        btStack.translatesAutoresizingMaskIntoConstraints = false
+        btCard.addSubview(btStack)
+        NSLayoutConstraint.activate([
+            btStack.topAnchor.constraint(equalTo: btCard.topAnchor, constant: 8),
+            btStack.leadingAnchor.constraint(equalTo: btCard.leadingAnchor, constant: 10),
+            btStack.trailingAnchor.constraint(equalTo: btCard.trailingAnchor, constant: -10),
+            btStack.bottomAnchor.constraint(equalTo: btCard.bottomAnchor, constant: -8),
+        ])
+        btCard.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        btDevicesCard = btCard
+        btDevicesStack = btStack
 
         // 1. BLE Card
         let bleCard = makeCardView()
@@ -376,6 +403,7 @@ final class ControlCenterController: NSObject {
         footerCard.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
 
         root.addArrangedSubview(displaysCard)
+        root.addArrangedSubview(btCard)
         root.addArrangedSubview(bleCard)
         root.addArrangedSubview(tilesRow)
         root.addArrangedSubview(keepAwakeTileView)
@@ -393,6 +421,7 @@ final class ControlCenterController: NSObject {
     private func refreshUI() {
         let s = currentState
         refreshDisplaysCard(state: s)
+        refreshBluetoothDevicesCard(state: s)
         bleSwitch?.state = s.bleEnabled ? .on : .off
 
         if s.bleEnabled {
@@ -463,6 +492,114 @@ final class ControlCenterController: NSObject {
             updateLabel?.stringValue = s.appVersion.isEmpty ? "检查更新…" : "检查更新 (\(s.appVersion))…"
             updateBadgeView?.isHidden = true
         }
+    }
+
+    private func refreshBluetoothDevicesCard(state s: ControlCenterState) {
+        guard let card = btDevicesCard, let stack = btDevicesStack else { return }
+        let shouldShow = s.showBluetoothDevices && !s.bluetoothDevices.isEmpty
+        if card.isHidden != !shouldShow {
+            card.isHidden = !shouldShow
+            resizePanelToFit()
+        }
+        guard shouldShow else { return }
+
+        for dev in s.bluetoothDevices where dev.connected {
+            connectingDeviceIDs.remove(dev.id)
+        }
+
+        let devKey = s.bluetoothDevices.map { d in
+            let conn = connectingDeviceIDs.contains(d.id) ? 1 : 0
+            return "\(d.id):\(d.name):\(d.kind):\(d.connected ? 1 : 0):\(d.batteryPercent):\(d.isCharging ? 1 : 0):\(d.onACPower ? 1 : 0):\(d.isAudioDevice ? 1 : 0):\(d.isCurrentAudioOutput ? 1 : 0):\(conn)"
+        }.joined(separator: "|") + "#exp:\(btDevicesExpanded ? 1 : 0)#disExp:\(btDisconnectedExpanded ? 1 : 0)"
+
+        guard devKey != lastBTDevicesKey else { return }
+        lastBTDevicesKey = devKey
+
+        for v in stack.arrangedSubviews {
+            stack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+
+        let header = BluetoothDevicesHeaderButton(
+            title: "设备与电量",
+            expanded: btDevicesExpanded
+        ) { [weak self] in
+            guard let self else { return }
+            self.btDevicesExpanded.toggle()
+            self.refreshBluetoothDevicesCard(state: self.currentState)
+        }
+        stack.addArrangedSubview(header)
+        header.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        if btDevicesExpanded {
+            let connectedDevices = s.bluetoothDevices.filter { $0.connected }
+            let disconnectedDevices = s.bluetoothDevices.filter { !$0.connected }
+
+            let makeRow: (BluetoothDeviceBattery) -> BluetoothDeviceRowView = { dev in
+                let isConnecting = self.connectingDeviceIDs.contains(dev.id)
+                return BluetoothDeviceRowView(
+                    device: dev,
+                    isConnecting: isConnecting,
+                    onPrimaryTap: { [weak self] in
+                        guard let self else { return }
+                        if !dev.connected {
+                            self.connectingDeviceIDs.insert(dev.id)
+                            self.refreshBluetoothDevicesCard(state: self.currentState)
+                            self.emit("cc_bt_connect", extra: dev.id)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+                                guard let self else { return }
+                                if self.connectingDeviceIDs.remove(dev.id) != nil {
+                                    self.refreshBluetoothDevicesCard(state: self.currentState)
+                                }
+                            }
+                        } else if dev.isAudioDevice && !dev.isCurrentAudioOutput {
+                            self.emit("cc_bt_audio_output", extra: dev.id)
+                        }
+                    },
+                    onConnect: { [weak self] in
+                        guard let self else { return }
+                        self.connectingDeviceIDs.insert(dev.id)
+                        self.refreshBluetoothDevicesCard(state: self.currentState)
+                        self.emit("cc_bt_connect", extra: dev.id)
+                    },
+                    onDisconnect: { [weak self] in
+                        self?.emit("cc_bt_disconnect", extra: dev.id)
+                    },
+                    onSetAudioOutput: { [weak self] in
+                        self?.emit("cc_bt_audio_output", extra: dev.id)
+                    }
+                )
+            }
+
+            for dev in connectedDevices {
+                let row = makeRow(dev)
+                stack.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
+
+            if !disconnectedDevices.isEmpty {
+                let disHeader = BluetoothDevicesHeaderButton(
+                    title: "未连接设备（\(disconnectedDevices.count)）",
+                    expanded: btDisconnectedExpanded,
+                    isSecondary: true
+                ) { [weak self] in
+                    guard let self else { return }
+                    self.btDisconnectedExpanded.toggle()
+                    self.refreshBluetoothDevicesCard(state: self.currentState)
+                }
+                stack.addArrangedSubview(disHeader)
+                disHeader.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+                if btDisconnectedExpanded {
+                    for dev in disconnectedDevices {
+                        let row = makeRow(dev)
+                        stack.addArrangedSubview(row)
+                        row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                    }
+                }
+            }
+        }
+        resizePanelToFit()
     }
 
     private func refreshDisplaysCard(state s: ControlCenterState) {
@@ -1877,4 +2014,263 @@ private final class InputSourceMenuItemView: NSView {
             onSelect()
         }
     }
+}
+
+@MainActor
+private final class BluetoothDevicesHeaderButton: NSView {
+    private let onToggle: () -> Void
+
+    init(title: String, expanded: Bool, isSecondary: Bool = false, onToggle: @escaping () -> Void) {
+        self.onToggle = onToggle
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: isSecondary ? 20 : 22).isActive = true
+
+        let titleLbl = NSTextField(labelWithString: title)
+        titleLbl.font = .systemFont(ofSize: isSecondary ? 11 : 12, weight: isSecondary ? .medium : .semibold)
+        titleLbl.textColor = isSecondary ? .secondaryLabelColor : .labelColor
+        titleLbl.translatesAutoresizingMaskIntoConstraints = false
+
+        let chev = NSImageView()
+        let cfg = NSImage.SymbolConfiguration(pointSize: isSecondary ? 9 : 10, weight: .semibold)
+        chev.image = NSImage(systemSymbolName: expanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        chev.contentTintColor = .secondaryLabelColor
+        chev.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(titleLbl)
+        addSubview(chev)
+        NSLayoutConstraint.activate([
+            titleLbl.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            titleLbl.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chev.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            chev.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onToggle()
+        }
+    }
+}
+
+@MainActor
+private final class BatteryCapsuleView: NSView {
+    private let percent: Int
+    private let isCharging: Bool
+    private let onACPower: Bool
+
+    init(percent: Int, isCharging: Bool, onACPower: Bool) {
+        self.percent = max(0, min(100, percent))
+        self.isCharging = isCharging
+        self.onACPower = onACPower
+        super.init(frame: NSRect(x: 0, y: 0, width: 26, height: 12))
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: 26).isActive = true
+        heightAnchor.constraint(equalToConstant: 12).isActive = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bodyRect = NSRect(x: 0.5, y: 0.5, width: 22, height: 11)
+        let capRect = NSRect(x: 23.2, y: 3.5, width: 2, height: 5)
+        let isLow = percent <= 15 && !isCharging && !onACPower
+        let strokeColor: NSColor = isLow ? .systemRed : NSColor.secondaryLabelColor.withAlphaComponent(0.65)
+        let fillColor: NSColor
+        if isCharging || onACPower {
+            fillColor = .systemGreen
+        } else if percent <= 15 {
+            fillColor = .systemRed
+        } else if percent <= 25 {
+            fillColor = .systemOrange
+        } else {
+            fillColor = .systemGreen
+        }
+
+        let bodyPath = NSBezierPath(roundedRect: bodyRect, xRadius: 2.5, yRadius: 2.5)
+        strokeColor.setStroke()
+        bodyPath.lineWidth = 1.0
+        bodyPath.stroke()
+
+        let capPath = NSBezierPath(roundedRect: capRect, xRadius: 1.0, yRadius: 1.0)
+        strokeColor.setFill()
+        capPath.fill()
+
+        let innerMaxW: CGFloat = 18.0
+        let fillW = max(2.0, innerMaxW * CGFloat(percent) / 100.0)
+        let fillRect = NSRect(x: 2.5, y: 2.5, width: fillW, height: 7)
+        let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 1.5, yRadius: 1.5)
+        fillColor.setFill()
+        fillPath.fill()
+    }
+}
+
+@MainActor
+private final class BluetoothDeviceRowView: NSView {
+    private let device: BluetoothDeviceBattery
+    private let onPrimaryTap: () -> Void
+    private let onConnect: () -> Void
+    private let onDisconnect: () -> Void
+    private let onSetAudioOutput: () -> Void
+    private var tracking: NSTrackingArea?
+
+    init(
+        device: BluetoothDeviceBattery,
+        isConnecting: Bool,
+        onPrimaryTap: @escaping () -> Void,
+        onConnect: @escaping () -> Void,
+        onDisconnect: @escaping () -> Void,
+        onSetAudioOutput: @escaping () -> Void
+    ) {
+        self.device = device
+        self.onPrimaryTap = onPrimaryTap
+        self.onConnect = onConnect
+        self.onDisconnect = onDisconnect
+        self.onSetAudioOutput = onSetAudioOutput
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 28).isActive = true
+        wantsLayer = true
+        layer?.cornerRadius = 6
+
+        let icon = NSImageView()
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+        icon.image = NSImage(systemSymbolName: BluetoothHUDController.symbolName(for: device.kind), accessibilityDescription: device.name)?.withSymbolConfiguration(cfg)
+        icon.contentTintColor = device.connected ? .labelColor : .tertiaryLabelColor
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+
+        let nameLbl = NSTextField(labelWithString: device.name)
+        nameLbl.font = .systemFont(ofSize: 12, weight: .medium)
+        nameLbl.textColor = device.connected ? .labelColor : .secondaryLabelColor
+        nameLbl.lineBreakMode = .byTruncatingTail
+        nameLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 7
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.addArrangedSubview(icon)
+        row.addArrangedSubview(nameLbl)
+
+        if device.connected && device.isAudioDevice && device.isCurrentAudioOutput {
+            let spk = NSImageView()
+            let sCfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+            spk.image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "当前音频输出")?.withSymbolConfiguration(sCfg)
+            spk.contentTintColor = .systemBlue
+            spk.toolTip = "当前音频输出"
+            row.addArrangedSubview(spk)
+        }
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(spacer)
+
+        if device.connected {
+            if device.batteryPercent >= 0 {
+                let pctLbl = NSTextField(labelWithString: "\(device.batteryPercent)%")
+                pctLbl.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+                let isLow = device.batteryPercent <= 15 && !device.isCharging && !device.onACPower
+                pctLbl.textColor = isLow ? .systemRed : .secondaryLabelColor
+                row.addArrangedSubview(pctLbl)
+
+                if device.isCharging || device.onACPower {
+                    let bolt = NSImageView()
+                    let bCfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .bold)
+                    bolt.image = NSImage(systemSymbolName: device.isCharging ? "bolt.fill" : "powerplug.fill", accessibilityDescription: nil)?.withSymbolConfiguration(bCfg)
+                    bolt.contentTintColor = .systemGreen
+                    row.addArrangedSubview(bolt)
+                }
+
+                let cap = BatteryCapsuleView(percent: device.batteryPercent, isCharging: device.isCharging, onACPower: device.onACPower)
+                row.addArrangedSubview(cap)
+            } else {
+                let connLbl = NSTextField(labelWithString: "已连接")
+                connLbl.font = .systemFont(ofSize: 11)
+                connLbl.textColor = .secondaryLabelColor
+                row.addArrangedSubview(connLbl)
+            }
+        } else {
+            let pill = NSView()
+            pill.wantsLayer = true
+            pill.layer?.cornerRadius = 9
+            pill.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
+            pill.translatesAutoresizingMaskIntoConstraints = false
+            let pillLbl = NSTextField(labelWithString: isConnecting ? "连接中…" : "点击连接")
+            pillLbl.font = .systemFont(ofSize: 10.5, weight: .medium)
+            pillLbl.textColor = .controlAccentColor
+            pillLbl.translatesAutoresizingMaskIntoConstraints = false
+            pill.addSubview(pillLbl)
+            NSLayoutConstraint.activate([
+                pillLbl.topAnchor.constraint(equalTo: pill.topAnchor, constant: 2),
+                pillLbl.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -2),
+                pillLbl.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 7),
+                pillLbl.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -7),
+            ])
+            row.addArrangedSubview(pill)
+        }
+
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: topAnchor),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        layer?.backgroundColor = CCTheme.menuHoverBg
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onPrimaryTap()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard device.id != "__mac_local__" else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        let menu = NSMenu()
+        if device.connected {
+            if device.isAudioDevice && !device.isCurrentAudioOutput {
+                let audioItem = NSMenuItem(title: "设为音频输出", action: #selector(doAudioOutput), keyEquivalent: "")
+                audioItem.target = self
+                menu.addItem(audioItem)
+            }
+            let discItem = NSMenuItem(title: "断开连接", action: #selector(doDisconnect), keyEquivalent: "")
+            discItem.target = self
+            menu.addItem(discItem)
+        } else {
+            let connItem = NSMenuItem(title: "连接设备", action: #selector(doConnect), keyEquivalent: "")
+            connItem.target = self
+            menu.addItem(connItem)
+        }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func doConnect() { onConnect() }
+    @objc private func doDisconnect() { onDisconnect() }
+    @objc private func doAudioOutput() { onSetAudioOutput() }
 }

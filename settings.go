@@ -767,24 +767,50 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	blePwdInputSig := ui.NewSignal("")
 	blePwdMsgSig := ui.NewSignal("")
 
+	var initialBTDevices []gesturemod.BluetoothDeviceBattery
+	if a.gestureSvc != nil {
+		initialBTDevices, _ = a.gestureSvc.GetBluetoothDevices()
+	}
+	btShowConnectHUDSig := ui.NewSignal(bleCfg.ShowConnectHUD)
+	btShowInCCSig := ui.NewSignal(bleCfg.ShowDevicesInControlCenter)
+	btLowBattAlertSig := ui.NewSignal(bleCfg.LowBatteryAlertEnabled)
+	btLowBattThresholdSig := ui.NewSignal(bleCfg.LowBatteryThreshold)
+	btHiddenIDsSig := ui.NewSignalFunc(append([]string(nil), bleCfg.HiddenDeviceIDs...), deepEqual)
+	btDevicesSig := ui.NewSignalFunc(initialBTDevices, deepEqual)
+	btShowDisconnectedInSettingsSig := ui.NewSignal(false)
+
 	persistBLE := func() {
 		next := ble.NormalizeConfig(ble.Config{
-			Enabled:                bleEnabledSig.Peek(),
-			DeviceID:               bleDeviceIDSig.Peek(),
-			DeviceName:             bleDeviceNameSig.Peek(),
-			LockRSSI:               int(math.Round(bleLockRSSISig.Peek())),
-			UnlockRSSI:             int(math.Round(bleUnlockRSSISig.Peek())),
-			MinRSSI:                int(math.Round(bleMinRSSISig.Peek())),
-			LockDelaySeconds:       int(math.Round(bleLockDelaySig.Peek())),
-			NoSignalTimeoutSeconds: int(math.Round(bleNoSignalSig.Peek())),
-			WakeOnProximity:        bleWakeOnProxSig.Peek(),
-			WakeWithoutUnlock:      bleWakeNoUnlockSig.Peek(),
-			PauseMediaOnLock:       blePauseMediaSig.Peek(),
-			UseScreensaverToLock:   bleScreensaverSig.Peek(),
-			TurnOffDisplayOnLock:   bleTurnOffDisplaySig.Peek(),
-			PassiveMode:            blePassiveModeSig.Peek(),
+			Enabled:                    bleEnabledSig.Peek(),
+			DeviceID:                   bleDeviceIDSig.Peek(),
+			DeviceName:                 bleDeviceNameSig.Peek(),
+			LockRSSI:                   int(math.Round(bleLockRSSISig.Peek())),
+			UnlockRSSI:                 int(math.Round(bleUnlockRSSISig.Peek())),
+			MinRSSI:                    int(math.Round(bleMinRSSISig.Peek())),
+			LockDelaySeconds:           int(math.Round(bleLockDelaySig.Peek())),
+			NoSignalTimeoutSeconds:     int(math.Round(bleNoSignalSig.Peek())),
+			WakeOnProximity:            bleWakeOnProxSig.Peek(),
+			WakeWithoutUnlock:          bleWakeNoUnlockSig.Peek(),
+			PauseMediaOnLock:           blePauseMediaSig.Peek(),
+			UseScreensaverToLock:       bleScreensaverSig.Peek(),
+			TurnOffDisplayOnLock:       bleTurnOffDisplaySig.Peek(),
+			PassiveMode:                blePassiveModeSig.Peek(),
+			DeviceSettingsInitialized:  true,
+			ShowConnectHUD:             btShowConnectHUDSig.Peek(),
+			ShowDevicesInControlCenter: btShowInCCSig.Peek(),
+			LowBatteryAlertEnabled:     btLowBattAlertSig.Peek(),
+			LowBatteryThreshold:        btLowBattThresholdSig.Peek(),
+			HiddenDeviceIDs:            btHiddenIDsSig.Peek(),
 		})
 		a.setBLEConfig(next)
+	}
+	refreshBTDevices := func() {
+		if a.gestureSvc == nil {
+			return
+		}
+		if devs, err := a.gestureSvc.GetBluetoothDevices(); err == nil {
+			btDevicesSig.Set(devs)
+		}
 	}
 	refreshBLE := func() {
 		if a.gestureSvc == nil {
@@ -1293,7 +1319,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							{Index: 1, Label: "右键手势", Symbol: "hand.draw.fill", Color: "#0EA5E9"},
 							{Index: 2, Label: "鼠标与滚轮", Symbol: "computermouse.fill", Color: "#F97316"},
 							{Index: 3, Label: "窗口切换", Symbol: "macwindow.on.rectangle", Color: "#14B8A6"},
-							{Index: 4, Label: "蓝牙解锁", Symbol: "lock.shield.fill", Color: "#3B82F6"},
+							{Index: 4, Label: "蓝牙", Symbol: "dot.radiowaves.left.and.right", Color: "#3B82F6"},
 							{Index: 5, Label: "显示器", Symbol: "display", Color: "#06B6D4"},
 						},
 					},
@@ -2929,12 +2955,212 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 						})
 					},
 
-					// Tab 4: Bluetooth Unlock
+					// Tab 4: Bluetooth Devices & Auto-Unlock
 					func() {
 						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-								pageHeader("蓝牙解锁", "通过绑定设备的蓝牙信号强度自动锁屏与唤醒解锁")
-								// Card 1: Master switch & live status
+								pageHeader("蓝牙", "管理蓝牙设备电量显示、连接提示与靠近自动解锁")
+
+								// Device Card 1: Connection HUD & Battery Alerts
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(10),
+								).Children(func() {
+									ui.Text("连接提示与电量提醒").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+											ui.Text("设备连接 / 断开时居中弹窗提示").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+											ui.Text("蓝牙设备连接或断开时在屏幕居中展示设备图标与状态提示卡片").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+											ui.Button("预览弹窗").OnClick(func() {
+												if a.gestureSvc != nil {
+													_ = a.gestureSvc.PreviewBluetoothHUD()
+												}
+											})
+											ui.Switch(btShowConnectHUDSig, "").Label("设备连接 / 断开时居中弹窗提示").OnChange(func() {
+												persistBLE()
+											})
+										})
+									})
+
+									ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(s.Palette.Border))
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+											ui.Text("低电量提醒").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+											ui.Text("已连接设备电量低于阈值时弹出一次提醒").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+											for _, th := range []int{10, 15, 20} {
+												th := th
+												ui.Button(fmt.Sprintf("%d%%", th)).Style(
+													s.When(func() bool { return btLowBattThresholdSig.Get() == th }, s.Background(s.Palette.Accent)),
+													s.When(func() bool { return btLowBattThresholdSig.Get() == th }, s.TextColor(s.Hex("#FFFFFF"))),
+												).OnClick(func() {
+													btLowBattThresholdSig.Set(th)
+													persistBLE()
+												})
+											}
+											ui.Switch(btLowBattAlertSig, "").Label("低电量提醒").OnChange(func() {
+												persistBLE()
+											})
+										})
+									})
+
+									ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(s.Palette.Border))
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+											ui.Text("控制中心显示设备电量").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+											ui.Text("在菜单栏控制中心展示本机与已配对蓝牙设备电量，支持点击直连").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Switch(btShowInCCSig, "").Label("控制中心显示设备电量").OnChange(func() {
+											persistBLE()
+										})
+									})
+								})
+
+								// Device Card 2: Visible Devices in Control Center
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(8),
+								).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Column().Style(s.Gap(2)).Children(func() {
+											ui.Text("控制中心显示设备").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+											ui.Text("勾选需要在控制中心显示的设备，可隐藏不常用的已配对设备").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Button("刷新").OnClick(func() {
+											refreshBTDevices()
+										})
+									})
+
+									ui.Dynamic(func() {
+										devs := btDevicesSig.Get()
+										hiddenList := btHiddenIDsSig.Get()
+										showDisconnected := btShowDisconnectedInSettingsSig.Get()
+										hiddenSet := make(map[string]bool, len(hiddenList))
+										for _, id := range hiddenList {
+											hiddenSet[id] = true
+										}
+										if len(devs) == 0 {
+											ui.Text("暂未检测到设备，点击右上角「刷新」").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.Padding(6, 0))
+											return
+										}
+
+										var connected, disconnected []gesturemod.BluetoothDeviceBattery
+										for _, d := range devs {
+											if d.Connected {
+												connected = append(connected, d)
+											} else {
+												disconnected = append(disconnected, d)
+											}
+										}
+
+										renderDeviceRow := func(dev gesturemod.BluetoothDeviceBattery) {
+											visibleSig := ui.NewSignal(!hiddenSet[dev.ID])
+											statusStr := "未连接"
+											statusColor := s.Palette.TextMuted
+											if dev.Connected {
+												if dev.BatteryPercent >= 0 {
+													if dev.IsCharging {
+														statusStr = fmt.Sprintf("%d%% · 充电中", dev.BatteryPercent)
+														statusColor = s.Hex("#22C55E")
+													} else if dev.OnACPower {
+														statusStr = fmt.Sprintf("%d%% · 已接电源", dev.BatteryPercent)
+														statusColor = s.Hex("#22C55E")
+													} else if dev.BatteryPercent <= btLowBattThresholdSig.Peek() {
+														statusStr = fmt.Sprintf("%d%% · 低电量", dev.BatteryPercent)
+														statusColor = s.Hex("#EF4444")
+													} else {
+														statusStr = fmt.Sprintf("%d%% · 已连接", dev.BatteryPercent)
+														statusColor = s.Hex("#22C55E")
+													}
+												} else {
+													statusStr = "已连接"
+													statusColor = s.Palette.TextMuted
+												}
+											}
+											ui.Row().Style(
+												s.Width(s.Fill),
+												s.Align(s.Center),
+												s.Justify(s.SpaceBetween),
+												s.Gap(8),
+												s.Padding(5, 10),
+												s.Radius(8),
+												s.Background(s.Palette.Background),
+											).Children(func() {
+												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1)).Children(func() {
+													ui.Text(dev.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+													ui.Text(statusStr).Style(s.FontSize(11), s.TextColor(statusColor))
+												})
+												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+													if !dev.Connected && dev.ID != "__mac_local__" {
+														ui.Button("连接").OnClick(func() {
+															if a.gestureSvc != nil {
+																go func(id string) {
+																	_ = a.gestureSvc.ConnectBluetoothDevice(id)
+																	win.Update(func() { refreshBTDevices() })
+																}(dev.ID)
+															}
+														})
+													}
+													ui.Switch(visibleSig, "").Label("显示在控制中心").OnChange(func() {
+														cur := btHiddenIDsSig.Peek()
+														var next []string
+														if visibleSig.Peek() {
+															for _, id := range cur {
+																if id != dev.ID {
+																	next = append(next, id)
+																}
+															}
+														} else {
+															next = append(append([]string(nil), cur...), dev.ID)
+														}
+														btHiddenIDsSig.Set(next)
+														persistBLE()
+													})
+												})
+											})
+										}
+
+										ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+											for _, dev := range connected {
+												renderDeviceRow(dev)
+											}
+											if len(disconnected) > 0 {
+												label := fmt.Sprintf("展开未连接设备（%d）", len(disconnected))
+												if showDisconnected {
+													label = fmt.Sprintf("收起未连接设备（%d）", len(disconnected))
+												}
+												ui.Row().Style(s.Width(s.Fill), s.Justify(s.Start), s.Padding(2, 0)).Children(func() {
+													ui.Button(label).OnClick(func() {
+														btShowDisconnectedInSettingsSig.Set(!showDisconnected)
+													})
+												})
+												if showDisconnected {
+													for _, dev := range disconnected {
+														renderDeviceRow(dev)
+													}
+												}
+											}
+										})
+									})
+								})
+
+								// Card 3: Proximity Auto-Lock & Unlock
 								ui.Column().Style(
 									s.Width(s.Fill),
 									s.Background(s.Palette.Surface),
@@ -2946,7 +3172,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								).Children(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
-											ui.Text("启用蓝牙自动锁屏与解锁").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+											ui.Text("靠近自动解锁").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 											ui.Text("根据绑定蓝牙设备的信号强度（RSSI）判断距离，离开自动锁屏、靠近自动唤醒解锁").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
 										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
@@ -4050,6 +4276,13 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			})
 		}
 	}
+	a.settingsBluetoothSync = func() {
+		if win != nil {
+			win.Update(func() {
+				refreshBTDevices()
+			})
+		}
+	}
 
 	win.OnClose(func(*mygo.CloseEvent) {
 		stopAnimOnce.Do(func() { close(stopAnim) })
@@ -4066,6 +4299,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		a.settingsUpdateSync = nil
 		a.settingsInputSync = nil
 		a.settingsDisplaySync = nil
+		a.settingsBluetoothSync = nil
 		a.mu.Unlock()
 		mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	})
@@ -4102,6 +4336,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 				if tabSig.Peek() == 4 {
 					win.Update(func() {
 						refreshBLE()
+						refreshBTDevices()
 					})
 				}
 			}

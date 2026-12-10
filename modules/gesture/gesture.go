@@ -112,6 +112,35 @@ type Service interface {
 	SetSyncExternalBrightness(enabled bool) error
 	SetBrightnessKeyMode(mode string) error
 	DisplayWallpaperPNG(displayID uint32) []byte
+
+	SetBluetoothDeviceSettings(cfg BluetoothDeviceSettings) error
+	GetBluetoothDevices() ([]BluetoothDeviceBattery, error)
+	ConnectBluetoothDevice(deviceID string) error
+	DisconnectBluetoothDevice(deviceID string) error
+	SetBluetoothAudioOutput(deviceID string) error
+	PreviewBluetoothHUD() error
+}
+
+type BluetoothDeviceBattery struct {
+	ID                   string
+	Name                 string
+	Kind                 string // "mac" | "airpods" | "headphones" | "keyboard" | "mouse" | "trackpad" | "speaker" | "bluetooth"
+	Connected            bool
+	BatteryPercent       int // -1 if unknown
+	BatteryLeft          int // -1 if unknown
+	BatteryRight         int // -1 if unknown
+	BatteryCase          int // -1 if unknown
+	IsCharging           bool
+	OnACPower            bool
+	IsAudioDevice        bool
+	IsCurrentAudioOutput bool
+}
+
+type BluetoothDeviceSettings struct {
+	ShowConnectHUD         bool
+	LowBatteryAlertEnabled bool
+	LowBatteryThreshold    int
+	HiddenDeviceIDs        []string
 }
 
 type DisplayModeInfo struct {
@@ -242,4 +271,6 @@ type ControlCenterState struct {
 	KeyboardBacklightOff   bool
 	SyncExternalBrightness bool
 	DisplayPresets         []DisplayPresetSummary
+	ShowBluetoothDevices   bool
+	BluetoothDevices       []BluetoothDeviceBattery
 }
