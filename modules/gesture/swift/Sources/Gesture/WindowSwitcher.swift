@@ -57,6 +57,7 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor private var iconCache: [String: NSImage] = [:]
     @MainActor private var windowCacheByPID: [pid_t: [WindowEntry]] = [:]
+    @MainActor private var badgeCacheByBundle: [String: String] = [:]
     @MainActor private var cardViewsByBundle: [String: SwitcherCardView] = [:]
     @MainActor private var orderedCardViews: [SwitcherCardView] = []
     @MainActor private var activeGridColumns: Int = 5
@@ -344,6 +345,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         panel.contentView = effect
 
         refreshWindowsAsync(targets: externalTargets, expectedGen: refreshGen)
+        refreshDockBadgesAsync(expectedGen: refreshGen)
     }
 
     private func sectionLabel(_ text: String, frame: NSRect) -> NSTextField {
@@ -483,6 +485,9 @@ final class WindowSwitcherController: @unchecked Sendable {
             )
             if entry.isPinned {
                 pinnedCardViews.append(card)
+            }
+            if let cachedBadge = badgeCacheByBundle[entry.bundleID], !cachedBadge.isEmpty {
+                card.setUnreadBadge(cachedBadge)
             }
             orderedCardViews.append(card)
             cardViewsByBundle[entry.bundleID] = card
@@ -625,10 +630,14 @@ final class WindowSwitcherController: @unchecked Sendable {
                 let card = WindowThumbCard(
                     frame: NSRect(x: x, y: y, width: thumbW, height: thumbH),
                     title: win.title,
-                    minimized: win.minimized
-                ) { [weak self] in
-                    self?.activateWindow(entry: entry, window: win)
-                }
+                    minimized: win.minimized,
+                    onClick: { [weak self] in
+                        self?.activateWindow(entry: entry, window: win)
+                    },
+                    onClose: { [weak self] in
+                        self?.closeWindow(entry: entry, window: win)
+                    }
+                )
                 hoverWrap.addSubview(card)
                 if let wid = win.cgWindowID {
                     thumbViews.append((wid, card.imageView))
@@ -643,10 +652,14 @@ final class WindowSwitcherController: @unchecked Sendable {
                 let rowBtn = WindowRowButton(
                     frame: NSRect(x: pad, y: y, width: popW - pad * 2, height: 30),
                     title: win.title,
-                    minimized: win.minimized
-                ) { [weak self] in
-                    self?.activateWindow(entry: entry, window: win)
-                }
+                    minimized: win.minimized,
+                    onClick: { [weak self] in
+                        self?.activateWindow(entry: entry, window: win)
+                    },
+                    onClose: { [weak self] in
+                        self?.closeWindow(entry: entry, window: win)
+                    }
+                )
                 hoverWrap.addSubview(rowBtn)
                 y -= 34
             }
@@ -767,6 +780,34 @@ final class WindowSwitcherController: @unchecked Sendable {
                 DispatchQueue.main.async {
                     AXUIElementSetAttributeValue(targetWin, kAXMainAttribute as CFString, kCFBooleanTrue)
                     AXUIElementPerformAction(targetWin, kAXRaiseAction as CFString)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func closeWindow(entry: AppEntry, window: WindowEntry) {
+        if let nsWin = window.nsWindow {
+            nsWin.performClose(nil)
+        } else if let axWin = window.axElement {
+            var closeVal: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axWin, kAXCloseButtonAttribute as CFString, &closeVal) == .success,
+               let closeBtn = closeVal {
+                AXUIElementPerformAction(closeBtn as! AXUIElement, kAXPressAction as CFString)
+            }
+        }
+        if let pid = entry.runningApp?.processIdentifier {
+            windowCacheByPID.removeValue(forKey: pid)
+        }
+        hideSubPanelImmediately()
+        for delay in [0.2, 0.6] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, let panel = self.panel, panel.isVisible else { return }
+                    self.rebuildContent(keepingFrameOrigin: true)
+                    self.frameLock.lock()
+                    self.visibleFrameCocoa = panel.frame
+                    self.frameLock.unlock()
                 }
             }
         }
@@ -945,6 +986,63 @@ final class WindowSwitcherController: @unchecked Sendable {
         }
     }
 
+    @MainActor
+    private func refreshDockBadgesAsync(expectedGen: UInt64) {
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let badges = Self.collectDockBadges()
+            await MainActor.run { [weak self] in
+                guard let self, self.axRefreshGen == expectedGen, self.panel?.isVisible == true else { return }
+                self.badgeCacheByBundle = badges
+                for (bid, card) in self.cardViewsByBundle {
+                    card.setUnreadBadge(badges[bid])
+                }
+            }
+        }
+    }
+
+    private static func collectDockBadges() -> [String: String] {
+        guard let dock = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.dock" }) else {
+            return [:]
+        }
+        let dockEl = AXUIElementCreateApplication(dock.processIdentifier)
+        AXUIElementSetMessagingTimeout(dockEl, 0.08)
+        var childrenVal: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(dockEl, kAXChildrenAttribute as CFString, &childrenVal) == .success,
+              let children = childrenVal as? [AXUIElement] else {
+            return [:]
+        }
+        var result: [String: String] = [:]
+        for child in children {
+            var roleVal: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleVal) == .success,
+                  (roleVal as? String) == (kAXListRole as String) else {
+                continue
+            }
+            var itemsVal: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(child, kAXChildrenAttribute as CFString, &itemsVal) == .success,
+                  let items = itemsVal as? [AXUIElement] else {
+                continue
+            }
+            for item in items {
+                var statusVal: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(item, "AXStatusLabel" as CFString, &statusVal) == .success,
+                      let rawLabel = statusVal as? String else {
+                    continue
+                }
+                let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !label.isEmpty else { continue }
+                var urlVal: CFTypeRef?
+                if AXUIElementCopyAttributeValue(item, kAXURLAttribute as CFString, &urlVal) == .success,
+                   let appURL = urlVal as? URL,
+                   let bundleID = Bundle(url: appURL)?.bundleIdentifier,
+                   !bundleID.isEmpty {
+                    result[bundleID] = label
+                }
+            }
+        }
+        return result
+    }
+
     private struct CGWinInfo: Sendable {
         let id: CGWindowID
         let frame: CGRect
@@ -1005,6 +1103,12 @@ final class WindowSwitcherController: @unchecked Sendable {
             var roleVal: CFTypeRef?
             if AXUIElementCopyAttributeValue(win, kAXRoleAttribute as CFString, &roleVal) == .success,
                let role = roleVal as? String, role != (kAXWindowRole as String) {
+                continue
+            }
+            var subroleVal: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subroleVal) == .success,
+               let subrole = subroleVal as? String,
+               subrole != (kAXStandardWindowSubrole as String) && subrole != (kAXDialogSubrole as String) {
                 continue
             }
 
@@ -1072,6 +1176,12 @@ final class WindowSwitcherController: @unchecked Sendable {
                 title = extractTopChildText(win, winTopY: pos.y)
             }
             if title.isEmpty {
+                if !minimized && matchedCG == nil {
+                    var closeVal: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute as CFString, &closeVal) != .success || closeVal == nil {
+                        continue
+                    }
+                }
                 untitledIdx += 1
                 let midX = frame.midX
                 let posLabel: String
@@ -1311,6 +1421,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         private weak var subLabel: NSTextField?
         private weak var staticBadge: NSView?
         private weak var hoverControls: NSView?
+        private var unreadBadgeView: NSView?
         private var isCardHovered = false
         private var dragStartPointInSuper: NSPoint?
         private var dragStartOrigin: NSPoint = .zero
@@ -1351,6 +1462,23 @@ final class WindowSwitcherController: @unchecked Sendable {
             iconView.imageScaling = .scaleProportionallyUpOrDown
             iconView.alphaValue = entry.isRunning ? 1.0 : 0.45
             addSubview(iconView)
+
+            let unreadBadge = NSView(frame: NSRect(x: 28, y: (frame.height - 32) * 0.5 + 21, width: 16, height: 16))
+            unreadBadge.wantsLayer = true
+            unreadBadge.layer?.backgroundColor = NSColor.systemRed.cgColor
+            unreadBadge.layer?.cornerRadius = 8
+            unreadBadge.layer?.borderWidth = 1
+            unreadBadge.layer?.borderColor = NSColor(white: 0.1, alpha: 0.85).cgColor
+            unreadBadge.isHidden = true
+            let unreadLabel = NSTextField(labelWithString: "")
+            unreadLabel.tag = 901
+            unreadLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .bold)
+            unreadLabel.textColor = .white
+            unreadLabel.alignment = .center
+            unreadLabel.frame = NSRect(x: 0, y: 1.5, width: 16, height: 13)
+            unreadBadge.addSubview(unreadLabel)
+            addSubview(unreadBadge)
+            self.unreadBadgeView = unreadBadge
 
             let titleX: CGFloat = 50
             let titleW = frame.width - titleX - 28
@@ -1486,6 +1614,24 @@ final class WindowSwitcherController: @unchecked Sendable {
             }
         }
 
+        func setUnreadBadge(_ text: String?) {
+            guard let badge = unreadBadgeView else { return }
+            let clean = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if clean.isEmpty {
+                badge.isHidden = true
+                return
+            }
+            let display = clean.count > 4 ? "99+" : clean
+            if let lbl = badge.viewWithTag(901) as? NSTextField {
+                lbl.stringValue = display
+                let w = max(16, ceil(lbl.intrinsicContentSize.width) + 7)
+                let iconY = (bounds.height - 32) * 0.5
+                badge.frame = NSRect(x: 10 + 32 - w * 0.65, y: iconY + 21, width: w, height: 16)
+                lbl.frame = NSRect(x: 0, y: 1.5, width: w, height: 13)
+            }
+            badge.isHidden = false
+        }
+
         func setHovered(_ hovered: Bool) {
             isCardHovered = hovered
             hoverControls?.isHidden = !hovered
@@ -1611,10 +1757,13 @@ final class WindowSwitcherController: @unchecked Sendable {
     private final class WindowThumbCard: NSView {
         let imageView: NSImageView
         private let onClick: () -> Void
+        private let onClose: () -> Void
+        private let closeBadge = NSView()
         private var trackingArea: NSTrackingArea?
 
-        init(frame: NSRect, title: String, minimized: Bool, onClick: @escaping () -> Void) {
+        init(frame: NSRect, title: String, minimized: Bool, onClick: @escaping () -> Void, onClose: @escaping () -> Void) {
             self.onClick = onClick
+            self.onClose = onClose
             self.imageView = NSImageView(frame: NSRect(x: 6, y: 26, width: frame.width - 12, height: frame.height - 32))
             super.init(frame: frame)
 
@@ -1638,6 +1787,19 @@ final class WindowSwitcherController: @unchecked Sendable {
             lbl.lineBreakMode = .byTruncatingTail
             lbl.frame = NSRect(x: 8, y: 6, width: frame.width - 16, height: 16)
             addSubview(lbl)
+
+            closeBadge.frame = NSRect(x: frame.width - 24, y: frame.height - 24, width: 18, height: 18)
+            closeBadge.wantsLayer = true
+            closeBadge.layer?.cornerRadius = 5
+            closeBadge.layer?.backgroundColor = NSColor(srgbRed: 0.90, green: 0.25, blue: 0.25, alpha: 0.92).cgColor
+            closeBadge.isHidden = true
+            let xLbl = NSTextField(labelWithString: "×")
+            xLbl.font = NSFont.systemFont(ofSize: 12, weight: .bold)
+            xLbl.textColor = .white
+            xLbl.alignment = .center
+            xLbl.frame = NSRect(x: 0, y: 1, width: 18, height: 16)
+            closeBadge.addSubview(xLbl)
+            addSubview(closeBadge)
         }
 
         required init?(coder: NSCoder) { nil }
@@ -1653,15 +1815,22 @@ final class WindowSwitcherController: @unchecked Sendable {
         override func mouseEntered(with event: NSEvent) {
             layer?.backgroundColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.26).cgColor
             layer?.borderColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.85).cgColor
+            closeBadge.isHidden = false
         }
 
         override func mouseExited(with event: NSEvent) {
             layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.08).cgColor
             layer?.borderColor = NSColor(white: 1.0, alpha: 0.14).cgColor
+            closeBadge.isHidden = true
         }
 
         override func mouseUp(with event: NSEvent) {
-            if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            let pt = convert(event.locationInWindow, from: nil)
+            if !closeBadge.isHidden && closeBadge.frame.contains(pt) {
+                onClose()
+                return
+            }
+            if bounds.contains(pt) {
                 onClick()
             }
         }
@@ -1669,10 +1838,13 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     private final class WindowRowButton: NSView {
         private let onClick: () -> Void
+        private let onClose: () -> Void
+        private let closeBadge = NSView()
         private var trackingArea: NSTrackingArea?
 
-        init(frame: NSRect, title: String, minimized: Bool, onClick: @escaping () -> Void) {
+        init(frame: NSRect, title: String, minimized: Bool, onClick: @escaping () -> Void, onClose: @escaping () -> Void) {
             self.onClick = onClick
+            self.onClose = onClose
             super.init(frame: frame)
 
             wantsLayer = true
@@ -1686,8 +1858,21 @@ final class WindowSwitcherController: @unchecked Sendable {
             lbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
             lbl.textColor = minimized ? NSColor(white: 1.0, alpha: 0.65) : .white
             lbl.lineBreakMode = .byTruncatingTail
-            lbl.frame = NSRect(x: 10, y: 6, width: frame.width - 20, height: 18)
+            lbl.frame = NSRect(x: 10, y: 6, width: frame.width - 36, height: 18)
             addSubview(lbl)
+
+            closeBadge.frame = NSRect(x: frame.width - 24, y: 6, width: 18, height: 18)
+            closeBadge.wantsLayer = true
+            closeBadge.layer?.cornerRadius = 5
+            closeBadge.layer?.backgroundColor = NSColor(srgbRed: 0.90, green: 0.25, blue: 0.25, alpha: 0.92).cgColor
+            closeBadge.isHidden = true
+            let xLbl = NSTextField(labelWithString: "×")
+            xLbl.font = NSFont.systemFont(ofSize: 12, weight: .bold)
+            xLbl.textColor = .white
+            xLbl.alignment = .center
+            xLbl.frame = NSRect(x: 0, y: 1, width: 18, height: 16)
+            closeBadge.addSubview(xLbl)
+            addSubview(closeBadge)
         }
 
         required init?(coder: NSCoder) { nil }
@@ -1703,15 +1888,22 @@ final class WindowSwitcherController: @unchecked Sendable {
         override func mouseEntered(with event: NSEvent) {
             layer?.backgroundColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.28).cgColor
             layer?.borderColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.85).cgColor
+            closeBadge.isHidden = false
         }
 
         override func mouseExited(with event: NSEvent) {
             layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.08).cgColor
             layer?.borderColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+            closeBadge.isHidden = true
         }
 
         override func mouseUp(with event: NSEvent) {
-            if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            let pt = convert(event.locationInWindow, from: nil)
+            if !closeBadge.isHidden && closeBadge.frame.contains(pt) {
+                onClose()
+                return
+            }
+            if bounds.contains(pt) {
                 onClick()
             }
         }

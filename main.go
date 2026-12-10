@@ -19,6 +19,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"tack/internal/ble"
 	"tack/internal/gesture"
 	"tack/internal/tis"
 	"tack/internal/updater"
@@ -66,6 +67,7 @@ type config struct {
 	// user installs shows up without relaunching.
 	Seen            string         `json:"seen,omitempty"`
 	Gesture         gesture.Config `json:"gesture"`
+	BLE             ble.Config     `json:"ble"`
 	AutoCheckUpdate *bool          `json:"autoCheckUpdate,omitempty"`
 }
 
@@ -178,12 +180,14 @@ func (a *app) load() {
 	if err != nil {
 		a.firstRun = true
 		gesture.NormalizeConfig(&a.cfg.Gesture)
+		a.cfg.BLE = ble.NormalizeConfig(a.cfg.BLE)
 		a.mu.Unlock()
 		return
 	}
 	_ = json.Unmarshal(data, &a.cfg)
 	prevVer := a.cfg.Gesture.ConfigVersion
 	gesture.NormalizeConfig(&a.cfg.Gesture)
+	a.cfg.BLE = ble.NormalizeConfig(a.cfg.BLE)
 	migrated := a.cfg.Gesture.ConfigVersion != prevVer
 	a.mu.Unlock()
 	if migrated {
@@ -402,7 +406,23 @@ func (a *app) buildMenu() {
 	}
 	a.menu = mygo.NewMenu(items)
 	if a.tray != nil {
-		a.tray.SetMenu(a.menu)
+		a.tray.OnClick(func() {
+			a.mu.Lock()
+			svc := a.gestureSvc
+			tray := a.tray
+			a.mu.Unlock()
+			if svc == nil || tray == nil {
+				return
+			}
+			a.syncControlCenter()
+			b := tray.Bounds()
+			_ = svc.ToggleControlCenter(float64(b.X), float64(b.Y), float64(b.Width), float64(b.Height))
+		})
+		a.tray.OnRightClick(func() {
+			if a.menu != nil {
+				a.menu.Popup(nil)
+			}
+		})
 	}
 	a.syncIcon()
 	a.update()
@@ -482,6 +502,7 @@ func (a *app) update() {
 			a.tray.SetToolTip("Tack 未锁定，当前：" + currentName)
 		}
 	}
+	a.syncControlCenter()
 	if a.menu == nil {
 		return
 	}
@@ -709,6 +730,7 @@ func (a *app) initGesture() {
 	a.mu.Lock()
 	a.gestureSvc = svc
 	cfg := a.cfg.Gesture
+	bleCfg := a.cfg.BLE
 	trusted := svc.IsTrusted()
 	a.trusted = trusted
 	a.inputTrusted = svc.IsInputMonitoringTrusted()
@@ -719,7 +741,10 @@ func (a *app) initGesture() {
 	}
 	a.mu.Unlock()
 
+	svc.SetAuxEventHandler(a.handleGestureEvent)
 	svc.SetConfig(a.toNativeGestureConfig(cfg))
+	_ = svc.SetBLEConfig(toNativeBLEConfig(bleCfg))
+	a.syncControlCenter()
 	needTap := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != ""
 	if needTap && trusted {
 		if err := svc.Start(a.handleGestureEvent); err == nil {
@@ -1027,7 +1052,129 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		a.lastHUDDetail = ""
 		a.lastHUDMatched = false
 		a.gestureMu.Unlock()
+
+	case "ble_status_changed":
+		go a.syncControlCenter()
+
+	case "cc_ble_toggle":
+		a.mu.Lock()
+		bleCfg := a.cfg.BLE
+		bleCfg.Enabled = ev.Extra == "1"
+		a.mu.Unlock()
+		a.setBLEConfig(bleCfg)
+
+	case "cc_lock_now":
+		a.mu.Lock()
+		svc := a.gestureSvc
+		a.mu.Unlock()
+		if svc != nil {
+			_ = svc.LockScreenNow()
+		}
+
+	case "cc_toggle_input_lock":
+		st := a.state()
+		a.setLocked(!st.cfg.Locked)
+
+	case "cc_select_input_source":
+		if ev.Extra != "" {
+			a.setSource(ev.Extra)
+		}
+
+	case "cc_toggle_gesture":
+		st := a.state()
+		a.setGestureEnabled(!st.cfg.Gesture.Enabled)
+
+	case "cc_open_settings":
+		mygo.RunOnMain(a.openSettings)
+
+	case "cc_check_update":
+		mygo.RunOnMain(a.openSettingsForUpdate)
+
+	case "cc_quit":
+		mygo.App.Quit()
 	}
+}
+
+func toNativeBLEConfig(cfg ble.Config) gesturemod.BLEConfig {
+	return gesturemod.BLEConfig{
+		Enabled:                cfg.Enabled,
+		DeviceID:               cfg.DeviceID,
+		DeviceName:             cfg.DeviceName,
+		LockRSSI:               cfg.LockRSSI,
+		UnlockRSSI:             cfg.UnlockRSSI,
+		MinRSSI:                cfg.MinRSSI,
+		LockDelaySeconds:       cfg.LockDelaySeconds,
+		NoSignalTimeoutSeconds: cfg.NoSignalTimeoutSeconds,
+		WakeOnProximity:        cfg.WakeOnProximity,
+		WakeWithoutUnlock:      cfg.WakeWithoutUnlock,
+		PauseMediaOnLock:       cfg.PauseMediaOnLock,
+		UseScreensaverToLock:   cfg.UseScreensaverToLock,
+		TurnOffDisplayOnLock:   cfg.TurnOffDisplayOnLock,
+		PassiveMode:            cfg.PassiveMode,
+	}
+}
+
+func (a *app) setBLEConfig(cfg ble.Config) {
+	cfg = ble.NormalizeConfig(cfg)
+	a.mu.Lock()
+	a.cfg.BLE = cfg
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	a.save()
+	if svc != nil {
+		_ = svc.SetBLEConfig(toNativeBLEConfig(cfg))
+	}
+	a.syncControlCenter()
+}
+
+func (a *app) syncControlCenter() {
+	st := a.state()
+	a.mu.Lock()
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	if svc == nil {
+		return
+	}
+	bleSt, _ := svc.GetBLEStatus()
+
+	a.updateMu.Lock()
+	updateAvail := a.updateState.release != nil
+	updateVer := ""
+	if a.updateState.release != nil {
+		updateVer = a.updateState.release.Version
+	}
+	a.updateMu.Unlock()
+
+	sources := make([]gesturemod.InputSourceInfo, 0, len(st.sources))
+	for _, s := range st.sources {
+		sources = append(sources, gesturemod.InputSourceInfo{ID: s.ID, Name: s.Name})
+	}
+	activeSourceID := st.cfg.LockedID
+	if !st.cfg.Locked && st.current != "" {
+		activeSourceID = st.current
+	}
+	activeSourceName := a.name(activeSourceID)
+	deviceName := st.cfg.BLE.DeviceName
+	if bleSt.DeviceName != "" {
+		deviceName = bleSt.DeviceName
+	}
+
+	_ = svc.UpdateControlCenter(gesturemod.ControlCenterState{
+		BLEEnabled:        st.cfg.BLE.Enabled,
+		BLEDeviceName:     deviceName,
+		BLERSSI:           bleSt.RSSI,
+		BLESignalMode:     bleSt.SignalMode,
+		BLEProximityState: bleSt.ProximityState,
+		BLEBluetoothState: bleSt.BluetoothState,
+		InputLocked:       st.cfg.Locked,
+		InputSourceName:   activeSourceName,
+		InputSourceID:     activeSourceID,
+		InputSources:      sources,
+		GestureEnabled:    st.cfg.Gesture.Enabled,
+		UpdateAvailable:   updateAvail,
+		UpdateVersion:     updateVer,
+		AppVersion:        appVersion,
+	})
 }
 
 func (a *app) updatePinnedApp(kind, bundleID, name string) {

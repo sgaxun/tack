@@ -14,6 +14,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"tack/internal/ble"
 	"tack/internal/gesture"
 	"tack/internal/tis"
 	gesturemod "tack/modules/gesture"
@@ -444,7 +445,7 @@ func (a *app) openSettings() {
 }
 
 func (a *app) openSettingsForUpdate() {
-	a.openSettingsTab(4, true)
+	a.openSettingsTab(5, true)
 }
 
 func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
@@ -507,6 +508,40 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		return bmp
 	}
 
+	badgeCache := make(map[string]*ui.Bitmap)
+	getSymbolBadge := func(symbol, bgHex string) *ui.Bitmap {
+		key := symbol + "|" + bgHex
+		if bmp, ok := badgeCache[key]; ok {
+			return bmp
+		}
+		if a.gestureSvc == nil {
+			return nil
+		}
+		raw := a.gestureSvc.SFSymbolBadgePNG(symbol, bgHex)
+		if len(raw) == 0 {
+			badgeCache[key] = nil
+			return nil
+		}
+		bmp, err := ui.DecodeBitmap(raw)
+		if err != nil {
+			badgeCache[key] = nil
+			return nil
+		}
+		badgeCache[key] = bmp
+		return bmp
+	}
+
+	pageHeader := func(title, subtitle string) {
+		ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2), s.Padding(0, 2, 4, 2)).Children(func() {
+			ui.Text(title).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+			ui.Text(subtitle).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+		})
+	}
+
+	hairline := func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(s.RGBA(255, 255, 255, 0.06)))
+	}
+
 	trustedSig := ui.NewSignal(trustedInitial)
 	a.settingsTrusted = trustedSig
 	inputTrustedSig := ui.NewSignal(inputTrustedInitial)
@@ -523,6 +558,69 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	inputCurrentSig := ui.NewSignal(st.current)
 	inputSourcesSig := ui.NewSignalFunc(append([]tis.Source(nil), st.sources...), deepEqual)
 	loginEnabledSig := ui.NewSignal(a.loginNow())
+
+	// Tab 4: BLE Unlock signals
+	bleCfg := ble.NormalizeConfig(st.cfg.BLE)
+	var initialBLEStatus gesturemod.BLEStatus
+	if a.gestureSvc != nil {
+		initialBLEStatus, _ = a.gestureSvc.GetBLEStatus()
+	}
+	bleEnabledSig := ui.NewSignal(bleCfg.Enabled)
+	bleDeviceIDSig := ui.NewSignal(bleCfg.DeviceID)
+	bleDeviceNameSig := ui.NewSignal(bleCfg.DeviceName)
+	bleLockRSSISig := ui.NewSignal(float64(bleCfg.LockRSSI))
+	bleUnlockRSSISig := ui.NewSignal(float64(bleCfg.UnlockRSSI))
+	bleMinRSSISig := ui.NewSignal(float64(bleCfg.MinRSSI))
+	bleLockDelaySig := ui.NewSignal(float64(bleCfg.LockDelaySeconds))
+	bleNoSignalSig := ui.NewSignal(float64(bleCfg.NoSignalTimeoutSeconds))
+	bleWakeOnProxSig := ui.NewSignal(bleCfg.WakeOnProximity)
+	bleWakeNoUnlockSig := ui.NewSignal(bleCfg.WakeWithoutUnlock)
+	blePauseMediaSig := ui.NewSignal(bleCfg.PauseMediaOnLock)
+	bleScreensaverSig := ui.NewSignal(bleCfg.UseScreensaverToLock)
+	bleTurnOffDisplaySig := ui.NewSignal(bleCfg.TurnOffDisplayOnLock)
+	blePassiveModeSig := ui.NewSignal(bleCfg.PassiveMode)
+	bleStatusSig := ui.NewSignalFunc(initialBLEStatus, deepEqual)
+	bleDevicesSig := ui.NewSignalFunc([]gesturemod.BLEDeviceInfo(nil), deepEqual)
+	bleScanningSig := ui.NewSignal(initialBLEStatus.Scanning)
+	bleHasPwdSig := ui.NewSignal(initialBLEStatus.HasPassword)
+	blePwdInputSig := ui.NewSignal("")
+	blePwdMsgSig := ui.NewSignal("")
+
+	persistBLE := func() {
+		next := ble.NormalizeConfig(ble.Config{
+			Enabled:                bleEnabledSig.Peek(),
+			DeviceID:               bleDeviceIDSig.Peek(),
+			DeviceName:             bleDeviceNameSig.Peek(),
+			LockRSSI:               int(math.Round(bleLockRSSISig.Peek())),
+			UnlockRSSI:             int(math.Round(bleUnlockRSSISig.Peek())),
+			MinRSSI:                int(math.Round(bleMinRSSISig.Peek())),
+			LockDelaySeconds:       int(math.Round(bleLockDelaySig.Peek())),
+			NoSignalTimeoutSeconds: int(math.Round(bleNoSignalSig.Peek())),
+			WakeOnProximity:        bleWakeOnProxSig.Peek(),
+			WakeWithoutUnlock:      bleWakeNoUnlockSig.Peek(),
+			PauseMediaOnLock:       blePauseMediaSig.Peek(),
+			UseScreensaverToLock:   bleScreensaverSig.Peek(),
+			TurnOffDisplayOnLock:   bleTurnOffDisplaySig.Peek(),
+			PassiveMode:            blePassiveModeSig.Peek(),
+		})
+		a.setBLEConfig(next)
+	}
+	refreshBLE := func() {
+		if a.gestureSvc == nil {
+			return
+		}
+		st, err := a.gestureSvc.GetBLEStatus()
+		if err == nil {
+			bleStatusSig.Set(st)
+			bleScanningSig.Set(st.Scanning)
+			bleHasPwdSig.Set(st.HasPassword)
+			bleEnabledSig.Set(st.Enabled)
+		}
+		devs, err := a.gestureSvc.GetBLEScannedDevices()
+		if err == nil {
+			bleDevicesSig.Set(devs)
+		}
+	}
 
 	// Tab 0 state: scope + rules + editor
 	rulesSig := ui.NewSignalFunc(cloneRules(cfg.Rules), deepEqual)
@@ -995,43 +1093,92 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 				s.Background(s.Palette.Background),
 			).Children(func() {
 				// Left Sidebar
-				sidebarItems := []string{"输入法", "右键手势", "鼠标与滚轮", "窗口切换", "通用"}
+				type sidebarNavItem struct {
+					Index  int
+					Label  string
+					Symbol string
+					Color  string
+				}
+				sidebarGroups := []struct {
+					Title string
+					Items []sidebarNavItem
+				}{
+					{
+						Title: "功能",
+						Items: []sidebarNavItem{
+							{Index: 0, Label: "输入法", Symbol: "keyboard.fill", Color: "#5856D6"},
+							{Index: 1, Label: "右键手势", Symbol: "hand.draw.fill", Color: "#0EA5E9"},
+							{Index: 2, Label: "鼠标与滚轮", Symbol: "computermouse.fill", Color: "#F97316"},
+							{Index: 3, Label: "窗口切换", Symbol: "macwindow.on.rectangle", Color: "#14B8A6"},
+							{Index: 4, Label: "蓝牙解锁", Symbol: "lock.shield.fill", Color: "#3B82F6"},
+						},
+					},
+					{
+						Title: "系统",
+						Items: []sidebarNavItem{
+							{Index: 5, Label: "通用", Symbol: "gearshape.fill", Color: "#6B7280"},
+						},
+					},
+				}
 				ui.Column().Style(
-					s.Width(152),
+					s.Width(184),
 					s.NoShrink(true),
 					s.Height(s.Fill),
 					s.Background(s.Palette.Surface),
 					s.Padding(14, 10),
 					s.Gap(4),
 				).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Baseline), s.Justify(s.SpaceBetween), s.Padding(2, 8, 10, 8)).Children(func() {
-						ui.Text("Tack").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-						ui.Text("v"+appVersion).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-					})
-					for idx, label := range sidebarItems {
-						i := idx
-						ui.Row().Style(
-							s.Width(s.Fill),
-							s.Padding(8, 10),
-							s.Radius(7),
-							s.Align(s.Center),
-							s.Cursor(s.CursorPointer),
-							s.Hover(s.Background(s.Palette.SurfaceHover)),
-							s.When(func() bool { return tabSig.Get() == i },
-								s.Background(s.RGBA(56, 189, 248, 0.16)),
-							),
-						).OnClick(func() {
-							tabSig.Set(i)
-						}).Children(func() {
-							ui.Text(label).Style(
-								s.FontSize(13),
-								s.TextColor(s.Palette.TextMuted),
-								s.When(func() bool { return tabSig.Get() == i },
-									s.FontWeight(s.Semibold),
-									s.TextColor(s.Palette.Accent),
-								),
-							)
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(2, 8, 12, 8)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+							if tackBmp := getAppIcon("dev.sgaxun.tack"); tackBmp != nil {
+								ui.Image(tackBmp).Style(s.Width(22), s.Height(22), s.NoShrink(true))
+							}
+							ui.Text("Tack").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 						})
+						ui.Box().Style(
+							s.Padding(2, 7),
+							s.Radius(99),
+							s.Background(s.RGBA(255, 255, 255, 0.08)),
+						).Children(func() {
+							ui.Text("v"+appVersion).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+						})
+					})
+					for _, grp := range sidebarGroups {
+						ui.Text(grp.Title).Style(
+							s.FontSize(10.5),
+							s.FontWeight(s.Semibold),
+							s.TextColor(s.Palette.TextMuted),
+							s.Padding(8, 10, 2, 10),
+						)
+						for _, nav := range grp.Items {
+							item := nav
+							ui.Row().Style(
+								s.Width(s.Fill),
+								s.Padding(7, 10),
+								s.Radius(8),
+								s.Align(s.Center),
+								s.Gap(8),
+								s.Cursor(s.CursorPointer),
+								s.Hover(s.Background(s.Palette.SurfaceHover)),
+								s.When(func() bool { return tabSig.Get() == item.Index },
+									s.Background(s.RGBA(56, 189, 248, 0.18)),
+								),
+							).OnClick(func() {
+								tabSig.Set(item.Index)
+							}).Children(func() {
+								if bmp := getSymbolBadge(item.Symbol, item.Color); bmp != nil {
+									ui.Image(bmp).Style(s.Width(20), s.Height(20), s.NoShrink(true))
+								}
+								ui.Text(item.Label).Style(
+									s.FontSize(13),
+									s.TextColor(s.Palette.TextMuted),
+									s.When(func() bool { return tabSig.Get() == item.Index },
+										s.FontWeight(s.Semibold),
+										s.TextColor(s.Palette.Text),
+									),
+								)
+							})
+						}
 					}
 				})
 
@@ -1042,8 +1189,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 					s.Grow(1),
 					s.Height(s.Fill),
 					s.MinHeight(0),
-					s.Padding(16),
-					s.Gap(10),
+					s.Padding(18, 22),
+					s.Gap(12),
 				).Children(func() {
 					// Global permission banners (only shown when needed)
 					ui.Show(func() bool { return !trustedSig.Get() }, func() {
@@ -1114,6 +1261,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 						// Tab 0: Input Method
 						func() {
 							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(12)).Children(func() {
+								pageHeader("输入法", "零侵入锁定首选输入法，并在应用抢夺焦点时自动恢复")
 								// Lock toggle card
 								ui.Row().Style(
 									s.Width(s.Fill),
@@ -1215,6 +1363,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 						// Tab 1: Right-Click Gestures (Rules | Appearance & Trigger | Exclusions)
 						func() {
 							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
+								pageHeader("右键手势", "按住鼠标右键绘制轨迹或配合滚轮触发快捷键与系统动作")
 								ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 									ui.Segmented(gestureSubTabSig, "手势规则", "外观与触发", "应用排除").Label("手势子标签页")
 									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
@@ -1969,6 +2118,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								pageHeader("鼠标与滚轮", "自定义外接鼠标按键映射、独立滚轮方向与速度倍率")
 								// Compact scroll wheel card
 								ui.Column().Style(
 									s.Width(s.Fill),
@@ -2226,6 +2376,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 						}, deepEqual)
 
 						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
+							pageHeader("窗口切换", "固定常用应用顺序、悬停查看多窗口缩略图与未读消息角标")
 							// Compact single-row hotkey bar
 							ui.Row().Style(
 								s.Width(s.Fill),
@@ -2550,10 +2701,298 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 						})
 					},
 
-					// Tab 4: General (Startup, Permissions & Updates)
+					// Tab 4: Bluetooth Unlock
 					func() {
 						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								pageHeader("蓝牙解锁", "通过绑定设备的蓝牙信号强度自动锁屏与唤醒解锁")
+								// Card 1: Master switch & live status
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(8),
+								).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+											ui.Text("启用蓝牙自动锁屏与解锁").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+											ui.Text("根据绑定蓝牙设备的信号强度（RSSI）判断距离，离开自动锁屏、靠近自动唤醒解锁").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+											ui.Button("立即锁屏").OnClick(func() {
+												if a.gestureSvc != nil {
+													_ = a.gestureSvc.LockScreenNow()
+												}
+											})
+											ui.Switch(bleEnabledSig, "").Label("启用蓝牙自动锁屏与解锁").OnChange(func() {
+												persistBLE()
+												refreshBLE()
+											})
+										})
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(6, 10), s.Radius(8), s.Background(s.Palette.Background)).Children(func() {
+										ui.Text(func() string {
+											st := bleStatusSig.Get()
+											bt := "未知"
+											switch st.BluetoothState {
+											case "poweredOn":
+												bt = "蓝牙已开启"
+											case "poweredOff":
+												bt = "蓝牙已关闭"
+											case "unauthorized":
+												bt = "未授权蓝牙权限"
+											case "unsupported":
+												bt = "不支持蓝牙"
+											}
+											dev := bleDeviceNameSig.Get()
+											if dev == "" {
+												dev = "未绑定设备"
+											}
+											prox := "待机"
+											switch st.ProximityState {
+											case "near":
+												prox = "在附近"
+											case "far":
+												prox = "距离较远"
+											case "away":
+												prox = "信号丢失"
+											}
+											return fmt.Sprintf("%s  ·  设备：%s  ·  状态：%s (%s)", bt, dev, prox, st.SignalMode)
+										}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+
+										ui.Text(func() string {
+											st := bleStatusSig.Get()
+											if st.RSSI == 0 {
+												return "-- dBm"
+											}
+											return fmt.Sprintf("%d dBm", st.RSSI)
+										}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+									})
+								})
+
+								// Card 2: Device Scanner & Binding
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(8),
+								).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+											ui.Text("绑定蓝牙设备").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+											ui.Text("扫描附近的手机、手表等 BLE 设备并绑定（如 iPhone、Apple Watch）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Row().Style(s.Gap(6), s.NoShrink(true)).Children(func() {
+											ui.Button(func() string {
+												if bleScanningSig.Get() {
+													return "停止扫描"
+												}
+												return "开始扫描"
+											}).OnClick(func() {
+												if a.gestureSvc == nil {
+													return
+												}
+												if bleScanningSig.Peek() {
+													_ = a.gestureSvc.StopBLEScan()
+												} else {
+													_ = a.gestureSvc.StartBLEScan()
+												}
+												refreshBLE()
+											})
+											ui.Button("刷新").OnClick(func() {
+												refreshBLE()
+											})
+										})
+									})
+
+									ui.Dynamic(func() {
+										devs := bleDevicesSig.Get()
+										if len(devs) == 0 {
+											ui.Text("点击「开始扫描」搜索附近蓝牙设备").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.Padding(6, 0))
+											return
+										}
+										maxItems := len(devs)
+										if maxItems > 8 {
+											maxItems = 8
+										}
+										ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+											for idx := 0; idx < maxItems; idx++ {
+												d := devs[idx]
+												selected := d.ID == bleDeviceIDSig.Get()
+												meta := d.ID
+												if d.Manufacturer != "" || d.Model != "" {
+													meta = strings.TrimSpace(d.Manufacturer + " " + d.Model)
+												}
+												ui.Row().Style(
+													s.Width(s.Fill),
+													s.Align(s.Center),
+													s.Justify(s.SpaceBetween),
+													s.Padding(6, 10),
+													s.Radius(8),
+													s.Background(s.Palette.Background),
+												).Children(func() {
+													ui.Column().Style(s.Gap(1), s.Grow(1)).Children(func() {
+														ui.Text(d.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+														ui.Text(meta).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+													})
+													ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+														ui.Text(fmt.Sprintf("%d dBm", d.RSSI)).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+														btnLabel := "选择"
+														if selected {
+															btnLabel = "已选择"
+														}
+														ui.Button(btnLabel).OnClick(func() {
+															bleDeviceIDSig.Set(d.ID)
+															bleDeviceNameSig.Set(d.Name)
+															persistBLE()
+															if a.gestureSvc != nil && bleScanningSig.Peek() {
+																_ = a.gestureSvc.StopBLEScan()
+															}
+															refreshBLE()
+														})
+													})
+												})
+											}
+										})
+									})
+								})
+
+								// Card 3: Keychain login password
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(8),
+								).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+											ui.Text("macOS 登录密码（系统钥匙串）").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+											ui.Text("靠近自动解锁时由辅助功能模拟输入密码；密码仅保存在本地 macOS 钥匙串").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Text(func() string {
+											if bleHasPwdSig.Get() {
+												return "已保存"
+											}
+											return "未设置"
+										}).Style(
+											s.FontSize(11.5),
+											s.FontWeight(s.Semibold),
+											s.TextColor(s.Palette.TextMuted),
+											s.When(func() bool { return bleHasPwdSig.Get() }, s.TextColor(s.Palette.Success)),
+										)
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+										ui.TextInput(blePwdInputSig).Placeholder("输入 macOS 登录密码（仅存入钥匙串）").Style(s.Grow(1))
+										ui.Button("保存密码").OnClick(func() {
+											if a.gestureSvc == nil {
+												return
+											}
+											pwd := blePwdInputSig.Peek()
+											if pwd == "" {
+												blePwdMsgSig.Set("请先输入密码")
+												return
+											}
+											if err := a.gestureSvc.SetBLEPassword(pwd); err != nil {
+												blePwdMsgSig.Set("保存失败：" + err.Error())
+												return
+											}
+											blePwdInputSig.Set("")
+											blePwdMsgSig.Set("已保存到系统钥匙串")
+											refreshBLE()
+										})
+										ui.Button("清除").OnClick(func() {
+											if a.gestureSvc == nil {
+												return
+											}
+											_ = a.gestureSvc.ClearBLEPassword()
+											blePwdInputSig.Set("")
+											blePwdMsgSig.Set("已清除钥匙串密码")
+											refreshBLE()
+										})
+									})
+
+									ui.Show(func() bool { return blePwdMsgSig.Get() != "" }, func() {
+										ui.Text(func() string { return blePwdMsgSig.Get() }).Style(s.FontSize(11), s.TextColor(s.Palette.Accent))
+									})
+								})
+
+								// Card 4: Thresholds & behavior
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(8),
+									s.When(func() bool { return !bleEnabledSig.Get() }, s.Opacity(0.45)),
+								).Children(func() {
+									ui.Text("距离阈值与锁屏行为").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+										ui.Text("锁定阈值 RSSI").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5))
+										ui.Slider(bleLockRSSISig, -100, -40).Label("锁定阈值 RSSI").Style(s.Grow(1)).OnChange(func() { persistBLE() })
+										ui.Textf("%.0f dBm", bleLockRSSISig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+										ui.Text("解锁阈值 RSSI").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5))
+										ui.Slider(bleUnlockRSSISig, -90, -20).Label("解锁阈值 RSSI").Style(s.Grow(1)).OnChange(func() { persistBLE() })
+										ui.Textf("%.0f dBm", bleUnlockRSSISig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+										ui.Text("最小有效 RSSI").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5))
+										ui.Slider(bleMinRSSISig, -110, -50).Label("最小有效 RSSI").Style(s.Grow(1)).OnChange(func() { persistBLE() })
+										ui.Textf("%.0f dBm", bleMinRSSISig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+										ui.Text("延迟锁定").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5))
+										ui.Slider(bleLockDelaySig, 1, 30).Label("延迟锁定").Style(s.Grow(1)).OnChange(func() { persistBLE() })
+										ui.Textf("%.0f s", bleLockDelaySig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+										ui.Text("无信号超时").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5))
+										ui.Slider(bleNoSignalSig, 3, 60).Label("无信号超时").Style(s.Grow(1)).OnChange(func() { persistBLE() })
+										ui.Textf("%.0f s", bleNoSignalSig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+									})
+
+									bleToggleRow := func(label string, sig *ui.Signal[bool]) {
+										hairline()
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(4, 0)).Children(func() {
+											ui.Text(label).Style(s.FontSize(12.5))
+											ui.Switch(sig, "").Label(label).OnChange(func() { persistBLE() })
+										})
+									}
+									bleToggleRow("靠近时唤醒屏幕", bleWakeOnProxSig)
+									bleToggleRow("仅唤醒屏幕（不自动输入密码解锁）", bleWakeNoUnlockSig)
+									bleToggleRow("锁定时暂停正在播放的媒体", blePauseMediaSig)
+									bleToggleRow("使用屏幕保护程序锁定", bleScreensaverSig)
+									bleToggleRow("锁定时关闭显示器", bleTurnOffDisplaySig)
+									bleToggleRow("被动扫描模式（省电，无需建立连接）", blePassiveModeSig)
+								})
+							})
+						})
+					},
+
+					// Tab 5: General (Startup, Permissions & Updates)
+					func() {
+						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								pageHeader("通用", "开机启动、系统权限状态、配置备份与软件更新")
 								// Startup card
 								ui.Row().Style(
 									s.Width(s.Fill),
@@ -2599,7 +3038,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 
 									permRow := func(title, desc string, okFn func() bool, openFn func()) {
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10), s.Padding(4, 0)).Children(func() {
+										hairline()
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10), s.Padding(6, 0)).Children(func() {
 											ui.Column().Style(s.Gap(1), s.Grow(1)).Children(func() {
 												ui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 												ui.Text(desc).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
@@ -2743,15 +3183,14 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Gap(8),
 								).Children(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
-										ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
 											ui.Text("软件更新").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-											ui.Text("当前版本：v"+appVersion).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+											ui.Text("启动时自动检查新版本（当前版本：v"+appVersion+"）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
-										ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-											ui.Switch(autoCheckUpdateSig, "").Label("启动时自动检查更新")
-											ui.Text("启动时自动检查更新").Style(s.FontSize(13))
-										})
+										ui.Switch(autoCheckUpdateSig, "").Label("启动时自动检查更新")
 									})
+
+									hairline()
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 										ui.Text(func() string {
@@ -2823,6 +3262,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 	win.OnClose(func(*mygo.CloseEvent) {
 		stopAnimOnce.Do(func() { close(stopAnim) })
+		if bleScanningSig.Peek() && a.gestureSvc != nil {
+			_ = a.gestureSvc.StopBLEScan()
+		}
 		a.mu.Lock()
 		a.settingsWin = nil
 		a.settingsTrusted = nil
@@ -2848,6 +3290,23 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 						padEl.Repaint()
 					}
 				})
+			}
+		}
+	}()
+
+	go func() {
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopAnim:
+				return
+			case <-ticker.C:
+				if tabSig.Peek() == 4 {
+					win.Update(func() {
+						refreshBLE()
+					})
+				}
 			}
 		}
 	}()

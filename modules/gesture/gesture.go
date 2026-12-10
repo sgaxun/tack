@@ -61,6 +61,7 @@ type Service interface {
 	FrontmostApp() AppInfo
 	RunningApps() []AppInfo
 	AppIconPNG(bundleID string) []byte
+	SFSymbolBadgePNG(symbol, bgHex string) []byte
 	SetConfig(cfg NativeConfig)
 	Start(onEvent func(Event)) error
 	Stop()
@@ -68,4 +69,80 @@ type Service interface {
 	FlashHUD(label string, detail string, matched bool)
 	SendShortcut(key string, cmd, opt, ctrl, shift bool) error
 	PerformSystemAction(action string) error
+
+	SetBLEConfig(cfg BLEConfig) error
+	GetBLEStatus() (BLEStatus, error)
+	StartBLEScan() error
+	StopBLEScan() error
+	GetBLEScannedDevices() ([]BLEDeviceInfo, error)
+	SetBLEPassword(password string) error
+	ClearBLEPassword() error
+	HasBLEPassword() (bool, error)
+	LockScreenNow() error
+
+	SetAuxEventHandler(onEvent func(Event))
+	ToggleControlCenter(trayX, trayY, trayW, trayH float64) error
+	UpdateControlCenter(state ControlCenterState) error
+	HideControlCenter() error
+}
+
+type BLEConfig struct {
+	Enabled                bool
+	DeviceID               string
+	DeviceName             string
+	LockRSSI               int
+	UnlockRSSI             int
+	MinRSSI                int
+	LockDelaySeconds       int
+	NoSignalTimeoutSeconds int
+	WakeOnProximity        bool
+	WakeWithoutUnlock      bool
+	PauseMediaOnLock       bool
+	UseScreensaverToLock   bool
+	TurnOffDisplayOnLock   bool
+	PassiveMode            bool
+}
+
+type BLEDeviceInfo struct {
+	ID           string
+	Name         string
+	RSSI         int
+	Manufacturer string
+	Model        string
+	IsSelected   bool
+}
+
+type BLEStatus struct {
+	BluetoothState  string
+	Enabled         bool
+	DeviceID        string
+	DeviceName      string
+	RSSI            int
+	SignalMode      string
+	ProximityState  string
+	Scanning        bool
+	HasPassword     bool
+	LastUpdatedUnix int64
+}
+
+type InputSourceInfo struct {
+	ID   string
+	Name string
+}
+
+type ControlCenterState struct {
+	BLEEnabled        bool
+	BLEDeviceName     string
+	BLERSSI           int
+	BLESignalMode     string
+	BLEProximityState string
+	BLEBluetoothState string
+	InputLocked       bool
+	InputSourceName   string
+	InputSourceID     string
+	InputSources      []InputSourceInfo
+	GestureEnabled    bool
+	UpdateAvailable   bool
+	UpdateVersion     string
+	AppVersion        string
 }

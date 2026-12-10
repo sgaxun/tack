@@ -52,6 +52,7 @@ final class MacGestureService: Service, @unchecked Sendable {
         pinnedApps: []
     )
     private var onEvent: (@Sendable (Event) -> Void)?
+    private var auxEventHandler: (@Sendable (Event) -> Void)?
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -80,8 +81,18 @@ final class MacGestureService: Service, @unchecked Sendable {
     private lazy var overlay = OverlayController()
 
     private let switcher = WindowSwitcherController()
+    private let bleController = BLEUnlockController()
+    @MainActor
+    private lazy var controlCenter = ControlCenterController()
 
     init() {
+        bleController.onStatusChange = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let callback = self.auxEventHandler ?? self.onEvent
+            self.lock.unlock()
+            callback?(Event(kind: "ble_status_changed", x: 0, y: 0, bundleID: "", extra: ""))
+        }
         let selfID = Bundle.main.bundleIdentifier
         if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, frontID != selfID {
             currentActiveBundleID = frontID
@@ -263,6 +274,70 @@ final class MacGestureService: Service, @unchecked Sendable {
         icon.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1.0)
         NSGraphicsContext.restoreGraphicsState()
         return rep.representation(using: .png, properties: [:]) ?? Data()
+    }
+
+    func sfSymbolBadgePNG(symbol: String, bgHex: String) -> Data {
+        let px = 44
+        let ptSize = NSSize(width: 22, height: 22)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: px,
+            pixelsHigh: px,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return Data()
+        }
+        rep.size = ptSize
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+
+        let bgColor = Self.parseHexColor(bgHex)
+        bgColor.setFill()
+        let path = NSBezierPath(roundedRect: NSRect(origin: .zero, size: ptSize), xRadius: 5.5, yRadius: 5.5)
+        path.fill()
+
+        if let base = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            let sym = base.withSymbolConfiguration(cfg) ?? base
+            let tinted = NSImage(size: sym.size)
+            tinted.lockFocus()
+            NSColor.white.set()
+            let r = NSRect(origin: .zero, size: sym.size)
+            sym.draw(in: r, from: .zero, operation: .sourceOver, fraction: 1.0)
+            r.fill(using: .sourceIn)
+            tinted.unlockFocus()
+
+            let drawSize = sym.size
+            let drawOrigin = NSPoint(
+                x: (ptSize.width - drawSize.width) * 0.5,
+                y: (ptSize.height - drawSize.height) * 0.5
+            )
+            tinted.draw(in: NSRect(origin: drawOrigin, size: drawSize), from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:]) ?? Data()
+    }
+
+    private static func parseHexColor(_ hex: String) -> NSColor {
+        let clean = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var val: UInt64 = 0
+        Scanner(string: clean).scanHexInt64(&val)
+        if clean.count == 6 {
+            return NSColor(
+                srgbRed: CGFloat((val >> 16) & 0xFF) / 255.0,
+                green: CGFloat((val >> 8) & 0xFF) / 255.0,
+                blue: CGFloat(val & 0xFF) / 255.0,
+                alpha: 1.0
+            )
+        }
+        return .systemBlue
     }
 
     func setConfig(cfg: NativeConfig) {
@@ -541,6 +616,83 @@ final class MacGestureService: Service, @unchecked Sendable {
 
             default:
                 break
+            }
+        }
+    }
+
+    func setBLEConfig(cfg: BLEConfig) throws {
+        bleController.setConfig(cfg)
+    }
+
+    func getBLEStatus() throws -> BLEStatus {
+        bleController.getStatus()
+    }
+
+    func startBLEScan() throws {
+        bleController.startScan()
+    }
+
+    func stopBLEScan() throws {
+        bleController.stopScan()
+    }
+
+    func getBLEScannedDevices() throws -> [BLEDeviceInfo] {
+        bleController.getScannedDevices()
+    }
+
+    func setBLEPassword(password: String) throws {
+        try bleController.setPassword(password)
+    }
+
+    func clearBLEPassword() throws {
+        bleController.clearPassword()
+    }
+
+    func hasBLEPassword() throws -> Bool {
+        bleController.hasPassword()
+    }
+
+    func lockScreenNow() throws {
+        bleController.lockScreenNow()
+    }
+
+    func setAuxEventHandler(onEvent: @escaping @Sendable (Event) -> Void) {
+        lock.lock()
+        auxEventHandler = onEvent
+        lock.unlock()
+    }
+
+    func toggleControlCenter(trayX: Double, trayY: Double, trayW: Double, trayH: Double) throws {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.ensureControlCenterCallback()
+            self.controlCenter.toggle(trayX: trayX, trayY: trayY, trayW: trayW, trayH: trayH)
+        }
+    }
+
+    func updateControlCenter(state: ControlCenterState) throws {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.ensureControlCenterCallback()
+            self.controlCenter.update(state: state)
+        }
+    }
+
+    func hideControlCenter() throws {
+        DispatchQueue.main.async { [weak self] in
+            self?.controlCenter.hide()
+        }
+    }
+
+    @MainActor
+    private func ensureControlCenterCallback() {
+        if controlCenter.onAction == nil {
+            controlCenter.onAction = { [weak self] kind, extra in
+                guard let self else { return }
+                self.lock.lock()
+                let callback = self.auxEventHandler ?? self.onEvent
+                self.lock.unlock()
+                callback?(Event(kind: kind, x: 0, y: 0, bundleID: "", extra: extra))
             }
         }
     }

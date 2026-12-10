@@ -1,12 +1,13 @@
 {
   "name": "Tack",
   "identifier": "dev.sgaxun.tack",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "out": "build",
   "macos": {
     "minimumSystemVersion": "14.0",
     "infoPlist": {
-      "LSUIElement": true
+      "LSUIElement": true,
+      "NSBluetoothAlwaysUsageDescription": "Tack 需要蓝牙权限以监测附近设备距离，实现离开自动锁屏与靠近自动解锁。"
     }
   }
 }
