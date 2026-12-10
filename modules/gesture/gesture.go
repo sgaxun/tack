@@ -57,6 +57,7 @@ type Service interface {
 	OpenInputMonitoringSettings() error
 	IsScreenRecordingTrusted() bool
 	OpenScreenRecordingSettings() error
+	OpenDisplaySettings() error
 	LogiDeviceStatus() string
 	ReconnectLogiDevices()
 	FrontmostApp() AppInfo
@@ -88,6 +89,67 @@ type Service interface {
 
 	SetKeepAwake(active bool, mode string, durationMin int) error
 	GetKeepAwakeStatus() (KeepAwakeStatus, error)
+
+	GetDisplays() ([]DisplayInfo, error)
+	SetDisplayBrightness(displayID uint32, level float64) error
+	SetDisplayVolume(displayID uint32, level float64) error
+	SetDisplayMode(displayID uint32, modeIndex int) error
+	SetMainDisplay(displayID uint32) error
+	SetDisplayEnabled(displayID uint32, enabled bool) error
+	SetDisplayArrangement(items []DisplayArrangementItem) error
+	GetSystemVisualState() (SystemVisualState, error)
+	SetDarkMode(enabled bool) error
+	SetNightShift(enabled bool) error
+	SetTrueTone(enabled bool) error
+	SetBrightnessKeyMode(mode string) error
+	DisplayWallpaperPNG(displayID uint32) []byte
+}
+
+type DisplayModeInfo struct {
+	ModeIndex int
+	Width     int
+	Height    int
+	RefreshHz float64
+	HiDPI     bool
+	IsCurrent bool
+}
+
+type DisplayInfo struct {
+	DisplayID      uint32
+	UUID           string
+	Name           string
+	IsBuiltIn      bool
+	IsMain         bool
+	Enabled        bool
+	OriginX        int
+	OriginY        int
+	Width          int
+	Height         int
+	RefreshHz      float64
+	HiDPI          bool
+	Brightness     float64
+	BrightnessMode string // "native" | "ddc" | "software"
+	Volume         float64
+	SupportsVolume bool
+	Modes          []DisplayModeInfo
+}
+
+type SystemVisualState struct {
+	DarkMode   bool
+	NightShift bool
+	TrueTone   bool
+}
+
+type DisplayArrangementItem struct {
+	DisplayID uint32
+	OriginX   int
+	OriginY   int
+	IsMain    bool
+}
+
+type DisplayPresetSummary struct {
+	ID   string
+	Name string
 }
 
 type KeepAwakeStatus struct {
@@ -160,4 +222,9 @@ type ControlCenterState struct {
 	KeepAwakeMode         string
 	KeepAwakeDurationMin  int
 	KeepAwakeRemainingSec int
+	Displays              []DisplayInfo
+	DarkMode              bool
+	NightShift            bool
+	TrueTone              bool
+	DisplayPresets        []DisplayPresetSummary
 }

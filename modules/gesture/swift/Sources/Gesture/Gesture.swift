@@ -84,6 +84,7 @@ final class MacGestureService: Service, @unchecked Sendable {
     private let switcher = WindowSwitcherController()
     private let bleController = BLEUnlockController()
     private let keepAwakeController = KeepAwakeController()
+    private let displayManager = DisplayManager()
     @MainActor
     private lazy var controlCenter = ControlCenterController()
 
@@ -101,6 +102,13 @@ final class MacGestureService: Service, @unchecked Sendable {
             let callback = self.auxEventHandler ?? self.onEvent
             self.lock.unlock()
             callback?(Event(kind: "keep_awake_changed", x: 0, y: 0, bundleID: "", extra: ""))
+        }
+        displayManager.onDisplaysChanged = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let callback = self.auxEventHandler ?? self.onEvent
+            self.lock.unlock()
+            callback?(Event(kind: "displays_changed", x: 0, y: 0, bundleID: "", extra: ""))
         }
         let selfID = Bundle.main.bundleIdentifier
         if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, frontID != selfID {
@@ -190,6 +198,15 @@ final class MacGestureService: Service, @unchecked Sendable {
         if !NSWorkspace.shared.open(url) {
             throw GestureServiceError.failedToOpenSettings
         }
+    }
+
+    func openDisplaySettings() throws {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") else {
+            throw GestureServiceError.failedToOpenSettings
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.open(url, configuration: config, completionHandler: nil)
     }
 
     func logiDeviceStatus() -> String {
@@ -382,7 +399,8 @@ final class MacGestureService: Service, @unchecked Sendable {
             (1 << CGEventType.otherMouseDown.rawValue) |
             (1 << CGEventType.otherMouseUp.rawValue) |
             (1 << CGEventType.scrollWheel.rawValue) |
-            (1 << CGEventType.keyDown.rawValue)
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << 14) // NX_SYSDEFINED for brightness keys
 
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -702,6 +720,58 @@ final class MacGestureService: Service, @unchecked Sendable {
         keepAwakeController.getStatus()
     }
 
+    func getDisplays() throws -> [DisplayInfo] {
+        displayManager.getDisplays()
+    }
+
+    func setDisplayBrightness(displayID: UInt32, level: Double) throws {
+        try displayManager.setDisplayBrightness(displayID: displayID, level: level)
+    }
+
+    func setDisplayVolume(displayID: UInt32, level: Double) throws {
+        try displayManager.setDisplayVolume(displayID: displayID, level: level)
+    }
+
+    func setDisplayMode(displayID: UInt32, modeIndex: Int) throws {
+        try displayManager.setDisplayMode(displayID: displayID, modeIndex: modeIndex)
+    }
+
+    func setMainDisplay(displayID: UInt32) throws {
+        try displayManager.setMainDisplay(displayID: displayID)
+    }
+
+    func setDisplayEnabled(displayID: UInt32, enabled: Bool) throws {
+        try displayManager.setDisplayEnabled(displayID: displayID, enabled: enabled)
+    }
+
+    func setDisplayArrangement(items: [DisplayArrangementItem]) throws {
+        try displayManager.setDisplayArrangement(items: items)
+    }
+
+    func getSystemVisualState() throws -> SystemVisualState {
+        displayManager.getSystemVisualState()
+    }
+
+    func setDarkMode(enabled: Bool) throws {
+        try displayManager.setDarkMode(enabled: enabled)
+    }
+
+    func setNightShift(enabled: Bool) throws {
+        try displayManager.setNightShift(enabled: enabled)
+    }
+
+    func setTrueTone(enabled: Bool) throws {
+        try displayManager.setTrueTone(enabled: enabled)
+    }
+
+    func setBrightnessKeyMode(mode: String) throws {
+        displayManager.setBrightnessKeyMode(mode: mode)
+    }
+
+    func displayWallpaperPNG(displayID: UInt32) -> Data {
+        displayManager.displayWallpaperPNG(displayID: displayID)
+    }
+
     @MainActor
     private func ensureControlCenterCallback() {
         if controlCenter.onAction == nil {
@@ -869,6 +939,29 @@ final class MacGestureService: Service, @unchecked Sendable {
         }
 
         if event.getIntegerValueField(.eventSourceUserData) == kTackSyntheticTag {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Intercept NX_SYSDEFINED brightness keys when brightnessKeyMode != "builtin"
+        if type.rawValue == 14 {
+            if displayManager.currentBrightnessKeyMode() != "builtin",
+               let nsEvent = NSEvent(cgEvent: event),
+               nsEvent.subtype.rawValue == 8 {
+                let data1 = nsEvent.data1
+                let keyCode = (data1 & 0xFFFF0000) >> 16
+                let keyState = (data1 & 0x0000FF00) >> 8
+                // NX_KEYTYPE_BRIGHTNESS_UP = 2, NX_KEYTYPE_BRIGHTNESS_DOWN = 3
+                if keyCode == 2 || keyCode == 3 {
+                    if keyState == 0x0A {
+                        let up = (keyCode == 2)
+                        let manager = self.displayManager
+                        DispatchQueue.global(qos: .userInteractive).async {
+                            manager.handleBrightnessKey(up: up)
+                        }
+                    }
+                    return nil
+                }
+            }
             return Unmanaged.passUnretained(event)
         }
 

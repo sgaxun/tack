@@ -26,12 +26,29 @@ final class ControlCenterController: NSObject {
         keepAwakeActive: false,
         keepAwakeMode: "both",
         keepAwakeDurationMin: 0,
-        keepAwakeRemainingSec: 0
+        keepAwakeRemainingSec: 0,
+        displays: [],
+        darkMode: false,
+        nightShift: false,
+        trueTone: false,
+        displayPresets: []
     )
 
     var onAction: ((String, String) -> Void)?
 
     // UI references for live updates
+    private var rootStack: NSStackView?
+    private var effectView: NSVisualEffectView?
+    private var displaysStack: NSStackView?
+    private var lastDisplaysStructureKey: String = ""
+    private var brightnessSliders: [UInt32: NSSlider] = [:]
+    private var volumeSliders: [UInt32: NSSlider] = [:]
+    private var darkModeToggle: CircleToggleButton?
+    private var nightShiftToggle: CircleToggleButton?
+    private var trueToneToggle: CircleToggleButton?
+    private var presetButton: NSButton?
+    private var expandedDisplayIDs = Set<UInt32>()
+
     private var bleIconBg: NSView?
     private var bleIconView: NSImageView?
     private var bleSwitch: NSSwitch?
@@ -121,7 +138,7 @@ final class ControlCenterController: NSObject {
         p.backgroundColor = .clear
         p.hasShadow = true
 
-        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: 280))
+        let effect = CCEffectView(frame: NSRect(x: 0, y: 0, width: width, height: 280))
         effect.autoresizingMask = [.width, .height]
         effect.material = .popover
         effect.blendingMode = .behindWindow
@@ -130,7 +147,14 @@ final class ControlCenterController: NSObject {
         effect.layer?.cornerRadius = 16
         effect.layer?.masksToBounds = true
         effect.layer?.borderWidth = 1
-        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        effect.layer?.borderColor = CCTheme.panelBorder
+        effect.onAppearanceChanged = { [weak self] in
+            guard let self else { return }
+            if !self.currentState.bleEnabled {
+                self.bleIconBg?.layer?.backgroundColor = CCTheme.iconInactiveBg
+            }
+            self.presetButton?.layer?.backgroundColor = CCTheme.iconInactiveBg
+        }
 
         let root = NSStackView()
         root.orientation = .vertical
@@ -138,12 +162,31 @@ final class ControlCenterController: NSObject {
         root.spacing = 8
         root.translatesAutoresizingMaskIntoConstraints = false
         effect.addSubview(root)
+        rootStack = root
+        effectView = effect
 
         NSLayoutConstraint.activate([
             root.topAnchor.constraint(equalTo: effect.topAnchor, constant: 12),
             root.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 12),
             root.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -12),
         ])
+
+        // 0. Displays Card
+        let displaysCard = makeCardView()
+        let dStack = NSStackView()
+        dStack.orientation = .vertical
+        dStack.alignment = .leading
+        dStack.spacing = 8
+        dStack.translatesAutoresizingMaskIntoConstraints = false
+        displaysCard.addSubview(dStack)
+        NSLayoutConstraint.activate([
+            dStack.topAnchor.constraint(equalTo: displaysCard.topAnchor, constant: 10),
+            dStack.leadingAnchor.constraint(equalTo: displaysCard.leadingAnchor, constant: 10),
+            dStack.trailingAnchor.constraint(equalTo: displaysCard.trailingAnchor, constant: -10),
+            dStack.bottomAnchor.constraint(equalTo: displaysCard.bottomAnchor, constant: -10),
+        ])
+        displaysCard.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        displaysStack = dStack
 
         // 1. BLE Card
         let bleCard = makeCardView()
@@ -304,10 +347,7 @@ final class ControlCenterController: NSObject {
         updateLabel = uLabel
         updateBadgeView = uBadge
 
-        let divider = NSView()
-        divider.wantsLayer = true
-        divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
-        divider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        let divider = CCThemedDividerView()
 
         let quitRow = HoverRowButton(
             title: "退出 Tack",
@@ -329,6 +369,7 @@ final class ControlCenterController: NSObject {
         quitRow.widthAnchor.constraint(equalTo: footerStack.widthAnchor).isActive = true
         footerCard.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
 
+        root.addArrangedSubview(displaysCard)
         root.addArrangedSubview(bleCard)
         root.addArrangedSubview(tilesRow)
         root.addArrangedSubview(keepAwakeTileView)
@@ -345,13 +386,14 @@ final class ControlCenterController: NSObject {
 
     private func refreshUI() {
         let s = currentState
+        refreshDisplaysCard(state: s)
         bleSwitch?.state = s.bleEnabled ? .on : .off
 
         if s.bleEnabled {
             bleIconBg?.layer?.backgroundColor = NSColor.systemBlue.cgColor
             bleIconView?.contentTintColor = .white
         } else {
-            bleIconBg?.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+            bleIconBg?.layer?.backgroundColor = CCTheme.iconInactiveBg
             bleIconView?.contentTintColor = .secondaryLabelColor
         }
 
@@ -415,6 +457,434 @@ final class ControlCenterController: NSObject {
             updateLabel?.stringValue = s.appVersion.isEmpty ? "检查更新…" : "检查更新 (\(s.appVersion))…"
             updateBadgeView?.isHidden = true
         }
+    }
+
+    private func refreshDisplaysCard(state s: ControlCenterState) {
+        guard let stack = displaysStack else { return }
+        let enabledDisplays = s.displays.filter { $0.enabled }
+        let disabledDisplays = s.displays.filter { !$0.enabled }
+        let hasPresets = !s.displayPresets.isEmpty
+        let expKey = expandedDisplayIDs.sorted().map(String.init).joined(separator: ",")
+        let disKey = disabledDisplays.map { "\($0.displayID):\($0.name)" }.joined(separator: "|")
+        let structureKey = enabledDisplays.map { "\($0.displayID):\($0.isMain):\($0.supportsVolume):\($0.width)x\($0.height)@\($0.refreshHz)" }.joined(separator: "|") + "#exp:\(expKey)#dis:\(disKey)#presets:\(hasPresets)"
+
+        if structureKey != lastDisplaysStructureKey {
+            lastDisplaysStructureKey = structureKey
+            brightnessSliders.removeAll()
+            volumeSliders.removeAll()
+            darkModeToggle = nil
+            nightShiftToggle = nil
+            trueToneToggle = nil
+            presetButton = nil
+
+            for v in stack.arrangedSubviews {
+                stack.removeArrangedSubview(v)
+                v.removeFromSuperview()
+            }
+
+            if enabledDisplays.isEmpty {
+                let emptyLabel = NSTextField(labelWithString: "未检测到已启用显示器")
+                emptyLabel.font = .systemFont(ofSize: 11.5)
+                emptyLabel.textColor = .secondaryLabelColor
+                stack.addArrangedSubview(emptyLabel)
+            } else {
+                for d in enabledDisplays {
+                    let itemStack = NSStackView()
+                    itemStack.orientation = .vertical
+                    itemStack.alignment = .leading
+                    itemStack.spacing = 4
+
+                    let hzStr = d.refreshHz > 0 ? "\(Int(round(d.refreshHz)))Hz" : ""
+                    let specText = hzStr.isEmpty ? "\(d.width)×\(d.height)" : "\(d.width)×\(d.height) · \(hzStr)"
+                    let isExpanded = expandedDisplayIDs.contains(d.displayID)
+                    let header = DisplayHeaderButton(
+                        name: d.name.isEmpty ? "显示器 \(d.displayID)" : d.name,
+                        specText: specText,
+                        isMain: d.isMain,
+                        expanded: isExpanded
+                    ) { [weak self] in
+                        guard let self else { return }
+                        if self.expandedDisplayIDs.contains(d.displayID) {
+                            self.expandedDisplayIDs.remove(d.displayID)
+                        } else {
+                            self.expandedDisplayIDs.insert(d.displayID)
+                        }
+                        self.refreshDisplaysCard(state: self.currentState)
+                    }
+
+                    itemStack.addArrangedSubview(header)
+                    header.widthAnchor.constraint(equalTo: itemStack.widthAnchor).isActive = true
+
+                    let bSlider = TaggedSlider(value: d.brightness, minValue: 0.0, maxValue: 1.0, target: self, action: #selector(onDisplayBrightnessChanged(_:)))
+                    bSlider.displayID = d.displayID
+                    bSlider.controlSize = .small
+                    bSlider.isContinuous = true
+                    brightnessSliders[d.displayID] = bSlider
+                    let bRow = makeSliderRow(symbolName: "sun.max.fill", slider: bSlider)
+                    itemStack.addArrangedSubview(bRow)
+                    bRow.widthAnchor.constraint(equalTo: itemStack.widthAnchor).isActive = true
+
+                    if isExpanded {
+                        let detailBox = makeExpandedDisplayBox(for: d, canDisconnect: enabledDisplays.count >= 2)
+                        itemStack.addArrangedSubview(detailBox)
+                        detailBox.widthAnchor.constraint(equalTo: itemStack.widthAnchor).isActive = true
+                    }
+
+                    stack.addArrangedSubview(itemStack)
+                    itemStack.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                }
+
+                for d in disabledDisplays {
+                    let disRow = makeDisconnectedDisplayRow(for: d)
+                    stack.addArrangedSubview(disRow)
+                    disRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                }
+            }
+
+            let div2 = makeDivider()
+            stack.addArrangedSubview(div2)
+            div2.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            let toggleRow = NSStackView()
+            toggleRow.orientation = .horizontal
+            toggleRow.alignment = .centerY
+            toggleRow.spacing = 10
+
+            let dmBtn = CircleToggleButton(title: "深色模式", symbolName: "moon.fill", activeColor: .systemIndigo)
+            dmBtn.onTap = { [weak self] in self?.emit("cc_toggle_dark_mode") }
+            darkModeToggle = dmBtn
+
+            let nsBtn = CircleToggleButton(title: "夜览", symbolName: "sun.horizon.fill", activeColor: .systemOrange)
+            nsBtn.onTap = { [weak self] in self?.emit("cc_toggle_night_shift") }
+            nightShiftToggle = nsBtn
+
+            let ttBtn = CircleToggleButton(title: "原彩显示", symbolName: "circle.lefthalf.filled", activeColor: .systemBlue)
+            ttBtn.onTap = { [weak self] in self?.emit("cc_toggle_true_tone") }
+            trueToneToggle = ttBtn
+
+            toggleRow.addArrangedSubview(dmBtn)
+            toggleRow.addArrangedSubview(nsBtn)
+            toggleRow.addArrangedSubview(ttBtn)
+
+            let rowSpacer = NSView()
+            rowSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            toggleRow.addArrangedSubview(rowSpacer)
+
+            if hasPresets {
+                let pBtn = NSButton(title: "预设 ▾", target: self, action: #selector(onPresetsClicked(_:)))
+                pBtn.isBordered = false
+                pBtn.font = .systemFont(ofSize: 11, weight: .medium)
+                pBtn.contentTintColor = .labelColor
+                pBtn.wantsLayer = true
+                pBtn.layer?.backgroundColor = CCTheme.iconInactiveBg
+                pBtn.layer?.cornerRadius = 10
+                pBtn.translatesAutoresizingMaskIntoConstraints = false
+                pBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
+                pBtn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+                presetButton = pBtn
+                toggleRow.addArrangedSubview(pBtn)
+            }
+
+            stack.addArrangedSubview(toggleRow)
+            toggleRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            resizePanelToFit()
+        }
+
+        let isMouseDragging = (NSEvent.pressedMouseButtons & 1) != 0
+        if !isMouseDragging {
+            for d in enabledDisplays {
+                if let bSlider = brightnessSliders[d.displayID], abs(bSlider.doubleValue - d.brightness) > 0.005 {
+                    bSlider.doubleValue = d.brightness
+                }
+                if let vSlider = volumeSliders[d.displayID], abs(vSlider.doubleValue - d.volume) > 0.005 {
+                    vSlider.doubleValue = d.volume
+                }
+            }
+        }
+        darkModeToggle?.setActive(s.darkMode)
+        nightShiftToggle?.setActive(s.nightShift)
+        trueToneToggle?.setActive(s.trueTone)
+    }
+
+    private func resizePanelToFit() {
+        guard let p = panel, let effect = effectView, let root = rootStack else { return }
+        effect.layoutSubtreeIfNeeded()
+        let fittingHeight = ceil(root.fittingSize.height) + 24
+        let finalSize = NSSize(width: 320, height: max(180, fittingHeight))
+        if p.frame.size != finalSize {
+            let oldMaxY = p.frame.maxY
+            effect.frame = NSRect(origin: .zero, size: finalSize)
+            p.setContentSize(finalSize)
+            if p.isVisible {
+                p.setFrameTopLeftPoint(NSPoint(x: p.frame.origin.x, y: oldMaxY))
+            }
+        }
+    }
+
+    private func makeSliderRow(symbolName: String, slider: NSSlider) -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+        icon.contentTintColor = .secondaryLabelColor
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 14).isActive = true
+
+        row.addArrangedSubview(icon)
+        row.addArrangedSubview(slider)
+        return row
+    }
+
+    private func makePillBadge(text: String) -> NSView {
+        let box = CCThemedBadgeView()
+        box.layer?.cornerRadius = 4
+        box.translatesAutoresizingMaskIntoConstraints = false
+
+        let lbl = NSTextField(labelWithString: text)
+        lbl.font = .systemFont(ofSize: 9.5, weight: .semibold)
+        lbl.textColor = .systemBlue
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(lbl)
+        NSLayoutConstraint.activate([
+            lbl.topAnchor.constraint(equalTo: box.topAnchor, constant: 1),
+            lbl.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -1),
+            lbl.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 4),
+            lbl.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -4),
+        ])
+        return box
+    }
+
+    private func makeDivider() -> NSView {
+        CCThemedDividerView()
+    }
+
+    private func makeExpandedDisplayBox(for d: DisplayInfo, canDisconnect: Bool) -> NSView {
+        let box = CCThemedDrawerView()
+
+        let inner = NSStackView()
+        inner.orientation = .vertical
+        inner.alignment = .leading
+        inner.spacing = 2
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.topAnchor.constraint(equalTo: box.topAnchor, constant: 4),
+            inner.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -4),
+            inner.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 4),
+            inner.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -4),
+        ])
+
+        if d.supportsVolume {
+            let vSlider = TaggedSlider(value: d.volume, minValue: 0.0, maxValue: 1.0, target: self, action: #selector(onDisplayVolumeChanged(_:)))
+            vSlider.displayID = d.displayID
+            vSlider.controlSize = .small
+            vSlider.isContinuous = true
+            volumeSliders[d.displayID] = vSlider
+
+            let vWrap = NSView()
+            let vRow = makeSliderRow(symbolName: "speaker.wave.2.fill", slider: vSlider)
+            vRow.translatesAutoresizingMaskIntoConstraints = false
+            vWrap.addSubview(vRow)
+            NSLayoutConstraint.activate([
+                vRow.topAnchor.constraint(equalTo: vWrap.topAnchor, constant: 2),
+                vRow.bottomAnchor.constraint(equalTo: vWrap.bottomAnchor, constant: -2),
+                vRow.leadingAnchor.constraint(equalTo: vWrap.leadingAnchor, constant: 6),
+                vRow.trailingAnchor.constraint(equalTo: vWrap.trailingAnchor, constant: -6),
+            ])
+            inner.addArrangedSubview(vWrap)
+            vWrap.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
+        }
+
+        let resText = d.hiDPI ? "\(d.width)×\(d.height) HiDPI" : "\(d.width)×\(d.height)"
+        let resRow = makeDisplayOptionRow(
+            title: "分辨率",
+            valueText: resText,
+            symbolName: "rectangle.on.rectangle",
+            hasChevron: true
+        ) { [weak self] anchor in
+            self?.showResolutionMenu(for: d, anchor: anchor)
+        }
+        inner.addArrangedSubview(resRow)
+        resRow.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
+
+        let hzText = d.refreshHz > 0 ? "\(Int(round(d.refreshHz)))Hz" : "60Hz"
+        let hzRow = makeDisplayOptionRow(
+            title: "刷新率",
+            valueText: hzText,
+            symbolName: "waveform.path",
+            hasChevron: true
+        ) { [weak self] anchor in
+            self?.showRefreshRateMenu(for: d, anchor: anchor)
+        }
+        inner.addArrangedSubview(hzRow)
+        hzRow.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
+
+        if d.isMain {
+            let mainRow = makeDisplayOptionRow(
+                title: "当前主显示器",
+                valueText: "",
+                symbolName: "star.fill",
+                hasChevron: false,
+                tint: .systemBlue
+            ) { _ in }
+            inner.addArrangedSubview(mainRow)
+            mainRow.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
+        } else {
+            let mainRow = makeDisplayOptionRow(
+                title: "设为主显示器",
+                valueText: "",
+                symbolName: "star",
+                hasChevron: false
+            ) { [weak self] _ in
+                self?.emit("cc_display_set_main", extra: "\(d.displayID)")
+            }
+            inner.addArrangedSubview(mainRow)
+            mainRow.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
+        }
+
+        if canDisconnect {
+            let disRow = makeDisplayOptionRow(
+                title: "断开显示器",
+                valueText: "",
+                symbolName: "rectangle.slash",
+                hasChevron: false
+            ) { [weak self] _ in
+                self?.emit("cc_display_set_enabled", extra: "\(d.displayID):0")
+            }
+            inner.addArrangedSubview(disRow)
+            disRow.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
+        }
+
+        return box
+    }
+
+    private func makeDisconnectedDisplayRow(for d: DisplayInfo) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+
+        let lbl = NSTextField(labelWithString: "\(d.name.isEmpty ? "显示器" : d.name)（已断开）")
+        lbl.font = .systemFont(ofSize: 11)
+        lbl.textColor = .secondaryLabelColor
+        lbl.lineBreakMode = .byTruncatingTail
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let btn = NSButton(title: "重新连接", target: self, action: #selector(onReconnectDisplayClicked(_:)))
+        btn.bezelStyle = .rounded
+        btn.controlSize = .small
+        btn.tag = Int(d.displayID)
+
+        row.addArrangedSubview(lbl)
+        row.addArrangedSubview(spacer)
+        row.addArrangedSubview(btn)
+        return row
+    }
+
+    private func makeDisplayOptionRow(
+        title: String,
+        valueText: String,
+        symbolName: String,
+        hasChevron: Bool,
+        tint: NSColor = .secondaryLabelColor,
+        onTap: @escaping (NSView) -> Void
+    ) -> NSView {
+        let row = DisplayOptionRowView(title: title, valueText: valueText, symbolName: symbolName, hasChevron: hasChevron, tint: tint, onTap: onTap)
+        row.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        return row
+    }
+
+    private func showResolutionMenu(for d: DisplayInfo, anchor: NSView) {
+        let menu = NSMenu()
+        var seen = Set<String>()
+        var choices: [DisplayModeInfo] = []
+        for m in d.modes {
+            let key = "\(m.width)x\(m.height):\(m.hiDPI)"
+            if seen.insert(key).inserted {
+                // Prefer current refresh rate or highest refresh rate for each resolution
+                let matching = d.modes.filter { $0.width == m.width && $0.height == m.height && $0.hiDPI == m.hiDPI }
+                let best = matching.first(where: { abs($0.refreshHz - d.refreshHz) < 0.5 })
+                    ?? matching.max(by: { $0.refreshHz < $1.refreshHz })
+                    ?? m
+                choices.append(best)
+            }
+        }
+        choices.sort { lhs, rhs in
+            if lhs.width != rhs.width { return lhs.width > rhs.width }
+            if lhs.height != rhs.height { return lhs.height > rhs.height }
+            return lhs.hiDPI && !rhs.hiDPI
+        }
+        for m in choices.prefix(16) {
+            let label = m.hiDPI ? "\(m.width) × \(m.height) (HiDPI)" : "\(m.width) × \(m.height)"
+            let item = NSMenuItem(title: label, action: #selector(onDisplayModeMenuPicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = "\(d.displayID):\(m.modeIndex)"
+            if m.width == d.width && m.height == d.height && m.hiDPI == d.hiDPI {
+                item.state = .on
+            }
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchor)
+    }
+
+    private func showRefreshRateMenu(for d: DisplayInfo, anchor: NSView) {
+        let menu = NSMenu()
+        let matching = d.modes
+            .filter { $0.width == d.width && $0.height == d.height && $0.hiDPI == d.hiDPI }
+            .sorted { $0.refreshHz > $1.refreshHz }
+        var seenHz = Set<Int>()
+        for m in matching {
+            let hzInt = Int(round(m.refreshHz))
+            if !seenHz.insert(hzInt).inserted { continue }
+            let item = NSMenuItem(title: "\(hzInt) Hz", action: #selector(onDisplayModeMenuPicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = "\(d.displayID):\(m.modeIndex)"
+            if abs(m.refreshHz - d.refreshHz) < 0.5 {
+                item.state = .on
+            }
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchor)
+    }
+
+    @objc private func onDisplayModeMenuPicked(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? String else { return }
+        emit("cc_display_mode", extra: payload)
+    }
+
+    @objc private func onReconnectDisplayClicked(_ sender: NSButton) {
+        emit("cc_display_set_enabled", extra: "\(sender.tag):1")
+    }
+
+    @objc private func onDisplayBrightnessChanged(_ sender: TaggedSlider) {
+        emit("cc_display_brightness", extra: "\(sender.displayID):\(sender.doubleValue)")
+    }
+
+    @objc private func onDisplayVolumeChanged(_ sender: TaggedSlider) {
+        emit("cc_display_volume", extra: "\(sender.displayID):\(sender.doubleValue)")
+    }
+
+    @objc private func onPresetsClicked(_ sender: NSButton) {
+        let menu = NSMenu()
+        for preset in currentState.displayPresets {
+            let item = NSMenuItem(title: preset.name, action: #selector(onDisplayPresetPicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = preset.id
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: sender)
+    }
+
+    @objc private func onDisplayPresetPicked(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        emit("cc_apply_preset", extra: id)
     }
 
     private func showInputSourceMenu(anchor: NSView) {
@@ -554,19 +1024,13 @@ final class ControlCenterController: NSObject {
     // MARK: - View builders
 
     private func makeCardView() -> NSView {
-        let v = NSView()
-        v.wantsLayer = true
-        v.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
-        v.layer?.cornerRadius = 12
-        v.layer?.borderWidth = 1
-        v.layer?.borderColor = NSColor.white.withAlphaComponent(0.08).cgColor
-        return v
+        CCThemedCardView()
     }
 
     private func makeCircleIconView(symbolName: String) -> (NSView, NSImageView) {
         let box = NSView()
         box.wantsLayer = true
-        box.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        box.layer?.backgroundColor = CCTheme.iconInactiveBg
         box.layer?.cornerRadius = 14
         box.translatesAutoresizingMaskIntoConstraints = false
         box.widthAnchor.constraint(equalToConstant: 28).isActive = true
@@ -639,7 +1103,7 @@ private final class HoverRowButton: NSButton {
         self.title = ""
         self.wantsLayer = true
         self.layer?.cornerRadius = 8
-        self.layer?.backgroundColor = NSColor.white.withAlphaComponent(defaultAlpha).cgColor
+        self.layer?.backgroundColor = defaultAlpha > 0 ? CCTheme.hoverBtnDefaultBg : NSColor.clear.cgColor
 
         let icon = NSImageView()
         icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
@@ -682,11 +1146,16 @@ private final class HoverRowButton: NSButton {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(hoverAlpha).cgColor
+        layer?.backgroundColor = CCTheme.hoverBtnHoverBg
     }
 
     override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(defaultAlpha).cgColor
+        layer?.backgroundColor = defaultAlpha > 0 ? CCTheme.hoverBtnDefaultBg : NSColor.clear.cgColor
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        layer?.backgroundColor = defaultAlpha > 0 ? CCTheme.hoverBtnDefaultBg : NSColor.clear.cgColor
     }
 }
 
@@ -700,6 +1169,7 @@ private final class TileButton: NSView {
     private let subLabel = NSTextField(labelWithString: "")
     private let chevronBtn = NSButton()
     private let activeColor: NSColor
+    private var isActive = false
     private var tracking: NSTrackingArea?
 
     init(title: String, subtitle: String, symbolName: String, hasDropdown: Bool, activeColor: NSColor = .systemBlue) {
@@ -707,9 +1177,9 @@ private final class TileButton: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 12
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        layer?.backgroundColor = CCTheme.cardFill
         layer?.borderWidth = 1
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        layer?.borderColor = CCTheme.cardBorder
 
         iconBg.wantsLayer = true
         iconBg.layer?.cornerRadius = 14
@@ -772,12 +1242,13 @@ private final class TileButton: NSView {
     required init?(coder: NSCoder) { nil }
 
     func setActive(_ active: Bool, subtitle: String) {
+        isActive = active
         subLabel.stringValue = subtitle
         if active {
             iconBg.layer?.backgroundColor = activeColor.cgColor
             iconView.contentTintColor = .white
         } else {
-            iconBg.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+            iconBg.layer?.backgroundColor = CCTheme.iconInactiveBg
             iconView.contentTintColor = .secondaryLabelColor
         }
     }
@@ -809,10 +1280,440 @@ private final class TileButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.11).cgColor
+        layer?.backgroundColor = CCTheme.cardHoverFill
     }
 
     override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        layer?.backgroundColor = CCTheme.cardFill
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        layer?.backgroundColor = CCTheme.cardFill
+        layer?.borderColor = CCTheme.cardBorder
+        if !isActive {
+            iconBg.layer?.backgroundColor = CCTheme.iconInactiveBg
+        }
+    }
+}
+
+private final class TaggedSlider: NSSlider {
+    var displayID: UInt32 = 0
+}
+
+private final class CircleToggleButton: NSView {
+    var onTap: (() -> Void)?
+
+    private let circleBg = NSView()
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let activeColor: NSColor
+    private var isActive = false
+
+    init(title: String, symbolName: String, activeColor: NSColor) {
+        self.activeColor = activeColor
+        super.init(frame: .zero)
+
+        circleBg.wantsLayer = true
+        circleBg.layer?.cornerRadius = 14
+        circleBg.layer?.backgroundColor = CCTheme.iconInactiveBg
+        circleBg.translatesAutoresizingMaskIntoConstraints = false
+
+        iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: title)
+        iconView.contentTintColor = .secondaryLabelColor
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        circleBg.addSubview(iconView)
+
+        titleLabel.stringValue = title
+        titleLabel.font = .systemFont(ofSize: 9.5, weight: .medium)
+        titleLabel.textColor = .secondaryLabelColor
+        titleLabel.alignment = .center
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(circleBg)
+        addSubview(titleLabel)
+
+        NSLayoutConstraint.activate([
+            circleBg.topAnchor.constraint(equalTo: topAnchor),
+            circleBg.centerXAnchor.constraint(equalTo: centerXAnchor),
+            circleBg.widthAnchor.constraint(equalToConstant: 28),
+            circleBg.heightAnchor.constraint(equalToConstant: 28),
+            iconView.centerXAnchor.constraint(equalTo: circleBg.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: circleBg.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 14),
+            iconView.heightAnchor.constraint(equalToConstant: 14),
+            titleLabel.topAnchor.constraint(equalTo: circleBg.bottomAnchor, constant: 3),
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor),
+            titleLabel.bottomAnchor.constraint(equalTo: bottomAnchor),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setActive(_ active: Bool) {
+        isActive = active
+        if active {
+            circleBg.layer?.backgroundColor = activeColor.cgColor
+            iconView.contentTintColor = .white
+            titleLabel.textColor = .labelColor
+        } else {
+            circleBg.layer?.backgroundColor = CCTheme.iconInactiveBg
+            iconView.contentTintColor = .secondaryLabelColor
+            titleLabel.textColor = .secondaryLabelColor
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if !isActive {
+            circleBg.layer?.backgroundColor = CCTheme.iconInactiveBg
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap?()
+        }
+    }
+}
+
+private final class DisplayHeaderButton: NSView {
+    private let onTap: () -> Void
+    private var tracking: NSTrackingArea?
+
+    init(name: String, specText: String, isMain: Bool, expanded: Bool, onTap: @escaping () -> Void) {
+        self.onTap = onTap
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let nameLabel = NSTextField(labelWithString: name)
+        nameLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        nameLabel.textColor = .labelColor
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        row.addArrangedSubview(nameLabel)
+
+        if isMain {
+            let box = CCThemedBadgeView()
+            box.layer?.cornerRadius = 4
+            box.translatesAutoresizingMaskIntoConstraints = false
+            let lbl = NSTextField(labelWithString: "主")
+            lbl.font = .systemFont(ofSize: 9.5, weight: .semibold)
+            lbl.textColor = .systemBlue
+            lbl.translatesAutoresizingMaskIntoConstraints = false
+            box.addSubview(lbl)
+            NSLayoutConstraint.activate([
+                lbl.topAnchor.constraint(equalTo: box.topAnchor, constant: 1),
+                lbl.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -1),
+                lbl.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 4),
+                lbl.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -4),
+            ])
+            row.addArrangedSubview(box)
+        }
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(spacer)
+
+        let specLabel = NSTextField(labelWithString: specText)
+        specLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        specLabel.textColor = .secondaryLabelColor
+        specLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        row.addArrangedSubview(specLabel)
+
+        let chev = NSImageView()
+        chev.image = NSImage(systemSymbolName: expanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil)
+        chev.contentTintColor = .secondaryLabelColor
+        chev.translatesAutoresizingMaskIntoConstraints = false
+        chev.widthAnchor.constraint(equalToConstant: 10).isActive = true
+        chev.heightAnchor.constraint(equalToConstant: 10).isActive = true
+        row.addArrangedSubview(chev)
+
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        layer?.backgroundColor = CCTheme.menuHoverBg
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap()
+        }
+    }
+}
+
+private final class DisplayOptionRowView: NSView {
+    private let onTap: (NSView) -> Void
+    private var tracking: NSTrackingArea?
+
+    init(
+        title: String,
+        valueText: String,
+        symbolName: String,
+        hasChevron: Bool,
+        tint: NSColor,
+        onTap: @escaping (NSView) -> Void
+    ) {
+        self.onTap = onTap
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+        icon.contentTintColor = tint
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let titleLbl = NSTextField(labelWithString: title)
+        titleLbl.font = .systemFont(ofSize: 11.5, weight: .medium)
+        titleLbl.textColor = .labelColor
+        titleLbl.translatesAutoresizingMaskIntoConstraints = false
+
+        let valueLbl = NSTextField(labelWithString: valueText)
+        valueLbl.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        valueLbl.textColor = .secondaryLabelColor
+        valueLbl.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(icon)
+        addSubview(titleLbl)
+        addSubview(valueLbl)
+
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 13),
+            icon.heightAnchor.constraint(equalToConstant: 13),
+            titleLbl.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
+            titleLbl.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        if hasChevron {
+            let chev = NSImageView()
+            chev.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
+            chev.contentTintColor = .secondaryLabelColor
+            chev.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(chev)
+            NSLayoutConstraint.activate([
+                chev.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+                chev.centerYAnchor.constraint(equalTo: centerYAnchor),
+                chev.widthAnchor.constraint(equalToConstant: 9),
+                chev.heightAnchor.constraint(equalToConstant: 9),
+                valueLbl.trailingAnchor.constraint(equalTo: chev.leadingAnchor, constant: -4),
+                valueLbl.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+        } else {
+            NSLayoutConstraint.activate([
+                valueLbl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+                valueLbl.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        layer?.backgroundColor = CCTheme.menuHoverBg
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap(self)
+        }
+    }
+}
+
+@MainActor
+private enum CCTheme {
+    static var isDark: Bool {
+        let match = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        return match == .darkAqua
+    }
+
+    static var panelBorder: CGColor {
+        isDark ? NSColor.white.withAlphaComponent(0.14).cgColor : NSColor.black.withAlphaComponent(0.12).cgColor
+    }
+
+    static var cardFill: CGColor {
+        isDark ? NSColor.white.withAlphaComponent(0.06).cgColor : NSColor.white.withAlphaComponent(0.68).cgColor
+    }
+
+    static var cardHoverFill: CGColor {
+        isDark ? NSColor.white.withAlphaComponent(0.11).cgColor : NSColor.white.withAlphaComponent(0.88).cgColor
+    }
+
+    static var cardBorder: CGColor {
+        isDark ? NSColor.white.withAlphaComponent(0.08).cgColor : NSColor.black.withAlphaComponent(0.09).cgColor
+    }
+
+    static var drawerFill: CGColor {
+        isDark ? NSColor.white.withAlphaComponent(0.04).cgColor : NSColor.black.withAlphaComponent(0.035).cgColor
+    }
+
+    static var drawerBorder: CGColor {
+        isDark ? NSColor.white.withAlphaComponent(0.06).cgColor : NSColor.black.withAlphaComponent(0.07).cgColor
+    }
+
+    static var divider: CGColor {
+        isDark ? NSColor.white.withAlphaComponent(0.08).cgColor : NSColor.black.withAlphaComponent(0.08).cgColor
+    }
+
+    static var iconInactiveBg: CGColor {
+        isDark ? NSColor.white.withAlphaComponent(0.12).cgColor : NSColor.black.withAlphaComponent(0.08).cgColor
+    }
+
+    static var menuHoverBg: CGColor {
+        isDark ? NSColor.white.withAlphaComponent(0.08).cgColor : NSColor.black.withAlphaComponent(0.06).cgColor
+    }
+
+    static var badgeBlueBg: CGColor {
+        NSColor.systemBlue.withAlphaComponent(isDark ? 0.24 : 0.14).cgColor
+    }
+
+    static var hoverBtnDefaultBg: CGColor {
+        isDark ? NSColor.white.withAlphaComponent(0.06).cgColor : NSColor.black.withAlphaComponent(0.05).cgColor
+    }
+
+    static var hoverBtnHoverBg: CGColor {
+        isDark ? NSColor.white.withAlphaComponent(0.14).cgColor : NSColor.black.withAlphaComponent(0.10).cgColor
+    }
+}
+
+private final class CCEffectView: NSVisualEffectView {
+    var onAppearanceChanged: (() -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        layer?.borderColor = CCTheme.panelBorder
+        onAppearanceChanged?()
+    }
+}
+
+private final class CCThemedCardView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.borderWidth = 1
+        applyTheme()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTheme()
+    }
+
+    private func applyTheme() {
+        layer?.backgroundColor = CCTheme.cardFill
+        layer?.borderColor = CCTheme.cardBorder
+    }
+}
+
+private final class CCThemedDrawerView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 1
+        applyTheme()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTheme()
+    }
+
+    private func applyTheme() {
+        layer?.backgroundColor = CCTheme.drawerFill
+        layer?.borderColor = CCTheme.drawerBorder
+    }
+}
+
+private final class CCThemedDividerView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        heightAnchor.constraint(equalToConstant: 1).isActive = true
+        applyTheme()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTheme()
+    }
+
+    private func applyTheme() {
+        layer?.backgroundColor = CCTheme.divider
+    }
+}
+
+private final class CCThemedBadgeView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        applyTheme()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTheme()
+    }
+
+    private func applyTheme() {
+        layer?.backgroundColor = CCTheme.badgeBlueBg
     }
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"tack/internal/ble"
+	"tack/internal/display"
 	"tack/internal/gesture"
 	"tack/internal/tis"
 	gesturemod "tack/modules/gesture"
@@ -177,10 +178,10 @@ func drawPatternAnimated(p *ui.Painter, r ui.Rect, pattern []gesture.Dir, progre
 			basePath.LineTo(px[i], py[i])
 		}
 	}
-	p.StrokePath(&basePath, 3.5, s.RGBA(255, 255, 255, 0.14))
+	p.StrokePath(&basePath, 3.5, s.Palette.Border)
 	var ghostStart ui.Path
 	ghostStart.Circle(px[0], py[0], 5.5)
-	p.StrokePath(&ghostStart, 1.5, s.RGBA(255, 255, 255, 0.22))
+	p.StrokePath(&ghostStart, 1.5, s.Palette.BorderStrong)
 
 	if progress <= 0.001 || alpha <= 0.01 || totalLen <= 0 {
 		return
@@ -451,7 +452,7 @@ func (a *app) openSettings() {
 }
 
 func (a *app) openSettingsForUpdate() {
-	a.openSettingsTab(5, true)
+	a.openSettingsTab(6, true)
 }
 
 func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
@@ -468,6 +469,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			})
 			a.startUpdateCheck()
 		}
+		mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
 		existingWin.Show()
 		existingWin.Focus()
 		return
@@ -545,7 +547,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	}
 
 	hairline := func() {
-		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(s.RGBA(255, 255, 255, 0.06)))
+		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.NoShrink(true), s.Background(s.Palette.Border))
 	}
 
 	trustedSig := ui.NewSignal(trustedInitial)
@@ -564,6 +566,146 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	inputCurrentSig := ui.NewSignal(st.current)
 	inputSourcesSig := ui.NewSignalFunc(append([]tis.Source(nil), st.sources...), deepEqual)
 	loginEnabledSig := ui.NewSignal(a.loginNow())
+
+	// Tab 5: Display Management signals & helpers
+	var initialDisplays []gesturemod.DisplayInfo
+	if a.gestureSvc != nil {
+		initialDisplays, _ = a.gestureSvc.GetDisplays()
+	}
+	var initialDispID uint32
+	for _, d := range initialDisplays {
+		if d.IsMain {
+			initialDispID = d.DisplayID
+			break
+		}
+	}
+	if initialDispID == 0 && len(initialDisplays) > 0 {
+		initialDispID = initialDisplays[0].DisplayID
+	}
+	dispCfg := display.NormalizeConfig(st.cfg.Display)
+	displaysSig := ui.NewSignalFunc(initialDisplays, deepEqual)
+	selectedDispIDSig := ui.NewSignal(initialDispID)
+	dispKeyModeIdxSig := ui.NewSignal(brightnessKeyModeToIdx(dispCfg.BrightnessKeyMode))
+	dispAutoDisconnectSig := ui.NewSignal(dispCfg.AutoDisconnectBuiltIn)
+	dispPresetsSig := ui.NewSignalFunc(append([]display.Preset(nil), dispCfg.Presets...), deepEqual)
+	dispPresetNameSig := ui.NewSignal("")
+	dispResLabelSig := ui.NewSignal("")
+	dispHzLabelSig := ui.NewSignal("")
+	dispBrightnessSig := ui.NewSignal(0.0)
+	dispVolumeSig := ui.NewSignal(0.0)
+	syncingDisplay := false
+
+	findSelectedDisplay := func(list []gesturemod.DisplayInfo, id uint32) (gesturemod.DisplayInfo, bool) {
+		for _, d := range list {
+			if d.DisplayID == id {
+				return d, true
+			}
+		}
+		if len(list) > 0 {
+			return list[0], true
+		}
+		return gesturemod.DisplayInfo{}, false
+	}
+
+	syncSelectedDisplaySignals := func() {
+		d, ok := findSelectedDisplay(displaysSig.Peek(), selectedDispIDSig.Peek())
+		if !ok {
+			return
+		}
+		if d.DisplayID != selectedDispIDSig.Peek() {
+			selectedDispIDSig.Set(d.DisplayID)
+		}
+		syncingDisplay = true
+		dispResLabelSig.Set(formatDisplayResLabel(d.Width, d.Height, d.HiDPI))
+		dispHzLabelSig.Set(formatDisplayHzLabel(d.RefreshHz))
+		dispBrightnessSig.Set(d.Brightness * 100)
+		dispVolumeSig.Set(d.Volume * 100)
+		syncingDisplay = false
+	}
+	syncSelectedDisplaySignals()
+
+	refreshDisplays := func() {
+		if a.gestureSvc == nil {
+			return
+		}
+		if list, err := a.gestureSvc.GetDisplays(); err == nil {
+			displaysSig.Set(list)
+			syncSelectedDisplaySignals()
+		}
+	}
+
+	persistDisplayConfig := func() {
+		next := display.NormalizeConfig(display.Config{
+			BrightnessKeyMode:     idxToBrightnessKeyMode(dispKeyModeIdxSig.Peek()),
+			AutoDisconnectBuiltIn: dispAutoDisconnectSig.Peek(),
+			DisabledDisplayUUIDs:  a.state().cfg.Display.DisabledDisplayUUIDs,
+			Presets:               append([]display.Preset(nil), dispPresetsSig.Peek()...),
+		})
+		a.setDisplayConfig(next)
+	}
+
+	dispResOptionsMemo := ui.NewMemoFunc(func() []string {
+		d, ok := findSelectedDisplay(displaysSig.Get(), selectedDispIDSig.Get())
+		if !ok || !d.Enabled {
+			return nil
+		}
+		seen := make(map[string]struct{})
+		var opts []string
+		for _, m := range d.Modes {
+			lbl := formatDisplayResLabel(m.Width, m.Height, m.HiDPI)
+			if _, exists := seen[lbl]; !exists {
+				seen[lbl] = struct{}{}
+				opts = append(opts, lbl)
+			}
+		}
+		return opts
+	}, deepEqual)
+
+	dispHzOptionsMemo := ui.NewMemoFunc(func() []string {
+		d, ok := findSelectedDisplay(displaysSig.Get(), selectedDispIDSig.Get())
+		if !ok || !d.Enabled {
+			return nil
+		}
+		curRes := dispResLabelSig.Get()
+		seen := make(map[string]struct{})
+		var opts []string
+		for _, m := range d.Modes {
+			if formatDisplayResLabel(m.Width, m.Height, m.HiDPI) != curRes {
+				continue
+			}
+			lbl := formatDisplayHzLabel(m.RefreshHz)
+			if _, exists := seen[lbl]; !exists {
+				seen[lbl] = struct{}{}
+				opts = append(opts, lbl)
+			}
+		}
+		return opts
+	}, deepEqual)
+
+	openingDisplaySettingsSig := ui.NewSignal(false)
+	var dispCanvasEl ui.Element
+
+	wallpaperCache := make(map[uint32]*ui.Bitmap)
+	getWallpaper := func(displayID uint32) *ui.Bitmap {
+		if displayID == 0 || a.gestureSvc == nil {
+			return nil
+		}
+		if bmp, ok := wallpaperCache[displayID]; ok {
+			return bmp
+		}
+		raw := a.gestureSvc.DisplayWallpaperPNG(displayID)
+		if len(raw) == 0 {
+			wallpaperCache[displayID] = nil
+			return nil
+		}
+		bmp, err := ui.DecodeBitmap(raw)
+		if err != nil {
+			wallpaperCache[displayID] = nil
+			return nil
+		}
+		wallpaperCache[displayID] = bmp
+		return bmp
+	}
 
 	// Tab 4: BLE Unlock signals
 	bleCfg := ble.NormalizeConfig(st.cfg.BLE)
@@ -1119,12 +1261,13 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							{Index: 2, Label: "鼠标与滚轮", Symbol: "computermouse.fill", Color: "#F97316"},
 							{Index: 3, Label: "窗口切换", Symbol: "macwindow.on.rectangle", Color: "#14B8A6"},
 							{Index: 4, Label: "蓝牙解锁", Symbol: "lock.shield.fill", Color: "#3B82F6"},
+							{Index: 5, Label: "显示器", Symbol: "display", Color: "#06B6D4"},
 						},
 					},
 					{
 						Title: "系统",
 						Items: []sidebarNavItem{
-							{Index: 5, Label: "通用", Symbol: "gearshape.fill", Color: "#6B7280"},
+							{Index: 6, Label: "通用", Symbol: "gearshape.fill", Color: "#6B7280"},
 						},
 					},
 				}
@@ -1146,7 +1289,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 						ui.Box().Style(
 							s.Padding(2, 7),
 							s.Radius(99),
-							s.Background(s.RGBA(255, 255, 255, 0.08)),
+							s.Background(s.Palette.Surface),
+							s.BorderWidth(1),
+							s.BorderColor(s.Palette.Border),
 						).Children(func() {
 							ui.Text("v"+appVersion).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 						})
@@ -1568,7 +1713,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													s.Align(s.Center),
 													s.Justify(s.Center),
 													s.Cursor(s.CursorPointer),
-													s.Hover(s.Background(s.RGBA(255, 255, 255, 0.08))),
+													s.Hover(s.Background(s.Palette.SurfaceHover)),
 												).OnClick(func() {
 													rules := cloneRules(rulesSig.Peek())
 													var toggled bool
@@ -1714,7 +1859,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													).Draw(func(p *ui.Painter, r ui.Rect) {
 														cx := r.X + r.W/2
 														cy := r.Y + r.H/2
-														guideCol := s.RGBA(255, 255, 255, 0.06)
+														guideCol := s.Palette.Border
 														var guide ui.Path
 														guide.MoveTo(r.X+16, cy).LineTo(r.X+r.W-16, cy)
 														guide.MoveTo(cx, r.Y+16).LineTo(cx, r.Y+r.H-16)
@@ -1723,7 +1868,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														showTrail := showTrailSig.Peek()
 														trailCol := s.Hex(trailColorSig.Peek())
 														if !showTrail {
-															trailCol = s.RGBA(255, 255, 255, 0.28)
+															trailCol = s.Palette.TextMuted
 														}
 														strokeW := float32(trailWidthSig.Peek())
 
@@ -3003,7 +3148,470 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 						})
 					},
 
-					// Tab 5: General (Startup, Permissions & Updates)
+					// Tab 5: Display Management
+					func() {
+						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								pageHeader("显示器", "管理多屏排列、主显示器、断开连接、分辨率、刷新率与场景预设")
+
+								// Card 1: 显示器排列
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(10),
+								).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Text("显示器排列").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+										ui.Text("点击选择显示器").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									})
+
+									ui.Box().Ref(&dispCanvasEl).Style(
+										s.Width(s.Fill),
+										s.Height(210),
+										s.Radius(8),
+										s.Background(s.Palette.Background),
+										s.BorderWidth(1),
+										s.BorderColor(s.Palette.Border),
+									).Draw(func(p *ui.Painter, r ui.Rect) {
+										list := displaysSig.Get()
+										selID := selectedDispIDSig.Get()
+										rects, _ := computeDisplayCanvasRects(list, nil, r)
+
+										for _, d := range list {
+											dr, ok := rects[d.DisplayID]
+											if !ok {
+												continue
+											}
+											isSelected := d.DisplayID == selID
+											borderCol := s.RGBA(120, 128, 140, 0.55)
+											fillCol := s.RGBA(255, 255, 255, 0.08)
+											textCol := s.RGB(255, 255, 255)
+											if !d.Enabled {
+												borderCol = s.RGBA(120, 128, 140, 0.30)
+												fillCol = s.RGBA(255, 255, 255, 0.03)
+												textCol = s.RGBA(255, 255, 255, 0.65)
+											} else if isSelected {
+												borderCol = s.Hex("#0EA5E9")
+												fillCol = s.RGBA(14, 165, 233, 0.18)
+											}
+											p.Fill(dr, borderCol, 7)
+											inner := ui.Rect{X: dr.X + 2, Y: dr.Y + 2, W: dr.W - 4, H: dr.H - 4}
+											if inner.W > 2 && inner.H > 2 {
+												p.Fill(inner, s.RGBA(24, 24, 30, 1.0), 5)
+												if d.Enabled {
+													if bmp := getWallpaper(d.DisplayID); bmp != nil {
+														p.Clip(inner, 5, func() {
+															p.Image(bmp, inner, ui.Cover)
+															p.Fill(inner, s.RGBA(0, 0, 0, 0.42), 0)
+														})
+													} else {
+														p.Fill(inner, fillCol, 5)
+													}
+													if d.IsMain {
+														menuBar := ui.Rect{X: inner.X, Y: inner.Y, W: inner.W, H: 6}
+														p.Clip(inner, 5, func() {
+															p.Fill(menuBar, s.RGBA(255, 255, 255, 0.80), 0)
+														})
+													}
+												} else {
+													p.Fill(inner, fillCol, 5)
+												}
+											}
+											name := d.Name
+											if name == "" {
+												name = fmt.Sprintf("显示器 %d", d.DisplayID)
+											}
+											resText := fmt.Sprintf("%d×%d", d.Width, d.Height)
+											if !d.Enabled {
+												resText = "已断开"
+											}
+											nameLayout := p.ShapeText(name, s.FontSize(11), dr.W-12)
+											resLayout := p.ShapeText(resText, s.FontSize(10), dr.W-12)
+											cy := dr.Y + dr.H/2
+											if d.IsMain {
+												badgeLayout := p.ShapeText("★ 主显示器", s.FontSize(9.5), dr.W-12)
+												p.Text(nameLayout, dr.X+8, cy-16, textCol)
+												p.Text(resLayout, dr.X+8, cy-2, s.RGBA(255, 255, 255, 0.78))
+												p.Text(badgeLayout, dr.X+8, cy+12, s.Hex("#38BDF8"))
+											} else {
+												p.Text(nameLayout, dr.X+8, cy-10, textCol)
+												p.Text(resLayout, dr.X+8, cy+4, s.RGBA(255, 255, 255, 0.75))
+											}
+										}
+									}).OnPointer(func(ev ui.PointerEvent) {
+										if ev.Kind != ui.PointerPress || ev.Button != 0 {
+											return
+										}
+										bounds := dispCanvasEl.Bounds()
+										localBounds := ui.Rect{X: 0, Y: 0, W: bounds.W, H: bounds.H}
+										list := displaysSig.Peek()
+										rects, _ := computeDisplayCanvasRects(list, nil, localBounds)
+										for i := len(list) - 1; i >= 0; i-- {
+											d := list[i]
+											dr, ok := rects[d.DisplayID]
+											if ok && ev.X >= dr.X && ev.X <= dr.X+dr.W && ev.Y >= dr.Y && ev.Y <= dr.Y+dr.H {
+												selectedDispIDSig.Set(d.DisplayID)
+												syncSelectedDisplaySignals()
+												dispCanvasEl.Repaint()
+												break
+											}
+										}
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+										ui.Button("设为主显示器").Disabled(func() bool {
+											d, ok := findSelectedDisplay(displaysSig.Get(), selectedDispIDSig.Get())
+											return !ok || !d.Enabled || d.IsMain
+										}).OnClick(func() {
+											if a.gestureSvc == nil {
+												return
+											}
+											d, ok := findSelectedDisplay(displaysSig.Peek(), selectedDispIDSig.Peek())
+											if ok && d.Enabled && !d.IsMain {
+												_ = a.gestureSvc.SetMainDisplay(d.DisplayID)
+												refreshDisplays()
+												go a.syncControlCenter()
+											}
+										})
+
+										ui.Button(func() string {
+											d, ok := findSelectedDisplay(displaysSig.Get(), selectedDispIDSig.Get())
+											if ok && !d.Enabled {
+												return "重新连接"
+											}
+											return "断开显示器"
+										}).Disabled(func() bool {
+											list := displaysSig.Get()
+											d, ok := findSelectedDisplay(list, selectedDispIDSig.Get())
+											if !ok {
+												return true
+											}
+											if !d.Enabled {
+												return false
+											}
+											enabledCount := 0
+											for _, item := range list {
+												if item.Enabled {
+													enabledCount++
+												}
+											}
+											return enabledCount <= 1
+										}).OnClick(func() {
+											if a.gestureSvc == nil {
+												return
+											}
+											d, ok := findSelectedDisplay(displaysSig.Peek(), selectedDispIDSig.Peek())
+											if ok {
+												_ = a.gestureSvc.SetDisplayEnabled(d.DisplayID, !d.Enabled)
+												refreshDisplays()
+												go a.syncControlCenter()
+											}
+										})
+
+										ui.Button(func() string {
+											if openingDisplaySettingsSig.Get() {
+												return "正在打开…"
+											}
+											return "系统排列设置…"
+										}).Disabled(func() bool {
+											return openingDisplaySettingsSig.Get()
+										}).OnClick(func() {
+											openingDisplaySettingsSig.Set(true)
+											if a.gestureSvc != nil {
+												go func() {
+													_ = a.gestureSvc.OpenDisplaySettings()
+												}()
+											} else {
+												go func() {
+													_ = exec.Command("open", "x-apple.systempreferences:com.apple.Displays-Settings.extension").Run()
+												}()
+											}
+											curWin := win
+											time.AfterFunc(1200*time.Millisecond, func() {
+												a.mu.Lock()
+												stillOpen := a.settingsWin == curWin && curWin != nil
+												a.mu.Unlock()
+												if stillOpen {
+													curWin.Update(func() {
+														openingDisplaySettingsSig.Set(false)
+													})
+												}
+											})
+										})
+										ui.Box().Style(s.Grow(1))
+										ui.Button("刷新显示器").OnClick(func() {
+											clear(wallpaperCache)
+											refreshDisplays()
+											go a.syncControlCenter()
+										})
+									})
+								})
+
+								// Card 2: 选中显示器参数
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(10),
+								).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Text(func() string {
+											d, ok := findSelectedDisplay(displaysSig.Get(), selectedDispIDSig.Get())
+											if !ok {
+												return "选中显示器参数"
+											}
+											name := d.Name
+											if name == "" {
+												name = fmt.Sprintf("显示器 %d", d.DisplayID)
+											}
+											return "参数设置 · " + name
+										}).Style(s.FontSize(13), s.FontWeight(s.Semibold))
+										ui.Text(func() string {
+											d, ok := findSelectedDisplay(displaysSig.Get(), selectedDispIDSig.Get())
+											if !ok || !d.Enabled {
+												return "未启用"
+											}
+											return fmt.Sprintf("%d×%d · %.0fHz", d.Width, d.Height, d.RefreshHz)
+										}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+										ui.Text("分辨率").Style(s.FontSize(12), s.Width(64), s.NoShrink(true))
+										ui.Select(dispResLabelSig, dispResOptionsMemo).Label("分辨率").Style(s.Grow(1)).OnChange(func() {
+											if syncingDisplay || a.gestureSvc == nil {
+												return
+											}
+											d, ok := findSelectedDisplay(displaysSig.Peek(), selectedDispIDSig.Peek())
+											if !ok || !d.Enabled {
+												return
+											}
+											targetRes := dispResLabelSig.Peek()
+											bestIdx := -1
+											bestDiff := 1e9
+											for _, m := range d.Modes {
+												if formatDisplayResLabel(m.Width, m.Height, m.HiDPI) == targetRes {
+													diff := math.Abs(m.RefreshHz - d.RefreshHz)
+													if diff < bestDiff {
+														bestDiff = diff
+														bestIdx = m.ModeIndex
+													}
+												}
+											}
+											if bestIdx >= 0 {
+												_ = a.gestureSvc.SetDisplayMode(d.DisplayID, bestIdx)
+												refreshDisplays()
+												go a.syncControlCenter()
+											}
+										})
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+										ui.Text("刷新率").Style(s.FontSize(12), s.Width(64), s.NoShrink(true))
+										ui.Select(dispHzLabelSig, dispHzOptionsMemo).Label("刷新率").Style(s.Grow(1)).OnChange(func() {
+											if syncingDisplay || a.gestureSvc == nil {
+												return
+											}
+											d, ok := findSelectedDisplay(displaysSig.Peek(), selectedDispIDSig.Peek())
+											if !ok || !d.Enabled {
+												return
+											}
+											curRes := dispResLabelSig.Peek()
+											targetHz := dispHzLabelSig.Peek()
+											for _, m := range d.Modes {
+												if formatDisplayResLabel(m.Width, m.Height, m.HiDPI) == curRes && formatDisplayHzLabel(m.RefreshHz) == targetHz {
+													_ = a.gestureSvc.SetDisplayMode(d.DisplayID, m.ModeIndex)
+													refreshDisplays()
+													go a.syncControlCenter()
+													break
+												}
+											}
+										})
+									})
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+										ui.Text("屏幕亮度").Style(s.FontSize(12), s.Width(64), s.NoShrink(true))
+										ui.Slider(dispBrightnessSig, 0, 100).Label("屏幕亮度").Style(s.Grow(1)).OnChange(func() {
+											if syncingDisplay || a.gestureSvc == nil {
+												return
+											}
+											d, ok := findSelectedDisplay(displaysSig.Peek(), selectedDispIDSig.Peek())
+											if ok && d.Enabled {
+												_ = a.gestureSvc.SetDisplayBrightness(d.DisplayID, dispBrightnessSig.Peek()/100.0)
+											}
+										})
+										ui.Text(func() string {
+											return fmt.Sprintf("%.0f%%", dispBrightnessSig.Get())
+										}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(38), s.NoShrink(true))
+										ui.Box().Style(
+											s.Padding(2, 6),
+											s.Radius(4),
+											s.Background(s.RGBA(56, 189, 248, 0.16)),
+										).Children(func() {
+											ui.Text(func() string {
+												d, ok := findSelectedDisplay(displaysSig.Get(), selectedDispIDSig.Get())
+												if !ok {
+													return "原生"
+												}
+												switch d.BrightnessMode {
+												case "ddc":
+													return "DDC"
+												case "software":
+													return "软件调光"
+												default:
+													return "原生"
+												}
+											}).Style(s.FontSize(10), s.TextColor(s.Hex("#38BDF8")))
+										})
+									})
+
+									ui.Show(func() bool {
+										d, ok := findSelectedDisplay(displaysSig.Get(), selectedDispIDSig.Get())
+										return ok && d.Enabled && d.SupportsVolume
+									}, func() {
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+											ui.Text("显示器音量").Style(s.FontSize(12), s.Width(64), s.NoShrink(true))
+											ui.Slider(dispVolumeSig, 0, 100).Label("显示器音量").Style(s.Grow(1)).OnChange(func() {
+												if syncingDisplay || a.gestureSvc == nil {
+													return
+												}
+												d, ok := findSelectedDisplay(displaysSig.Peek(), selectedDispIDSig.Peek())
+												if ok && d.Enabled && d.SupportsVolume {
+													_ = a.gestureSvc.SetDisplayVolume(d.DisplayID, dispVolumeSig.Peek()/100.0)
+												}
+											})
+											ui.Text(func() string {
+												return fmt.Sprintf("%.0f%%", dispVolumeSig.Get())
+											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(38), s.NoShrink(true))
+										})
+									})
+								})
+
+								// Card 3: 快捷键与自动化
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(10),
+								).Children(func() {
+									ui.Text("快捷键与自动化").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Text("键盘亮度键").Style(s.FontSize(12))
+										ui.Segmented(dispKeyModeIdxSig, "跟随鼠标", "全部屏幕", "仅内建屏").Label("键盘亮度键").OnChange(func() {
+											persistDisplayConfig()
+										})
+									})
+									hairline()
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Column().Style(s.Gap(2)).Children(func() {
+											ui.Text("外接屏幕时自动断开内建屏").Style(s.FontSize(12))
+											ui.Text("检测到外接显示器启用时自动关闭 Mac 内建屏幕").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Switch(dispAutoDisconnectSig, "").Label("外接屏幕时自动断开内建屏").OnChange(func() {
+											persistDisplayConfig()
+										})
+									})
+								})
+
+								// Card 4: 场景预设
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(10),
+								).Children(func() {
+									ui.Text("场景预设").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+										ui.TextInput(dispPresetNameSig).Placeholder("输入预设名称，例如：双屏办公").Style(s.Grow(1))
+										ui.PrimaryButton("保存当前配置为预设").OnClick(func() {
+											name := strings.TrimSpace(dispPresetNameSig.Peek())
+											if name == "" {
+												name = fmt.Sprintf("预设 %d", len(dispPresetsSig.Peek())+1)
+											}
+											list := displaysSig.Peek()
+											pDisplays := make([]display.PresetDisplay, 0, len(list))
+											for _, d := range list {
+												pDisplays = append(pDisplays, display.PresetDisplay{
+													UUID:       d.UUID,
+													Name:       d.Name,
+													Enabled:    d.Enabled,
+													IsMain:     d.IsMain,
+													OriginX:    d.OriginX,
+													OriginY:    d.OriginY,
+													Width:      d.Width,
+													Height:     d.Height,
+													RefreshHz:  d.RefreshHz,
+													HiDPI:      d.HiDPI,
+													Brightness: d.Brightness,
+												})
+											}
+											presets := append([]display.Preset(nil), dispPresetsSig.Peek()...)
+											presets = append(presets, display.Preset{
+												ID:       fmt.Sprintf("preset-%d", time.Now().UnixNano()),
+												Name:     name,
+												Displays: pDisplays,
+											})
+											dispPresetsSig.Set(presets)
+											dispPresetNameSig.Set("")
+											persistDisplayConfig()
+										})
+									})
+
+									ui.Show(func() bool { return len(dispPresetsSig.Get()) == 0 }, func() {
+										ui.Text("暂无已保存的场景预设").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+									})
+
+									for _, preset := range dispPresetsSig.Get() {
+										pItem := preset
+										ui.Row().Style(
+											s.Width(s.Fill),
+											s.Padding(8, 10),
+											s.Radius(8),
+											s.Background(s.RGBA(255, 255, 255, 0.04)),
+											s.Align(s.Center),
+											s.Justify(s.SpaceBetween),
+											s.Gap(8),
+										).Children(func() {
+											ui.Column().Style(s.Gap(1), s.Grow(1)).Children(func() {
+												ui.Text(pItem.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+												ui.Text(fmt.Sprintf("%d 个显示器配置", len(pItem.Displays))).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+											})
+											ui.Row().Style(s.Gap(6)).Children(func() {
+												ui.Button("应用").OnClick(func() {
+													go a.applyDisplayPreset(pItem)
+												})
+												ui.Button("删除").OnClick(func() {
+													cur := dispPresetsSig.Peek()
+													next := make([]display.Preset, 0, len(cur))
+													for _, x := range cur {
+														if x.ID != pItem.ID {
+															next = append(next, x)
+														}
+													}
+													dispPresetsSig.Set(next)
+													persistDisplayConfig()
+												})
+											})
+										})
+									}
+								})
+							})
+						})
+					},
+
+					// Tab 6: General (Startup, Permissions & Updates)
 					func() {
 						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
@@ -3274,6 +3882,13 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		}),
 	}
 	win = mygo.NewWindow(opts)
+	a.settingsDisplaySync = func() {
+		if win != nil {
+			win.Update(func() {
+				refreshDisplays()
+			})
+		}
+	}
 
 	win.OnClose(func(*mygo.CloseEvent) {
 		stopAnimOnce.Do(func() { close(stopAnim) })
@@ -3289,7 +3904,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		a.settingsSync = nil
 		a.settingsUpdateSync = nil
 		a.settingsInputSync = nil
+		a.settingsDisplaySync = nil
 		a.mu.Unlock()
+		mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	})
 
 	go func() {
@@ -3329,9 +3946,195 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	a.mu.Lock()
 	a.settingsWin = win
 	a.mu.Unlock()
+	mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
 	win.Show()
 	win.Focus()
 	if triggerUpdateCheck {
 		a.startUpdateCheck()
 	}
+}
+
+func brightnessKeyModeToIdx(mode string) int {
+	switch mode {
+	case display.BrightnessKeyModeAll:
+		return 1
+	case display.BrightnessKeyModeBuiltIn:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func idxToBrightnessKeyMode(idx int) string {
+	switch idx {
+	case 1:
+		return display.BrightnessKeyModeAll
+	case 2:
+		return display.BrightnessKeyModeBuiltIn
+	default:
+		return display.BrightnessKeyModeMouse
+	}
+}
+
+func formatDisplayResLabel(w, h int, hiDPI bool) string {
+	if w <= 0 || h <= 0 {
+		return "未知"
+	}
+	if hiDPI {
+		return fmt.Sprintf("%d×%d (HiDPI)", w, h)
+	}
+	return fmt.Sprintf("%d×%d", w, h)
+}
+
+func formatDisplayHzLabel(hz float64) string {
+	if hz <= 0 {
+		return "默认"
+	}
+	return fmt.Sprintf("%.0f Hz", math.Round(hz))
+}
+
+func computeDisplayCanvasRects(list []gesturemod.DisplayInfo, dragOrigins map[uint32][2]int, bounds ui.Rect) (map[uint32]ui.Rect, float32) {
+	out := make(map[uint32]ui.Rect, len(list))
+	if len(list) == 0 || bounds.W <= 32 || bounds.H <= 32 {
+		return out, 1
+	}
+	type vRect struct {
+		id         uint32
+		x, y, w, h float64
+	}
+	var vRects []vRect
+	maxEnabledRight := 0.0
+	hasEnabled := false
+	for _, d := range list {
+		if d.Enabled && d.Width > 0 && d.Height > 0 {
+			hasEnabled = true
+			ox := d.OriginX
+			if pos, ok := dragOrigins[d.DisplayID]; ok {
+				ox = pos[0]
+			}
+			r := float64(ox + d.Width)
+			if r > maxEnabledRight {
+				maxEnabledRight = r
+			}
+		}
+	}
+	disabledOffsetX := 0.0
+	if hasEnabled {
+		disabledOffsetX = maxEnabledRight + 160
+	}
+	for _, d := range list {
+		if d.Enabled && d.Width > 0 && d.Height > 0 {
+			ox, oy := d.OriginX, d.OriginY
+			if pos, ok := dragOrigins[d.DisplayID]; ok {
+				ox, oy = pos[0], pos[1]
+			}
+			vRects = append(vRects, vRect{id: d.DisplayID, x: float64(ox), y: float64(oy), w: float64(d.Width), h: float64(d.Height)})
+		} else {
+			w, h := 1280.0, 800.0
+			vRects = append(vRects, vRect{id: d.DisplayID, x: disabledOffsetX, y: 0, w: w, h: h})
+			disabledOffsetX += w + 120
+		}
+	}
+
+	minX, minY := vRects[0].x, vRects[0].y
+	maxX, maxY := vRects[0].x+vRects[0].w, vRects[0].y+vRects[0].h
+	for _, vr := range vRects[1:] {
+		if vr.x < minX {
+			minX = vr.x
+		}
+		if vr.y < minY {
+			minY = vr.y
+		}
+		if vr.x+vr.w > maxX {
+			maxX = vr.x + vr.w
+		}
+		if vr.y+vr.h > maxY {
+			maxY = vr.y + vr.h
+		}
+	}
+
+	totalW := maxX - minX
+	totalH := maxY - minY
+	if totalW <= 0 {
+		totalW = 1
+	}
+	if totalH <= 0 {
+		totalH = 1
+	}
+	pad := 18.0
+	scaleX := (float64(bounds.W) - 2*pad) / totalW
+	scaleY := (float64(bounds.H) - 2*pad) / totalH
+	scale := scaleX
+	if scaleY < scale {
+		scale = scaleY
+	}
+	if scale <= 0 {
+		scale = 0.05
+	}
+	offsetX := float64(bounds.X) + (float64(bounds.W)-totalW*scale)/2 - minX*scale
+	offsetY := float64(bounds.Y) + (float64(bounds.H)-totalH*scale)/2 - minY*scale
+
+	for _, vr := range vRects {
+		out[vr.id] = ui.Rect{
+			X: float32(offsetX + vr.x*scale),
+			Y: float32(offsetY + vr.y*scale),
+			W: float32(math.Max(28, vr.w*scale)),
+			H: float32(math.Max(20, vr.h*scale)),
+		}
+	}
+	return out, float32(scale)
+}
+
+func snapDisplayOrigin(dragID uint32, ox, oy int, list []gesturemod.DisplayInfo) (int, int) {
+	var dragW, dragH int
+	for _, d := range list {
+		if d.DisplayID == dragID {
+			dragW, dragH = d.Width, d.Height
+			break
+		}
+	}
+	if dragW <= 0 || dragH <= 0 {
+		return ox, oy
+	}
+	const snapThresh = 60
+	bestX, bestY := ox, oy
+	bestDX, bestDY := snapThresh+1, snapThresh+1
+
+	for _, other := range list {
+		if !other.Enabled || other.DisplayID == dragID || other.Width <= 0 || other.Height <= 0 {
+			continue
+		}
+		xCandidates := []int{
+			other.OriginX,
+			other.OriginX + other.Width,
+			other.OriginX - dragW,
+			other.OriginX + other.Width - dragW,
+		}
+		for _, cx := range xCandidates {
+			if diff := absInt(ox - cx); diff < bestDX {
+				bestDX = diff
+				bestX = cx
+			}
+		}
+		yCandidates := []int{
+			other.OriginY,
+			other.OriginY + other.Height,
+			other.OriginY - dragH,
+			other.OriginY + other.Height - dragH,
+		}
+		for _, cy := range yCandidates {
+			if diff := absInt(oy - cy); diff < bestDY {
+				bestDY = diff
+				bestY = cy
+			}
+		}
+	}
+	return bestX, bestY
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }

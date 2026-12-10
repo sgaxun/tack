@@ -20,6 +20,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"tack/internal/ble"
+	"tack/internal/display"
 	"tack/internal/gesture"
 	"tack/internal/tis"
 	"tack/internal/updater"
@@ -68,8 +69,11 @@ type config struct {
 	Seen            string         `json:"seen,omitempty"`
 	Gesture              gesture.Config `json:"gesture"`
 	BLE                  ble.Config     `json:"ble"`
+	Display              display.Config `json:"display"`
 	KeepAwakeMode        string         `json:"keepAwakeMode,omitempty"`
 	KeepAwakeDurationMin int            `json:"keepAwakeDurationMin,omitempty"`
+	KeepAwakeActive      bool           `json:"keepAwakeActive,omitempty"`
+	KeepAwakeExpiresAt   int64          `json:"keepAwakeExpiresAt,omitempty"`
 	AutoCheckUpdate      *bool          `json:"autoCheckUpdate,omitempty"`
 }
 
@@ -82,6 +86,7 @@ func (c config) autoCheckUpdateEnabled() bool {
 
 func exportFullConfigJSON(c config) ([]byte, error) {
 	gesture.NormalizeConfig(&c.Gesture)
+	c.Display = display.NormalizeConfig(c.Display)
 	return json.MarshalIndent(c, "", "  ")
 }
 
@@ -96,6 +101,7 @@ func importFullConfigJSON(data []byte, fallback config) (config, error) {
 			return config{}, err
 		}
 		gesture.NormalizeConfig(&next.Gesture)
+		next.Display = display.NormalizeConfig(next.Display)
 		return next, nil
 	}
 	gcfg, err := gesture.ImportConfigJSON(data)
@@ -148,6 +154,7 @@ type app struct {
 	settingsSync         func(gesture.Config)
 	settingsUpdateSync   func(updateState)
 	settingsInputSync    func(locked bool, lockedID, current string, sources []tis.Source)
+	settingsDisplaySync  func()
 
 	updateMu    sync.Mutex
 	updateState updateState
@@ -183,6 +190,7 @@ func (a *app) load() {
 		a.firstRun = true
 		gesture.NormalizeConfig(&a.cfg.Gesture)
 		a.cfg.BLE = ble.NormalizeConfig(a.cfg.BLE)
+		a.cfg.Display = display.NormalizeConfig(a.cfg.Display)
 		a.cfg.KeepAwakeMode = "both"
 		a.mu.Unlock()
 		return
@@ -191,6 +199,7 @@ func (a *app) load() {
 	prevVer := a.cfg.Gesture.ConfigVersion
 	gesture.NormalizeConfig(&a.cfg.Gesture)
 	a.cfg.BLE = ble.NormalizeConfig(a.cfg.BLE)
+	a.cfg.Display = display.NormalizeConfig(a.cfg.Display)
 	if a.cfg.KeepAwakeMode == "" {
 		a.cfg.KeepAwakeMode = "both"
 	}
@@ -738,6 +747,7 @@ func (a *app) initGesture() {
 	a.gestureSvc = svc
 	cfg := a.cfg.Gesture
 	bleCfg := a.cfg.BLE
+	dispCfg := a.cfg.Display
 	trusted := svc.IsTrusted()
 	a.trusted = trusted
 	a.inputTrusted = svc.IsInputMonitoringTrusted()
@@ -751,6 +761,9 @@ func (a *app) initGesture() {
 	svc.SetAuxEventHandler(a.handleGestureEvent)
 	svc.SetConfig(a.toNativeGestureConfig(cfg))
 	_ = svc.SetBLEConfig(toNativeBLEConfig(bleCfg))
+	_ = svc.SetBrightnessKeyMode(dispCfg.BrightnessKeyMode)
+	a.restoreKeepAwake(svc)
+	a.applyAutoDisconnectBuiltIn()
 	a.syncControlCenter()
 	needTap := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != ""
 	if needTap && trusted {
@@ -1063,8 +1076,176 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		a.lastHUDMatched = false
 		a.gestureMu.Unlock()
 
-	case "ble_status_changed", "keep_awake_changed":
+	case "ble_status_changed":
 		go a.syncControlCenter()
+
+	case "keep_awake_changed":
+		go func() {
+			a.mu.Lock()
+			svc := a.gestureSvc
+			a.mu.Unlock()
+			if svc != nil {
+				if ka, err := svc.GetKeepAwakeStatus(); err == nil && !ka.Active {
+					a.mu.Lock()
+					wasActive := a.cfg.KeepAwakeActive
+					a.cfg.KeepAwakeActive = false
+					a.cfg.KeepAwakeExpiresAt = 0
+					a.mu.Unlock()
+					if wasActive {
+						a.save()
+					}
+				}
+			}
+			a.syncControlCenter()
+		}()
+
+	case "displays_changed":
+		go func() {
+			a.applyAutoDisconnectBuiltIn()
+			a.syncControlCenter()
+			a.mu.Lock()
+			syncFn := a.settingsDisplaySync
+			a.mu.Unlock()
+			if syncFn != nil {
+				syncFn()
+			}
+		}()
+
+	case "cc_display_brightness":
+		if idStr, valStr, ok := strings.Cut(ev.Extra, ":"); ok {
+			if id, err := strconv.ParseUint(idStr, 10, 32); err == nil {
+				if val, err := strconv.ParseFloat(valStr, 64); err == nil {
+					a.mu.Lock()
+					svc := a.gestureSvc
+					a.mu.Unlock()
+					if svc != nil {
+						_ = svc.SetDisplayBrightness(uint32(id), val)
+					}
+				}
+			}
+		}
+
+	case "cc_display_volume":
+		if idStr, valStr, ok := strings.Cut(ev.Extra, ":"); ok {
+			if id, err := strconv.ParseUint(idStr, 10, 32); err == nil {
+				if val, err := strconv.ParseFloat(valStr, 64); err == nil {
+					a.mu.Lock()
+					svc := a.gestureSvc
+					a.mu.Unlock()
+					if svc != nil {
+						_ = svc.SetDisplayVolume(uint32(id), val)
+					}
+				}
+			}
+		}
+
+	case "cc_display_combined_brightness":
+		if val, err := strconv.ParseFloat(ev.Extra, 64); err == nil {
+			a.mu.Lock()
+			svc := a.gestureSvc
+			a.mu.Unlock()
+			if svc != nil {
+				if displays, err := svc.GetDisplays(); err == nil {
+					for _, d := range displays {
+						if d.Enabled {
+							_ = svc.SetDisplayBrightness(d.DisplayID, val)
+						}
+					}
+				}
+			}
+		}
+
+	case "cc_toggle_dark_mode":
+		a.mu.Lock()
+		svc := a.gestureSvc
+		a.mu.Unlock()
+		if svc != nil {
+			if vs, err := svc.GetSystemVisualState(); err == nil {
+				_ = svc.SetDarkMode(!vs.DarkMode)
+				a.syncControlCenter()
+			}
+		}
+
+	case "cc_toggle_night_shift":
+		a.mu.Lock()
+		svc := a.gestureSvc
+		a.mu.Unlock()
+		if svc != nil {
+			if vs, err := svc.GetSystemVisualState(); err == nil {
+				_ = svc.SetNightShift(!vs.NightShift)
+				a.syncControlCenter()
+			}
+		}
+
+	case "cc_toggle_true_tone":
+		a.mu.Lock()
+		svc := a.gestureSvc
+		a.mu.Unlock()
+		if svc != nil {
+			if vs, err := svc.GetSystemVisualState(); err == nil {
+				_ = svc.SetTrueTone(!vs.TrueTone)
+				a.syncControlCenter()
+			}
+		}
+
+	case "cc_apply_preset":
+		if ev.Extra != "" {
+			a.mu.Lock()
+			presets := append([]display.Preset(nil), a.cfg.Display.Presets...)
+			a.mu.Unlock()
+			for _, p := range presets {
+				if p.ID == ev.Extra {
+					go a.applyDisplayPreset(p)
+					break
+				}
+			}
+		}
+
+	case "cc_display_mode":
+		if idStr, modeStr, ok := strings.Cut(ev.Extra, ":"); ok {
+			if id, err := strconv.ParseUint(idStr, 10, 32); err == nil {
+				if modeIdx, err := strconv.Atoi(modeStr); err == nil {
+					a.mu.Lock()
+					svc := a.gestureSvc
+					a.mu.Unlock()
+					if svc != nil {
+						go func() {
+							_ = svc.SetDisplayMode(uint32(id), modeIdx)
+							a.syncControlCenter()
+						}()
+					}
+				}
+			}
+		}
+
+	case "cc_display_set_main":
+		if id, err := strconv.ParseUint(ev.Extra, 10, 32); err == nil {
+			a.mu.Lock()
+			svc := a.gestureSvc
+			a.mu.Unlock()
+			if svc != nil {
+				go func() {
+					_ = svc.SetMainDisplay(uint32(id))
+					a.syncControlCenter()
+				}()
+			}
+		}
+
+	case "cc_display_set_enabled":
+		if idStr, enStr, ok := strings.Cut(ev.Extra, ":"); ok {
+			if id, err := strconv.ParseUint(idStr, 10, 32); err == nil {
+				enabled := enStr == "1"
+				a.mu.Lock()
+				svc := a.gestureSvc
+				a.mu.Unlock()
+				if svc != nil {
+					go func() {
+						_ = svc.SetDisplayEnabled(uint32(id), enabled)
+						a.syncControlCenter()
+					}()
+				}
+			}
+		}
 
 	case "cc_keep_awake_toggle":
 		a.mu.Lock()
@@ -1077,7 +1258,17 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		}
 		if svc != nil {
 			ka, _ := svc.GetKeepAwakeStatus()
-			_ = svc.SetKeepAwake(!ka.Active, mode, dur)
+			nextActive := !ka.Active
+			var exp int64
+			if nextActive && dur > 0 {
+				exp = time.Now().Unix() + int64(dur)*60
+			}
+			a.mu.Lock()
+			a.cfg.KeepAwakeActive = nextActive
+			a.cfg.KeepAwakeExpiresAt = exp
+			a.mu.Unlock()
+			a.save()
+			_ = svc.SetKeepAwake(nextActive, mode, dur)
 			a.syncControlCenter()
 		}
 
@@ -1086,8 +1277,14 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		if err != nil || mins < 0 {
 			mins = 0
 		}
+		var exp int64
+		if mins > 0 {
+			exp = time.Now().Unix() + int64(mins)*60
+		}
 		a.mu.Lock()
 		a.cfg.KeepAwakeDurationMin = mins
+		a.cfg.KeepAwakeActive = true
+		a.cfg.KeepAwakeExpiresAt = exp
 		mode := a.cfg.KeepAwakeMode
 		svc := a.gestureSvc
 		a.mu.Unlock()
@@ -1106,8 +1303,14 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 			mode = "both"
 		}
 		a.mu.Lock()
-		a.cfg.KeepAwakeMode = mode
 		dur := a.cfg.KeepAwakeDurationMin
+		var exp int64
+		if dur > 0 {
+			exp = time.Now().Unix() + int64(dur)*60
+		}
+		a.cfg.KeepAwakeMode = mode
+		a.cfg.KeepAwakeActive = true
+		a.cfg.KeepAwakeExpiresAt = exp
 		svc := a.gestureSvc
 		a.mu.Unlock()
 		a.save()
@@ -1187,6 +1390,38 @@ func (a *app) setBLEConfig(cfg ble.Config) {
 	a.syncControlCenter()
 }
 
+func (a *app) restoreKeepAwake(svc gesturemod.Service) {
+	if svc == nil {
+		return
+	}
+	a.mu.Lock()
+	active := a.cfg.KeepAwakeActive
+	mode := a.cfg.KeepAwakeMode
+	dur := a.cfg.KeepAwakeDurationMin
+	exp := a.cfg.KeepAwakeExpiresAt
+	a.mu.Unlock()
+	if !active {
+		return
+	}
+	if mode == "" {
+		mode = "both"
+	}
+	if dur <= 0 || exp == 0 {
+		_ = svc.SetKeepAwake(true, mode, 0)
+		return
+	}
+	remSec := exp - time.Now().Unix()
+	if remSec <= 0 {
+		a.mu.Lock()
+		a.cfg.KeepAwakeActive = false
+		a.cfg.KeepAwakeExpiresAt = 0
+		a.mu.Unlock()
+		a.save()
+		return
+	}
+	_ = svc.SetKeepAwake(true, mode, int((remSec+59)/60))
+}
+
 func (a *app) syncControlCenter() {
 	st := a.state()
 	a.mu.Lock()
@@ -1231,6 +1466,16 @@ func (a *app) syncControlCenter() {
 		deviceName = bleSt.DeviceName
 	}
 
+	displays, _ := svc.GetDisplays()
+	visState, _ := svc.GetSystemVisualState()
+	presetSummaries := make([]gesturemod.DisplayPresetSummary, 0, len(st.cfg.Display.Presets))
+	for _, p := range st.cfg.Display.Presets {
+		presetSummaries = append(presetSummaries, gesturemod.DisplayPresetSummary{
+			ID:   p.ID,
+			Name: p.Name,
+		})
+	}
+
 	_ = svc.UpdateControlCenter(gesturemod.ControlCenterState{
 		BLEEnabled:        st.cfg.BLE.Enabled,
 		BLEDeviceName:     deviceName,
@@ -1250,7 +1495,146 @@ func (a *app) syncControlCenter() {
 		KeepAwakeMode:         kaMode,
 		KeepAwakeDurationMin:  kaDur,
 		KeepAwakeRemainingSec: kaSt.RemainingSec,
+		Displays:              displays,
+		DarkMode:              visState.DarkMode,
+		NightShift:            visState.NightShift,
+		TrueTone:              visState.TrueTone,
+		DisplayPresets:        presetSummaries,
 	})
+}
+
+func (a *app) setDisplayConfig(cfg display.Config) {
+	cfg = display.NormalizeConfig(cfg)
+	a.mu.Lock()
+	a.cfg.Display = cfg
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	a.save()
+	if svc != nil {
+		_ = svc.SetBrightnessKeyMode(cfg.BrightnessKeyMode)
+	}
+	a.applyAutoDisconnectBuiltIn()
+	a.syncControlCenter()
+}
+
+func (a *app) applyAutoDisconnectBuiltIn() {
+	a.mu.Lock()
+	autoDisconnect := a.cfg.Display.AutoDisconnectBuiltIn
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	if !autoDisconnect || svc == nil {
+		return
+	}
+	displays, err := svc.GetDisplays()
+	if err != nil {
+		return
+	}
+	hasExternal := false
+	var builtInID uint32
+	builtInEnabled := false
+	for _, d := range displays {
+		if d.IsBuiltIn {
+			builtInID = d.DisplayID
+			builtInEnabled = d.Enabled
+		} else if d.Enabled {
+			hasExternal = true
+		}
+	}
+	if hasExternal && builtInEnabled && builtInID != 0 {
+		_ = svc.SetDisplayEnabled(builtInID, false)
+	}
+}
+
+func (a *app) applyDisplayPreset(preset display.Preset) {
+	a.mu.Lock()
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	if svc == nil {
+		return
+	}
+	displays, err := svc.GetDisplays()
+	if err != nil {
+		return
+	}
+
+	matchDisplay := func(list []gesturemod.DisplayInfo, pd display.PresetDisplay) (gesturemod.DisplayInfo, bool) {
+		if pd.UUID != "" {
+			for _, d := range list {
+				if d.UUID == pd.UUID {
+					return d, true
+				}
+			}
+		}
+		if pd.Name != "" {
+			for _, d := range list {
+				if d.Name == pd.Name {
+					return d, true
+				}
+			}
+		}
+		return gesturemod.DisplayInfo{}, false
+	}
+
+	enableChanged := false
+	for _, pd := range preset.Displays {
+		if d, ok := matchDisplay(displays, pd); ok && d.Enabled != pd.Enabled {
+			if err := svc.SetDisplayEnabled(d.DisplayID, pd.Enabled); err == nil {
+				enableChanged = true
+			}
+		}
+	}
+	if enableChanged {
+		if updated, err := svc.GetDisplays(); err == nil {
+			displays = updated
+		}
+	}
+
+	var arrangement []gesturemod.DisplayArrangementItem
+	for _, pd := range preset.Displays {
+		if !pd.Enabled {
+			continue
+		}
+		d, ok := matchDisplay(displays, pd)
+		if !ok || !d.Enabled {
+			continue
+		}
+		if pd.Width > 0 && pd.Height > 0 && len(d.Modes) > 0 {
+			bestIdx := -1
+			bestDiff := 1e9
+			for _, m := range d.Modes {
+				if m.Width == pd.Width && m.Height == pd.Height && m.HiDPI == pd.HiDPI {
+					diff := m.RefreshHz - pd.RefreshHz
+					if diff < 0 {
+						diff = -diff
+					}
+					if diff < bestDiff {
+						bestDiff = diff
+						bestIdx = m.ModeIndex
+					}
+				}
+			}
+			if bestIdx >= 0 {
+				_ = svc.SetDisplayMode(d.DisplayID, bestIdx)
+			}
+		}
+		arrangement = append(arrangement, gesturemod.DisplayArrangementItem{
+			DisplayID: d.DisplayID,
+			OriginX:   pd.OriginX,
+			OriginY:   pd.OriginY,
+			IsMain:    pd.IsMain,
+		})
+		_ = svc.SetDisplayBrightness(d.DisplayID, pd.Brightness)
+	}
+	if len(arrangement) > 0 {
+		_ = svc.SetDisplayArrangement(arrangement)
+	}
+	a.syncControlCenter()
+	a.mu.Lock()
+	syncFn := a.settingsDisplaySync
+	a.mu.Unlock()
+	if syncFn != nil {
+		syncFn()
+	}
 }
 
 func (a *app) updatePinnedApp(kind, bundleID, name string) {

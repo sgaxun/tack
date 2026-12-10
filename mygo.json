@@ -1,7 +1,7 @@
 {
   "name": "Tack",
   "identifier": "dev.sgaxun.tack",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "out": "build",
   "macos": {
     "minimumSystemVersion": "14.0",

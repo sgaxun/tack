@@ -278,7 +278,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         effect.layer?.cornerRadius = 16
         effect.layer?.masksToBounds = true
         effect.layer?.borderWidth = 1.0
-        effect.layer?.borderColor = NSColor(white: 1.0, alpha: 0.16).cgColor
+        effect.layer?.borderColor = SwitcherTheme.panelBorder
 
         let root = NSView(frame: effect.bounds)
         root.autoresizingMask = [.width, .height]
@@ -288,13 +288,13 @@ final class WindowSwitcherController: @unchecked Sendable {
         let headerY = totalHeight - outerPad - 22
         let titleLabel = NSTextField(labelWithString: "应用与窗口切换")
         titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.textColor = .white
+        titleLabel.textColor = .labelColor
         titleLabel.frame = NSRect(x: outerPad, y: headerY, width: 200, height: 20)
         root.addSubview(titleLabel)
 
         let hintLabel = NSTextField(labelWithString: "悬停多窗口 · 拖动排序 · 方向键/1–9 选择 · Esc 关闭")
         hintLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        hintLabel.textColor = NSColor(white: 1.0, alpha: 0.55)
+        hintLabel.textColor = .secondaryLabelColor
         hintLabel.alignment = .right
         hintLabel.frame = NSRect(x: totalWidth - outerPad - 400, y: headerY + 1, width: 400, height: 18)
         root.addSubview(hintLabel)
@@ -344,7 +344,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         if pinned.isEmpty && others.isEmpty {
             let empty = NSTextField(labelWithString: "暂无运行中的应用")
             empty.font = NSFont.systemFont(ofSize: 13)
-            empty.textColor = NSColor(white: 1.0, alpha: 0.55)
+            empty.textColor = .secondaryLabelColor
             empty.alignment = .center
             empty.frame = NSRect(x: 0, y: (docHeight - 20) * 0.5, width: gridWidth, height: 20)
             docView.addSubview(empty)
@@ -361,7 +361,7 @@ final class WindowSwitcherController: @unchecked Sendable {
     private func sectionLabel(_ text: String, frame: NSRect) -> NSTextField {
         let lbl = NSTextField(labelWithString: text)
         lbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        lbl.textColor = NSColor(white: 1.0, alpha: 0.55)
+        lbl.textColor = .secondaryLabelColor
         lbl.frame = frame
         return lbl
     }
@@ -633,7 +633,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         effect.layer?.cornerRadius = 12
         effect.layer?.masksToBounds = true
         effect.layer?.borderWidth = 1.0
-        effect.layer?.borderColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.45).cgColor
+        effect.layer?.borderColor = SwitcherTheme.subPanelBorder
 
         let hoverWrap = SubPanelContainerView(frame: effect.bounds) { [weak self] inside in
             if inside {
@@ -647,7 +647,7 @@ final class WindowSwitcherController: @unchecked Sendable {
 
         let header = NSTextField(labelWithString: "\(entry.name)（\(winCount) 个窗口）")
         header.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        header.textColor = NSColor(white: 1.0, alpha: 0.85)
+        header.textColor = .labelColor
         header.frame = NSRect(x: pad, y: popH - pad - 16, width: popW - pad * 2, height: 16)
         hoverWrap.addSubview(header)
 
@@ -1511,7 +1511,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             unreadBadge.layer?.backgroundColor = NSColor.systemRed.cgColor
             unreadBadge.layer?.cornerRadius = 8
             unreadBadge.layer?.borderWidth = 1
-            unreadBadge.layer?.borderColor = NSColor(white: 0.1, alpha: 0.85).cgColor
+            unreadBadge.layer?.borderColor = SwitcherTheme.unreadRingBorder
             unreadBadge.isHidden = true
             let unreadLabel = NSTextField(labelWithString: "")
             unreadLabel.tag = 901
@@ -1527,14 +1527,14 @@ final class WindowSwitcherController: @unchecked Sendable {
             let titleW = frame.width - titleX - 28
             let nameLabel = NSTextField(labelWithString: entry.name)
             nameLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-            nameLabel.textColor = entry.isRunning ? .white : NSColor(white: 1.0, alpha: 0.55)
+            nameLabel.textColor = entry.isRunning ? .labelColor : .secondaryLabelColor
             nameLabel.lineBreakMode = .byTruncatingTail
             nameLabel.frame = NSRect(x: titleX, y: frame.height - 25, width: titleW, height: 17)
             addSubview(nameLabel)
 
             let subLabel = NSTextField(labelWithString: Self.subtitleText(for: entry))
             subLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-            subLabel.textColor = NSColor(white: 1.0, alpha: entry.isRunning ? 0.62 : 0.42)
+            subLabel.textColor = entry.isRunning ? .secondaryLabelColor : .tertiaryLabelColor
             subLabel.lineBreakMode = .byTruncatingTail
             subLabel.frame = NSRect(x: titleX, y: 10, width: frame.width - titleX - 10, height: 14)
             addSubview(subLabel)
@@ -1582,7 +1582,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             title: String,
             symbolName: String? = nil,
             frame: NSRect,
-            bgColor: NSColor = NSColor(white: 0.12, alpha: 0.72),
+            bgColor: NSColor? = nil,
             toolTip: String? = nil,
             action: Selector
         ) -> NSButton {
@@ -1603,7 +1603,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             btn.toolTip = toolTip
             btn.wantsLayer = true
             btn.layer?.cornerRadius = 5
-            btn.layer?.backgroundColor = bgColor.cgColor
+            btn.layer?.backgroundColor = (bgColor ?? SwitcherTheme.actionBtnBg).cgColor
             btn.target = self
             btn.action = action
             return btn
@@ -1631,13 +1631,13 @@ final class WindowSwitcherController: @unchecked Sendable {
                 badge.alignment = .center
                 badge.wantsLayer = true
                 badge.layer?.cornerRadius = 7
-                badge.layer?.backgroundColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.85).cgColor
+                badge.layer?.backgroundColor = SwitcherTheme.countBadgeBg
                 badge.frame = NSRect(x: cardWidth - 26, y: cardHeight - 22, width: 18, height: 14)
                 return badge
             } else if let num = entry.shortcutIndex {
                 let badge = NSTextField(labelWithString: "\(num)")
                 badge.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-                badge.textColor = NSColor(white: 1.0, alpha: 0.55)
+                badge.textColor = .secondaryLabelColor
                 badge.alignment = .right
                 badge.frame = NSRect(x: cardWidth - 24, y: cardHeight - 22, width: 16, height: 14)
                 return badge
@@ -1679,20 +1679,15 @@ final class WindowSwitcherController: @unchecked Sendable {
             isCardHovered = hovered
             hoverControls?.isHidden = !hovered
             staticBadge?.isHidden = hovered
-            if hovered {
-                layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.16).cgColor
-                layer?.borderColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.75).cgColor
-            } else {
-                layer?.backgroundColor = NSColor(white: 1.0, alpha: entry.isRunning ? 0.07 : 0.03).cgColor
-                layer?.borderColor = NSColor(white: 1.0, alpha: entry.isPinned ? 0.16 : 0.08).cgColor
-            }
+            layer?.backgroundColor = SwitcherTheme.cardFill(running: entry.isRunning, selected: hovered, dragged: false)
+            layer?.borderColor = SwitcherTheme.cardBorder(pinned: entry.isPinned, selected: hovered, dragged: false)
         }
 
         func setDraggingStyle(_ dragging: Bool) {
             if dragging {
                 hoverControls?.isHidden = true
-                layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.24).cgColor
-                layer?.borderColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.95).cgColor
+                layer?.backgroundColor = SwitcherTheme.cardFill(running: entry.isRunning, selected: true, dragged: true)
+                layer?.borderColor = SwitcherTheme.cardBorder(pinned: entry.isPinned, selected: true, dragged: true)
                 layer?.borderWidth = 1.5
             } else {
                 layer?.borderWidth = 1.0
@@ -1812,21 +1807,21 @@ final class WindowSwitcherController: @unchecked Sendable {
 
             wantsLayer = true
             layer?.cornerRadius = 8
-            layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.08).cgColor
+            layer?.backgroundColor = SwitcherTheme.subCardFill
             layer?.borderWidth = 1.0
-            layer?.borderColor = NSColor(white: 1.0, alpha: 0.14).cgColor
+            layer?.borderColor = SwitcherTheme.subCardBorder
 
             imageView.imageScaling = .scaleProportionallyUpOrDown
             imageView.wantsLayer = true
             imageView.layer?.cornerRadius = 5
             imageView.layer?.masksToBounds = true
-            imageView.layer?.backgroundColor = NSColor(white: 0.0, alpha: 0.25).cgColor
+            imageView.layer?.backgroundColor = SwitcherTheme.thumbPlaceholderBg
             addSubview(imageView)
 
             let display = minimized ? "⎯ \(title)" : title
             let lbl = NSTextField(labelWithString: display)
             lbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-            lbl.textColor = minimized ? NSColor(white: 1.0, alpha: 0.6) : .white
+            lbl.textColor = minimized ? .secondaryLabelColor : .labelColor
             lbl.lineBreakMode = .byTruncatingTail
             lbl.frame = NSRect(x: 8, y: 6, width: frame.width - 16, height: 16)
             addSubview(lbl)
@@ -1856,14 +1851,14 @@ final class WindowSwitcherController: @unchecked Sendable {
         }
 
         override func mouseEntered(with event: NSEvent) {
-            layer?.backgroundColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.26).cgColor
-            layer?.borderColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.85).cgColor
+            layer?.backgroundColor = SwitcherTheme.subCardHoverFill
+            layer?.borderColor = SwitcherTheme.subCardHoverBorder
             closeBadge.isHidden = false
         }
 
         override func mouseExited(with event: NSEvent) {
-            layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.08).cgColor
-            layer?.borderColor = NSColor(white: 1.0, alpha: 0.14).cgColor
+            layer?.backgroundColor = SwitcherTheme.subCardFill
+            layer?.borderColor = SwitcherTheme.subCardBorder
             closeBadge.isHidden = true
         }
 
@@ -1892,14 +1887,14 @@ final class WindowSwitcherController: @unchecked Sendable {
 
             wantsLayer = true
             layer?.cornerRadius = 6
-            layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.08).cgColor
+            layer?.backgroundColor = SwitcherTheme.subCardFill
             layer?.borderWidth = 1.0
-            layer?.borderColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+            layer?.borderColor = SwitcherTheme.subCardBorder
 
             let display = minimized ? "⎯ \(title)" : title
             let lbl = NSTextField(labelWithString: display)
             lbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-            lbl.textColor = minimized ? NSColor(white: 1.0, alpha: 0.65) : .white
+            lbl.textColor = minimized ? .secondaryLabelColor : .labelColor
             lbl.lineBreakMode = .byTruncatingTail
             lbl.frame = NSRect(x: 10, y: 6, width: frame.width - 36, height: 18)
             addSubview(lbl)
@@ -1929,14 +1924,14 @@ final class WindowSwitcherController: @unchecked Sendable {
         }
 
         override func mouseEntered(with event: NSEvent) {
-            layer?.backgroundColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.28).cgColor
-            layer?.borderColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.85).cgColor
+            layer?.backgroundColor = SwitcherTheme.subCardHoverFill
+            layer?.borderColor = SwitcherTheme.subCardHoverBorder
             closeBadge.isHidden = false
         }
 
         override func mouseExited(with event: NSEvent) {
-            layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.08).cgColor
-            layer?.borderColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+            layer?.backgroundColor = SwitcherTheme.subCardFill
+            layer?.borderColor = SwitcherTheme.subCardBorder
             closeBadge.isHidden = true
         }
 
@@ -1960,11 +1955,11 @@ final class WindowSwitcherController: @unchecked Sendable {
             super.init(frame: frame)
             wantsLayer = true
             layer?.cornerRadius = 6
-            layer?.backgroundColor = NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 0.22).cgColor
+            layer?.backgroundColor = SwitcherTheme.warningBg
 
             let lbl = NSTextField(labelWithString: title)
             lbl.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-            lbl.textColor = NSColor(srgbRed: 0.99, green: 0.82, blue: 0.40, alpha: 1.0)
+            lbl.textColor = SwitcherTheme.warningText
             lbl.alignment = .center
             lbl.frame = NSRect(x: 6, y: 4, width: frame.width - 12, height: 16)
             addSubview(lbl)
@@ -1977,5 +1972,91 @@ final class WindowSwitcherController: @unchecked Sendable {
                 onClick()
             }
         }
+    }
+}
+
+@MainActor
+private enum SwitcherTheme {
+    static var isDark: Bool {
+        let match = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        return match == .darkAqua
+    }
+
+    static var panelBorder: CGColor {
+        isDark ? NSColor(white: 1.0, alpha: 0.16).cgColor : NSColor(white: 0.0, alpha: 0.14).cgColor
+    }
+
+    static var accent: NSColor {
+        isDark ? NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 1.0) : NSColor.controlAccentColor
+    }
+
+    static var subPanelBorder: CGColor {
+        accent.withAlphaComponent(isDark ? 0.45 : 0.40).cgColor
+    }
+
+    static func cardFill(running: Bool, selected: Bool, dragged: Bool) -> CGColor {
+        if dragged {
+            return isDark ? NSColor(white: 1.0, alpha: 0.24).cgColor : accent.withAlphaComponent(0.20).cgColor
+        }
+        if selected {
+            return isDark ? NSColor(white: 1.0, alpha: 0.16).cgColor : accent.withAlphaComponent(0.13).cgColor
+        }
+        if isDark {
+            return NSColor(white: 1.0, alpha: running ? 0.07 : 0.03).cgColor
+        }
+        return NSColor(white: 1.0, alpha: running ? 0.76 : 0.46).cgColor
+    }
+
+    static func cardBorder(pinned: Bool, selected: Bool, dragged: Bool) -> CGColor {
+        if dragged {
+            return accent.withAlphaComponent(0.95).cgColor
+        }
+        if selected {
+            return accent.withAlphaComponent(0.78).cgColor
+        }
+        if isDark {
+            return NSColor(white: 1.0, alpha: pinned ? 0.16 : 0.08).cgColor
+        }
+        return NSColor(white: 0.0, alpha: pinned ? 0.13 : 0.08).cgColor
+    }
+
+    static var subCardFill: CGColor {
+        isDark ? NSColor(white: 1.0, alpha: 0.08).cgColor : NSColor(white: 1.0, alpha: 0.78).cgColor
+    }
+
+    static var subCardBorder: CGColor {
+        isDark ? NSColor(white: 1.0, alpha: 0.14).cgColor : NSColor(white: 0.0, alpha: 0.10).cgColor
+    }
+
+    static var subCardHoverFill: CGColor {
+        accent.withAlphaComponent(isDark ? 0.26 : 0.15).cgColor
+    }
+
+    static var subCardHoverBorder: CGColor {
+        accent.withAlphaComponent(0.85).cgColor
+    }
+
+    static var thumbPlaceholderBg: CGColor {
+        isDark ? NSColor(white: 0.0, alpha: 0.25).cgColor : NSColor(white: 0.0, alpha: 0.07).cgColor
+    }
+
+    static var unreadRingBorder: CGColor {
+        isDark ? NSColor(white: 0.1, alpha: 0.85).cgColor : NSColor(white: 1.0, alpha: 0.92).cgColor
+    }
+
+    static var actionBtnBg: NSColor {
+        isDark ? NSColor(white: 0.12, alpha: 0.72) : NSColor(white: 0.22, alpha: 0.78)
+    }
+
+    static var countBadgeBg: CGColor {
+        accent.withAlphaComponent(isDark ? 0.85 : 0.92).cgColor
+    }
+
+    static var warningBg: CGColor {
+        NSColor.systemOrange.withAlphaComponent(isDark ? 0.22 : 0.16).cgColor
+    }
+
+    static var warningText: NSColor {
+        isDark ? NSColor(srgbRed: 0.99, green: 0.82, blue: 0.40, alpha: 1.0) : NSColor(srgbRed: 0.68, green: 0.36, blue: 0.0, alpha: 1.0)
     }
 }
