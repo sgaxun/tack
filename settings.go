@@ -590,8 +590,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 	// Tab 5: Display Management signals & helpers
 	var initialDisplays []gesturemod.DisplayInfo
+	var initialVisual gesturemod.SystemVisualState
 	if a.gestureSvc != nil {
 		initialDisplays, _ = a.gestureSvc.GetDisplays()
+		initialVisual, _ = a.gestureSvc.GetSystemVisualState()
 	}
 	var initialDispID uint32
 	for _, d := range initialDisplays {
@@ -606,7 +608,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	dispCfg := display.NormalizeConfig(st.cfg.Display)
 	displaysSig := ui.NewSignalFunc(initialDisplays, deepEqual)
 	selectedDispIDSig := ui.NewSignal(initialDispID)
-	dispKeyModeIdxSig := ui.NewSignal(brightnessKeyModeToIdx(dispCfg.BrightnessKeyMode))
+	dispAutoBrightnessSig := ui.NewSignal(initialVisual.AutoBrightness)
+	dispSyncExternalSig := ui.NewSignal(dispCfg.SyncExternalBrightness)
+	dispKbBacklightOffSig := ui.NewSignal(initialVisual.KeyboardBacklightOff)
+	dispKbShortcutSig := ui.NewSignal(dispCfg.KeyboardBacklightShortcut)
 	dispAutoDisconnectSig := ui.NewSignal(dispCfg.AutoDisconnectBuiltIn)
 	dispPresetsSig := ui.NewSignalFunc(append([]display.Preset(nil), dispCfg.Presets...), deepEqual)
 	dispPresetNameSig := ui.NewSignal("")
@@ -653,14 +658,21 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			displaysSig.Set(list)
 			syncSelectedDisplaySignals()
 		}
+		if vs, err := a.gestureSvc.GetSystemVisualState(); err == nil {
+			dispAutoBrightnessSig.Set(vs.AutoBrightness)
+			dispKbBacklightOffSig.Set(vs.KeyboardBacklightOff)
+		}
+		dispSyncExternalSig.Set(a.state().cfg.Display.SyncExternalBrightness)
 	}
 
 	persistDisplayConfig := func() {
 		next := display.NormalizeConfig(display.Config{
-			BrightnessKeyMode:     idxToBrightnessKeyMode(dispKeyModeIdxSig.Peek()),
-			AutoDisconnectBuiltIn: dispAutoDisconnectSig.Peek(),
-			DisabledDisplayUUIDs:  a.state().cfg.Display.DisabledDisplayUUIDs,
-			Presets:               append([]display.Preset(nil), dispPresetsSig.Peek()...),
+			BrightnessKeyMode:         display.BrightnessKeyModeBuiltIn,
+			AutoDisconnectBuiltIn:     dispAutoDisconnectSig.Peek(),
+			SyncExternalBrightness:    dispSyncExternalSig.Peek(),
+			KeyboardBacklightShortcut: dispKbShortcutSig.Peek(),
+			DisabledDisplayUUIDs:      a.state().cfg.Display.DisabledDisplayUUIDs,
+			Presets:                   append([]display.Preset(nil), dispPresetsSig.Peek()...),
 		})
 		a.setDisplayConfig(next)
 	}
@@ -3189,6 +3201,19 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 					// Tab 5: Display Management
 					func() {
+						initKbShortcutEffect := true
+						ui.Effect(func() {
+							dispKbShortcutSig.Get()
+							if initKbShortcutEffect {
+								initKbShortcutEffect = false
+								return
+							}
+							if syncingDisplay {
+								return
+							}
+							persistDisplayConfig()
+						})
+
 						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 								pageHeader("显示器", "管理多屏排列、主显示器、断开连接、分辨率、刷新率与场景预设")
@@ -3544,9 +3569,54 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								).Children(func() {
 									ui.Text("快捷键与自动化").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Text("键盘亮度键").Style(s.FontSize(12))
-										ui.Segmented(dispKeyModeIdxSig, "跟随鼠标", "全部屏幕", "仅内建屏").Label("键盘亮度键").OnChange(func() {
+										ui.Column().Style(s.Gap(2)).Children(func() {
+											ui.Text("自动调节亮度").Style(s.FontSize(12))
+											ui.Text("根据环境光自动调整 Mac 内建屏幕亮度").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Switch(dispAutoBrightnessSig, "").Label("自动调节亮度").OnChange(func() {
+											if a.gestureSvc == nil {
+												return
+											}
+											on := dispAutoBrightnessSig.Peek()
+											svc := a.gestureSvc
+											go func() {
+												_ = svc.SetAutoBrightness(on)
+												a.syncControlCenter()
+											}()
+										})
+									})
+									hairline()
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Column().Style(s.Gap(2)).Children(func() {
+											ui.Text("外接屏亮度跟随内建屏").Style(s.FontSize(12))
+											ui.Text("内建屏亮度变化时，自动同步调整外接显示器亮度（需保持内建屏开启）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Switch(dispSyncExternalSig, "").Label("外接屏亮度跟随内建屏").OnChange(func() {
 											persistDisplayConfig()
+										})
+									})
+									hairline()
+									ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+											ui.Column().Style(s.Gap(2)).Children(func() {
+												ui.Text("关闭键盘背光").Style(s.FontSize(12))
+												ui.Text("关闭 Mac 键盘背光灯，并支持自定义快捷键一键切换").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+											})
+											ui.Switch(dispKbBacklightOffSig, "").Label("关闭键盘背光").OnChange(func() {
+												if a.gestureSvc == nil {
+													return
+												}
+												off := dispKbBacklightOffSig.Peek()
+												svc := a.gestureSvc
+												go func() {
+													_ = svc.SetKeyboardBacklightOff(off)
+													a.syncControlCenter()
+												}()
+											})
+										})
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+											ui.Text("切换快捷键").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+											shortcutRecorderField(dispKbShortcutSig)
 										})
 									})
 									hairline()

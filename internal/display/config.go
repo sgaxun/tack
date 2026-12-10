@@ -13,10 +13,12 @@ const (
 
 // Config configures multi-display management, brightness key routing, and display presets.
 type Config struct {
-	BrightnessKeyMode     string   `json:"brightnessKeyMode"`
-	AutoDisconnectBuiltIn bool     `json:"autoDisconnectBuiltIn"`
-	DisabledDisplayUUIDs  []string `json:"disabledDisplayUUIDs,omitempty"`
-	Presets               []Preset `json:"presets,omitempty"`
+	BrightnessKeyMode         string   `json:"brightnessKeyMode"`
+	AutoDisconnectBuiltIn     bool     `json:"autoDisconnectBuiltIn"`
+	SyncExternalBrightness    bool     `json:"syncExternalBrightness"`
+	KeyboardBacklightShortcut string   `json:"keyboardBacklightShortcut,omitempty"`
+	DisabledDisplayUUIDs      []string `json:"disabledDisplayUUIDs,omitempty"`
+	Presets                   []Preset `json:"presets,omitempty"`
 }
 
 // Preset stores a named multi-display layout and brightness configuration.

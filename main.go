@@ -710,28 +710,44 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 			hotkeyShift = sh
 		}
 	}
+	var kbKey string
+	var kbCmd, kbOpt, kbCtrl, kbShift bool
+	if kbSc := strings.TrimSpace(a.state().cfg.Display.KeyboardBacklightShortcut); kbSc != "" {
+		if k, c, o, ct, sh, ok := gesture.ParseAccelerator(kbSc); ok {
+			kbKey = k
+			kbCmd = c
+			kbOpt = o
+			kbCtrl = ct
+			kbShift = sh
+		}
+	}
 	return gesturemod.NativeConfig{
-		Threshold:           cfg.Threshold,
-		IdleCancelMs:        cfg.IdleCancelMs,
-		ShowTrail:           cfg.ShowTrail,
-		ShowHUD:             cfg.ShowHUD,
-		TrailColor:          cfg.TrailColor,
-		TrailWidth:          cfg.TrailWidth,
-		ExcludedBundleIDs:   excluded,
-		ButtonsEnabled:      cfg.ButtonsEnabled,
-		InterceptMiddle:     midOK && midRule.Enabled,
-		InterceptBack:       backOK && backRule.Enabled,
-		InterceptForward:    fwdOK && fwdRule.Enabled,
-		DivertLogiModeShift: logiOK && logiRule.Enabled,
-		ReverseScroll:       cfg.ReverseScroll,
-		ScrollSpeed:         cfg.ScrollSpeed,
-		SwitcherHotkeyKey:   hotkeyKey,
-		SwitcherHotkeyCmd:   hotkeyCmd,
-		SwitcherHotkeyOpt:   hotkeyOpt,
-		SwitcherHotkeyCtrl:  hotkeyCtrl,
-		SwitcherHotkeyShift: hotkeyShift,
-		PinnedApps:          pinned,
-		RunningAppOrder:     append([]string(nil), cfg.RunningAppOrder...),
+		Threshold:                    cfg.Threshold,
+		IdleCancelMs:                 cfg.IdleCancelMs,
+		ShowTrail:                    cfg.ShowTrail,
+		ShowHUD:                      cfg.ShowHUD,
+		TrailColor:                   cfg.TrailColor,
+		TrailWidth:                   cfg.TrailWidth,
+		ExcludedBundleIDs:            excluded,
+		ButtonsEnabled:               cfg.ButtonsEnabled,
+		InterceptMiddle:              midOK && midRule.Enabled,
+		InterceptBack:                backOK && backRule.Enabled,
+		InterceptForward:             fwdOK && fwdRule.Enabled,
+		DivertLogiModeShift:          logiOK && logiRule.Enabled,
+		ReverseScroll:                cfg.ReverseScroll,
+		ScrollSpeed:                  cfg.ScrollSpeed,
+		SwitcherHotkeyKey:            hotkeyKey,
+		SwitcherHotkeyCmd:            hotkeyCmd,
+		SwitcherHotkeyOpt:            hotkeyOpt,
+		SwitcherHotkeyCtrl:           hotkeyCtrl,
+		SwitcherHotkeyShift:          hotkeyShift,
+		KeyboardBacklightHotkeyKey:   kbKey,
+		KeyboardBacklightHotkeyCmd:   kbCmd,
+		KeyboardBacklightHotkeyOpt:   kbOpt,
+		KeyboardBacklightHotkeyCtrl:  kbCtrl,
+		KeyboardBacklightHotkeyShift: kbShift,
+		PinnedApps:                   pinned,
+		RunningAppOrder:              append([]string(nil), cfg.RunningAppOrder...),
 	}
 }
 
@@ -761,11 +777,11 @@ func (a *app) initGesture() {
 	svc.SetAuxEventHandler(a.handleGestureEvent)
 	svc.SetConfig(a.toNativeGestureConfig(cfg))
 	_ = svc.SetBLEConfig(toNativeBLEConfig(bleCfg))
-	_ = svc.SetBrightnessKeyMode(dispCfg.BrightnessKeyMode)
+	_ = svc.SetSyncExternalBrightness(dispCfg.SyncExternalBrightness)
 	a.restoreKeepAwake(svc)
 	a.applyAutoDisconnectBuiltIn()
 	a.syncControlCenter()
-	needTap := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != ""
+	needTap := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(dispCfg.KeyboardBacklightShortcut) != ""
 	if needTap && trusted {
 		if err := svc.Start(a.handleGestureEvent); err == nil {
 			a.mu.Lock()
@@ -781,7 +797,7 @@ func (a *app) syncGestureTap() {
 	a.mu.Lock()
 	svc := a.gestureSvc
 	cfg := a.cfg.Gesture
-	enabled := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != ""
+	enabled := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(a.cfg.Display.KeyboardBacklightShortcut) != ""
 	trusted := a.trusted
 	running := a.tapRunning
 	a.mu.Unlock()
@@ -1188,6 +1204,38 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 			}
 		}
 
+	case "cc_toggle_auto_brightness":
+		a.mu.Lock()
+		svc := a.gestureSvc
+		a.mu.Unlock()
+		if svc != nil {
+			if vs, err := svc.GetSystemVisualState(); err == nil {
+				_ = svc.SetAutoBrightness(!vs.AutoBrightness)
+				a.syncControlCenter()
+				a.notifySettingsDisplaySync()
+			}
+		}
+
+	case "cc_toggle_keyboard_backlight", "keyboard_backlight_hotkey":
+		a.mu.Lock()
+		svc := a.gestureSvc
+		a.mu.Unlock()
+		if svc != nil {
+			if vs, err := svc.GetSystemVisualState(); err == nil {
+				_ = svc.SetKeyboardBacklightOff(!vs.KeyboardBacklightOff)
+				a.syncControlCenter()
+				a.notifySettingsDisplaySync()
+			}
+		}
+
+	case "cc_toggle_sync_external_brightness":
+		a.mu.Lock()
+		next := a.cfg.Display
+		next.SyncExternalBrightness = !next.SyncExternalBrightness
+		a.mu.Unlock()
+		a.setDisplayConfig(next)
+		a.notifySettingsDisplaySync()
+
 	case "cc_apply_preset":
 		if ev.Extra != "" {
 			a.mu.Lock()
@@ -1499,22 +1547,76 @@ func (a *app) syncControlCenter() {
 		DarkMode:              visState.DarkMode,
 		NightShift:            visState.NightShift,
 		TrueTone:              visState.TrueTone,
-		DisplayPresets:        presetSummaries,
+		AutoBrightness:         visState.AutoBrightness,
+		KeyboardBacklightOff:   visState.KeyboardBacklightOff,
+		SyncExternalBrightness: st.cfg.Display.SyncExternalBrightness,
+		DisplayPresets:         presetSummaries,
 	})
 }
 
 func (a *app) setDisplayConfig(cfg display.Config) {
 	cfg = display.NormalizeConfig(cfg)
 	a.mu.Lock()
+	prevAuto := a.cfg.Display.AutoDisconnectBuiltIn
+	prevKbShortcut := a.cfg.Display.KeyboardBacklightShortcut
+	prevSyncExt := a.cfg.Display.SyncExternalBrightness
 	a.cfg.Display = cfg
+	curGesture := a.cfg.Gesture
 	svc := a.gestureSvc
 	a.mu.Unlock()
 	a.save()
-	if svc != nil {
-		_ = svc.SetBrightnessKeyMode(cfg.BrightnessKeyMode)
+	if svc != nil && cfg.SyncExternalBrightness != prevSyncExt {
+		_ = svc.SetSyncExternalBrightness(cfg.SyncExternalBrightness)
 	}
-	a.applyAutoDisconnectBuiltIn()
-	a.syncControlCenter()
+	if cfg.KeyboardBacklightShortcut != prevKbShortcut {
+		if svc != nil {
+			svc.SetConfig(a.toNativeGestureConfig(curGesture))
+		}
+		a.syncGestureTap()
+	}
+	if cfg.AutoDisconnectBuiltIn {
+		go func() {
+			a.applyAutoDisconnectBuiltIn()
+			a.syncControlCenter()
+			a.notifySettingsDisplaySync()
+		}()
+	} else if prevAuto && !cfg.AutoDisconnectBuiltIn {
+		go func() {
+			a.reconnectBuiltInDisplayIfDisabled()
+			a.syncControlCenter()
+			a.notifySettingsDisplaySync()
+		}()
+	} else {
+		go a.syncControlCenter()
+	}
+}
+
+func (a *app) reconnectBuiltInDisplayIfDisabled() {
+	a.mu.Lock()
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	if svc == nil {
+		return
+	}
+	displays, err := svc.GetDisplays()
+	if err != nil {
+		return
+	}
+	for _, d := range displays {
+		if d.IsBuiltIn && !d.Enabled {
+			_ = svc.SetDisplayEnabled(d.DisplayID, true)
+			break
+		}
+	}
+}
+
+func (a *app) notifySettingsDisplaySync() {
+	a.mu.Lock()
+	syncFn := a.settingsDisplaySync
+	a.mu.Unlock()
+	if syncFn != nil {
+		syncFn()
+	}
 }
 
 func (a *app) applyAutoDisconnectBuiltIn() {

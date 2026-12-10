@@ -31,6 +31,9 @@ final class ControlCenterController: NSObject {
         darkMode: false,
         nightShift: false,
         trueTone: false,
+        autoBrightness: false,
+        keyboardBacklightOff: false,
+        syncExternalBrightness: false,
         displayPresets: []
     )
 
@@ -46,6 +49,8 @@ final class ControlCenterController: NSObject {
     private var darkModeToggle: CircleToggleButton?
     private var nightShiftToggle: CircleToggleButton?
     private var trueToneToggle: CircleToggleButton?
+    private var autoBrightnessToggle: CircleToggleButton?
+    private var kbBacklightToggle: CircleToggleButton?
     private var presetButton: NSButton?
     private var expandedDisplayIDs = Set<UInt32>()
 
@@ -466,7 +471,7 @@ final class ControlCenterController: NSObject {
         let hasPresets = !s.displayPresets.isEmpty
         let expKey = expandedDisplayIDs.sorted().map(String.init).joined(separator: ",")
         let disKey = disabledDisplays.map { "\($0.displayID):\($0.name)" }.joined(separator: "|")
-        let structureKey = enabledDisplays.map { "\($0.displayID):\($0.isMain):\($0.supportsVolume):\($0.width)x\($0.height)@\($0.refreshHz)" }.joined(separator: "|") + "#exp:\(expKey)#dis:\(disKey)#presets:\(hasPresets)"
+        let structureKey = enabledDisplays.map { "\($0.displayID):\($0.isMain):\($0.supportsVolume):\($0.width)x\($0.height)@\($0.refreshHz)" }.joined(separator: "|") + "#exp:\(expKey)#dis:\(disKey)#presets:\(hasPresets)#syncExt:\(s.syncExternalBrightness ? 1 : 0)"
 
         if structureKey != lastDisplaysStructureKey {
             lastDisplaysStructureKey = structureKey
@@ -475,6 +480,8 @@ final class ControlCenterController: NSObject {
             darkModeToggle = nil
             nightShiftToggle = nil
             trueToneToggle = nil
+            autoBrightnessToggle = nil
+            kbBacklightToggle = nil
             presetButton = nil
 
             for v in stack.arrangedSubviews {
@@ -548,7 +555,8 @@ final class ControlCenterController: NSObject {
             let toggleRow = NSStackView()
             toggleRow.orientation = .horizontal
             toggleRow.alignment = .centerY
-            toggleRow.spacing = 10
+            toggleRow.distribution = .fillEqually
+            toggleRow.spacing = 4
 
             let dmBtn = CircleToggleButton(title: "深色模式", symbolName: "moon.fill", activeColor: .systemIndigo)
             dmBtn.onTap = { [weak self] in self?.emit("cc_toggle_dark_mode") }
@@ -562,16 +570,32 @@ final class ControlCenterController: NSObject {
             ttBtn.onTap = { [weak self] in self?.emit("cc_toggle_true_tone") }
             trueToneToggle = ttBtn
 
+            let abBtn = CircleToggleButton(title: "自动亮度", symbolName: "sun.max.fill", activeColor: .systemGreen)
+            abBtn.onTap = { [weak self] in self?.emit("cc_toggle_auto_brightness") }
+            autoBrightnessToggle = abBtn
+
+            let kbBtn = CircleToggleButton(title: "键盘背光", symbolName: "light.max", activeColor: .systemTeal)
+            kbBtn.onTap = { [weak self] in self?.emit("cc_toggle_keyboard_backlight") }
+            kbBacklightToggle = kbBtn
+
             toggleRow.addArrangedSubview(dmBtn)
             toggleRow.addArrangedSubview(nsBtn)
             toggleRow.addArrangedSubview(ttBtn)
+            toggleRow.addArrangedSubview(abBtn)
+            toggleRow.addArrangedSubview(kbBtn)
 
-            let rowSpacer = NSView()
-            rowSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            toggleRow.addArrangedSubview(rowSpacer)
+            stack.addArrangedSubview(toggleRow)
+            toggleRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
             if hasPresets {
-                let pBtn = NSButton(title: "预设 ▾", target: self, action: #selector(onPresetsClicked(_:)))
+                let presetRow = NSStackView()
+                presetRow.orientation = .horizontal
+                presetRow.alignment = .centerY
+                let rowSpacer = NSView()
+                rowSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                presetRow.addArrangedSubview(rowSpacer)
+
+                let pBtn = NSButton(title: "场景预设 ▾", target: self, action: #selector(onPresetsClicked(_:)))
                 pBtn.isBordered = false
                 pBtn.font = .systemFont(ofSize: 11, weight: .medium)
                 pBtn.contentTintColor = .labelColor
@@ -579,14 +603,14 @@ final class ControlCenterController: NSObject {
                 pBtn.layer?.backgroundColor = CCTheme.iconInactiveBg
                 pBtn.layer?.cornerRadius = 10
                 pBtn.translatesAutoresizingMaskIntoConstraints = false
-                pBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
+                pBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 72).isActive = true
                 pBtn.heightAnchor.constraint(equalToConstant: 24).isActive = true
                 presetButton = pBtn
-                toggleRow.addArrangedSubview(pBtn)
-            }
+                presetRow.addArrangedSubview(pBtn)
 
-            stack.addArrangedSubview(toggleRow)
-            toggleRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                stack.addArrangedSubview(presetRow)
+                presetRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
 
             resizePanelToFit()
         }
@@ -605,6 +629,8 @@ final class ControlCenterController: NSObject {
         darkModeToggle?.setActive(s.darkMode)
         nightShiftToggle?.setActive(s.nightShift)
         trueToneToggle?.setActive(s.trueTone)
+        autoBrightnessToggle?.setActive(s.autoBrightness)
+        kbBacklightToggle?.setActive(!s.keyboardBacklightOff)
     }
 
     private func resizePanelToFit() {
@@ -723,6 +749,19 @@ final class ControlCenterController: NSObject {
         }
         inner.addArrangedSubview(hzRow)
         hzRow.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
+
+        if !d.isBuiltIn {
+            let syncRow = makeDisplayOptionRow(
+                title: "跟随内建屏亮度",
+                valueText: currentState.syncExternalBrightness ? "已开启" : "已关闭",
+                symbolName: "sun.max.fill",
+                hasChevron: false
+            ) { [weak self] _ in
+                self?.emit("cc_toggle_sync_external_brightness")
+            }
+            inner.addArrangedSubview(syncRow)
+            syncRow.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
+        }
 
         if d.isMain {
             let mainRow = makeDisplayOptionRow(
@@ -1169,11 +1208,14 @@ private final class TileButton: NSView {
     private let subLabel = NSTextField(labelWithString: "")
     private let chevronBtn = NSButton()
     private let activeColor: NSColor
+    private let hasDropdown: Bool
     private var isActive = false
+    private var pressedInside = false
     private var tracking: NSTrackingArea?
 
     init(title: String, subtitle: String, symbolName: String, hasDropdown: Bool, activeColor: NSColor = .systemBlue) {
         self.activeColor = activeColor
+        self.hasDropdown = hasDropdown
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 12
@@ -1257,8 +1299,23 @@ private final class TileButton: NSView {
         onDropdownTap?()
     }
 
-    override func mouseUp(with event: NSEvent) {
+    override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
+        if hasDropdown && chevronBtn.frame.insetBy(dx: -6, dy: -6).contains(pt) {
+            pressedInside = false
+            return
+        }
+        pressedInside = bounds.contains(pt)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasPressed = pressedInside
+        pressedInside = false
+        guard wasPressed else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        if hasDropdown && chevronBtn.frame.insetBy(dx: -6, dy: -6).contains(pt) {
+            return
+        }
         if bounds.contains(pt) {
             onTap?()
         }

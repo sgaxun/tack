@@ -7,6 +7,8 @@ import IOKit
 
 private typealias DisplayServicesGetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
 private typealias DisplayServicesSetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+private typealias DisplayServicesAmbientLightCompensationEnabledFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Bool>) -> Int32
+private typealias DisplayServicesEnableAmbientLightCompensationFn = @convention(c) (CGDirectDisplayID, Bool) -> Int32
 private typealias CGSConfigureDisplayEnabledFn = @convention(c) (CGDisplayConfigRef?, CGDirectDisplayID, Bool) -> CGError
 private typealias SLSGetAppearanceThemeLegacyFn = @convention(c) () -> Bool
 private typealias SLSSetAppearanceThemeLegacyFn = @convention(c) (Bool) -> Void
@@ -57,11 +59,14 @@ final class DisplayManager: @unchecked Sendable {
 
     private let lock = NSLock()
     private let ddcQueue = DispatchQueue(label: "dev.sgaxun.tack.display.ddc", qos: .userInitiated)
+    private let syncQueue = DispatchQueue(label: "dev.sgaxun.tack.display.sync", qos: .utility)
 
     // Private framework handles & symbols
     private let displayServicesHandle: UnsafeMutableRawPointer?
     private let dsGetBrightness: DisplayServicesGetBrightnessFn?
     private let dsSetBrightness: DisplayServicesSetBrightnessFn?
+    private let dsGetAutoBrightness: DisplayServicesAmbientLightCompensationEnabledFn?
+    private let dsSetAutoBrightness: DisplayServicesEnableAmbientLightCompensationFn?
 
     private let skyLightHandle: UnsafeMutableRawPointer?
     private let cgsConfigureDisplayEnabled: CGSConfigureDisplayEnabledFn?
@@ -73,6 +78,8 @@ final class DisplayManager: @unchecked Sendable {
     private let ioavWriteI2C: IOAVServiceWriteI2CFn?
 
     private let coreBrightnessHandle: UnsafeMutableRawPointer?
+    private let kbClient: NSObject?
+    private var lastKeyboardBrightness: Float = 0.5
 
     // Cached state
     private var cachedModes: [CGDirectDisplayID: [CGDisplayMode]] = [:]
@@ -86,6 +93,9 @@ final class DisplayManager: @unchecked Sendable {
     private var knownUUIDs: [CGDirectDisplayID: String] = [:]
     private var wallpaperCache: [CGDirectDisplayID: Data] = [:]
     private var brightnessKeyMode: String = "builtin" // "builtin" | "mouse" | "all"
+    private var syncExternalBrightness: Bool = false
+    private var syncTimer: DispatchSourceTimer?
+    private var lastSyncedBuiltInBrightness: Double?
 
     var onDisplaysChanged: (@Sendable () -> Void)?
     private var reconfigDebounceWorkItem: DispatchWorkItem?
@@ -95,9 +105,13 @@ final class DisplayManager: @unchecked Sendable {
         if let h = displayServicesHandle {
             dsGetBrightness = dlsym(h, "DisplayServicesGetBrightness").map { unsafeBitCast($0, to: DisplayServicesGetBrightnessFn.self) }
             dsSetBrightness = dlsym(h, "DisplayServicesSetBrightness").map { unsafeBitCast($0, to: DisplayServicesSetBrightnessFn.self) }
+            dsGetAutoBrightness = dlsym(h, "DisplayServicesAmbientLightCompensationEnabled").map { unsafeBitCast($0, to: DisplayServicesAmbientLightCompensationEnabledFn.self) }
+            dsSetAutoBrightness = dlsym(h, "DisplayServicesEnableAmbientLightCompensation").map { unsafeBitCast($0, to: DisplayServicesEnableAmbientLightCompensationFn.self) }
         } else {
             dsGetBrightness = nil
             dsSetBrightness = nil
+            dsGetAutoBrightness = nil
+            dsSetAutoBrightness = nil
         }
 
         skyLightHandle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
@@ -121,12 +135,19 @@ final class DisplayManager: @unchecked Sendable {
         }
 
         coreBrightnessHandle = dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_LAZY)
+        if let cls = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type {
+            kbClient = cls.init()
+        } else {
+            kbClient = nil
+        }
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         CGDisplayRegisterReconfigurationCallback(displayReconfigurationCallback, selfPtr)
     }
 
     deinit {
+        syncTimer?.cancel()
+        syncTimer = nil
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         CGDisplayRemoveReconfigurationCallback(displayReconfigurationCallback, selfPtr)
         if let h = displayServicesHandle { dlclose(h) }
@@ -783,8 +804,161 @@ final class DisplayManager: @unchecked Sendable {
         return SystemVisualState(
             darkMode: isDarkModeEnabled(),
             nightShift: isNightShiftEnabled(),
-            trueTone: isTrueToneEnabled()
+            trueTone: isTrueToneEnabled(),
+            autoBrightness: getAutoBrightness(),
+            keyboardBacklightOff: isKeyboardBacklightOff()
         )
+    }
+
+    private func builtInDisplayID() -> CGDirectDisplayID? {
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &count)
+        if count > 0 {
+            var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+            CGGetOnlineDisplayList(count, &ids, &count)
+            for id in ids.prefix(Int(count)) where CGDisplayIsBuiltin(id) != 0 {
+                return id
+            }
+        }
+        lock.lock()
+        let savedBuiltIn = disabledDisplays.values.first(where: { $0.isBuiltIn })?.displayID
+        lock.unlock()
+        return savedBuiltIn
+    }
+
+    func getAutoBrightness() -> Bool {
+        guard let fn = dsGetAutoBrightness, let id = builtInDisplayID() else {
+            return false
+        }
+        var enabled = false
+        let rc = fn(id, &enabled)
+        return rc == 0 && enabled
+    }
+
+    func setAutoBrightness(_ enabled: Bool) throws {
+        guard let fn = dsSetAutoBrightness else {
+            throw DisplayError.unsupported("Auto-Brightness API is not available")
+        }
+        guard let id = builtInDisplayID() else {
+            throw DisplayError.unsupported("Built-in display not found")
+        }
+        let rc = fn(id, enabled)
+        if rc != 0 {
+            throw DisplayError.configurationFailed(CGError(rawValue: rc) ?? .failure)
+        }
+    }
+
+    private func currentKeyboardBrightness() -> Float? {
+        guard let client = kbClient else { return nil }
+        let cls: AnyClass = type(of: client)
+        let sel = NSSelectorFromString("brightnessForKeyboard:")
+        guard let method = class_getInstanceMethod(cls, sel) else { return nil }
+        typealias GetFn = @convention(c) (AnyObject, Selector, UInt64) -> Float
+        let fn = unsafeBitCast(method_getImplementation(method), to: GetFn.self)
+        return fn(client, sel, 1)
+    }
+
+    func isKeyboardBacklightOff() -> Bool {
+        guard let val = currentKeyboardBrightness() else {
+            return false
+        }
+        return val <= 0.001
+    }
+
+    func setSyncExternalBrightness(_ enabled: Bool) {
+        lock.lock()
+        syncExternalBrightness = enabled
+        syncTimer?.cancel()
+        syncTimer = nil
+        lastSyncedBuiltInBrightness = nil
+        if !enabled {
+            lock.unlock()
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: syncQueue)
+        timer.schedule(deadline: .now(), repeating: 1.5, leeway: .milliseconds(300))
+        timer.setEventHandler { [weak self] in
+            self?.syncExternalBrightnessTick()
+        }
+        syncTimer = timer
+        lock.unlock()
+        timer.resume()
+    }
+
+    private func syncExternalBrightnessTick() {
+        lock.lock()
+        let enabled = syncExternalBrightness
+        lock.unlock()
+        guard enabled, let getFn = dsGetBrightness else { return }
+
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        guard count > 1 else { return }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+
+        var builtInID: CGDirectDisplayID?
+        var externalIDs: [CGDirectDisplayID] = []
+        for id in ids.prefix(Int(count)) {
+            if CGDisplayIsBuiltin(id) != 0 {
+                builtInID = id
+            } else {
+                externalIDs.append(id)
+            }
+        }
+        guard let bID = builtInID, !externalIDs.isEmpty else { return }
+
+        var raw: Float = 0
+        guard getFn(bID, &raw) == 0 else { return }
+        let cur = max(0.0, min(1.0, Double(raw)))
+
+        lock.lock()
+        let prev = lastSyncedBuiltInBrightness
+        let changed = prev == nil || abs(cur - prev!) >= 0.015
+        if changed {
+            lastSyncedBuiltInBrightness = cur
+        }
+        lock.unlock()
+
+        guard changed else { return }
+        for extID in externalIDs {
+            try? setDisplayBrightness(displayID: extID, level: cur)
+        }
+        onDisplaysChanged?()
+    }
+
+    func setKeyboardBacklightOff(_ off: Bool) throws {
+        guard let client = kbClient else {
+            throw DisplayError.unsupported("KeyboardBrightnessClient is not available")
+        }
+        let cls: AnyClass = type(of: client)
+        let setSel = NSSelectorFromString("setBrightness:forKeyboard:")
+        guard let setMethod = class_getInstanceMethod(cls, setSel) else {
+            throw DisplayError.unsupported("KeyboardBrightnessClient.setBrightness:forKeyboard: not found")
+        }
+        typealias SetFn = @convention(c) (AnyObject, Selector, Float, UInt64) -> Bool
+        let setFn = unsafeBitCast(method_getImplementation(setMethod), to: SetFn.self)
+
+        if off {
+            if let cur = currentKeyboardBrightness(), cur > 0.02 {
+                lock.lock()
+                lastKeyboardBrightness = cur
+                lock.unlock()
+            }
+            let autoSel = NSSelectorFromString("enableAutoBrightness:forKeyboard:")
+            if let autoMethod = class_getInstanceMethod(cls, autoSel) {
+                typealias AutoFn = @convention(c) (AnyObject, Selector, Bool, UInt64) -> Bool
+                let autoFn = unsafeBitCast(method_getImplementation(autoMethod), to: AutoFn.self)
+                _ = autoFn(client, autoSel, false, 1)
+            }
+            _ = setFn(client, setSel, 0.0, 1)
+        } else {
+            lock.lock()
+            let saved = lastKeyboardBrightness
+            lock.unlock()
+            let target = max(Float(0.25), saved)
+            _ = setFn(client, setSel, target, 1)
+        }
     }
 
     func isDarkModeEnabled() -> Bool {

@@ -27,9 +27,14 @@ type NativeConfig struct {
 	SwitcherHotkeyKey   string
 	SwitcherHotkeyCmd   bool
 	SwitcherHotkeyOpt   bool
-	SwitcherHotkeyCtrl  bool
-	SwitcherHotkeyShift bool
-	PinnedApps          []AppInfo
+	SwitcherHotkeyCtrl           bool
+	SwitcherHotkeyShift          bool
+	KeyboardBacklightHotkeyKey   string
+	KeyboardBacklightHotkeyCmd   bool
+	KeyboardBacklightHotkeyOpt   bool
+	KeyboardBacklightHotkeyCtrl  bool
+	KeyboardBacklightHotkeyShift bool
+	PinnedApps                   []AppInfo
 	RunningAppOrder     []string
 }
 
@@ -101,6 +106,9 @@ type Service interface {
 	SetDarkMode(enabled bool) error
 	SetNightShift(enabled bool) error
 	SetTrueTone(enabled bool) error
+	SetAutoBrightness(enabled bool) error
+	SetKeyboardBacklightOff(off bool) error
+	SetSyncExternalBrightness(enabled bool) error
 	SetBrightnessKeyMode(mode string) error
 	DisplayWallpaperPNG(displayID uint32) []byte
 }
@@ -135,9 +143,11 @@ type DisplayInfo struct {
 }
 
 type SystemVisualState struct {
-	DarkMode   bool
-	NightShift bool
-	TrueTone   bool
+	DarkMode             bool
+	NightShift           bool
+	TrueTone             bool
+	AutoBrightness       bool
+	KeyboardBacklightOff bool
 }
 
 type DisplayArrangementItem struct {
@@ -226,5 +236,8 @@ type ControlCenterState struct {
 	DarkMode              bool
 	NightShift            bool
 	TrueTone              bool
-	DisplayPresets        []DisplayPresetSummary
+	AutoBrightness         bool
+	KeyboardBacklightOff   bool
+	SyncExternalBrightness bool
+	DisplayPresets         []DisplayPresetSummary
 }

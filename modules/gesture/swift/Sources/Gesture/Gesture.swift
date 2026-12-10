@@ -49,6 +49,11 @@ final class MacGestureService: Service, @unchecked Sendable {
         switcherHotkeyOpt: false,
         switcherHotkeyCtrl: false,
         switcherHotkeyShift: false,
+        keyboardBacklightHotkeyKey: "",
+        keyboardBacklightHotkeyCmd: false,
+        keyboardBacklightHotkeyOpt: false,
+        keyboardBacklightHotkeyCtrl: false,
+        keyboardBacklightHotkeyShift: false,
         pinnedApps: [],
         runningAppOrder: []
     )
@@ -399,8 +404,7 @@ final class MacGestureService: Service, @unchecked Sendable {
             (1 << CGEventType.otherMouseDown.rawValue) |
             (1 << CGEventType.otherMouseUp.rawValue) |
             (1 << CGEventType.scrollWheel.rawValue) |
-            (1 << CGEventType.keyDown.rawValue) |
-            (1 << 14) // NX_SYSDEFINED for brightness keys
+            (1 << CGEventType.keyDown.rawValue)
 
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -764,6 +768,18 @@ final class MacGestureService: Service, @unchecked Sendable {
         try displayManager.setTrueTone(enabled: enabled)
     }
 
+    func setAutoBrightness(enabled: Bool) throws {
+        try displayManager.setAutoBrightness(enabled)
+    }
+
+    func setKeyboardBacklightOff(off: Bool) throws {
+        try displayManager.setKeyboardBacklightOff(off)
+    }
+
+    func setSyncExternalBrightness(enabled: Bool) throws {
+        displayManager.setSyncExternalBrightness(enabled)
+    }
+
     func setBrightnessKeyMode(mode: String) throws {
         displayManager.setBrightnessKeyMode(mode: mode)
     }
@@ -942,29 +958,6 @@ final class MacGestureService: Service, @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        // Intercept NX_SYSDEFINED brightness keys when brightnessKeyMode != "builtin"
-        if type.rawValue == 14 {
-            if displayManager.currentBrightnessKeyMode() != "builtin",
-               let nsEvent = NSEvent(cgEvent: event),
-               nsEvent.subtype.rawValue == 8 {
-                let data1 = nsEvent.data1
-                let keyCode = (data1 & 0xFFFF0000) >> 16
-                let keyState = (data1 & 0x0000FF00) >> 8
-                // NX_KEYTYPE_BRIGHTNESS_UP = 2, NX_KEYTYPE_BRIGHTNESS_DOWN = 3
-                if keyCode == 2 || keyCode == 3 {
-                    if keyState == 0x0A {
-                        let up = (keyCode == 2)
-                        let manager = self.displayManager
-                        DispatchQueue.global(qos: .userInteractive).async {
-                            manager.handleBrightnessKey(up: up)
-                        }
-                    }
-                    return nil
-                }
-            }
-            return Unmanaged.passUnretained(event)
-        }
-
         lock.lock()
         let cfg = config
         let callback = onEvent
@@ -996,6 +989,26 @@ final class MacGestureService: Service, @unchecked Sendable {
                     if cfg.switcherHotkeyShift { wantFlags.insert(.maskShift) }
                     if masked == wantFlags {
                         callback?(Event(kind: "switcher_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
+                        return nil
+                    }
+                }
+            }
+        }
+
+        if type == .keyDown && !tracking && !cfg.keyboardBacklightHotkeyKey.isEmpty {
+            let isSelfFront = (Bundle.main.bundleIdentifier != nil && frontBundleID == Bundle.main.bundleIdentifier)
+            if !isSelfFront {
+                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+                   let wantCode = Self.virtualKeyCode(for: cfg.keyboardBacklightHotkeyKey),
+                   CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
+                    let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
+                    var wantFlags: CGEventFlags = []
+                    if cfg.keyboardBacklightHotkeyCmd { wantFlags.insert(.maskCommand) }
+                    if cfg.keyboardBacklightHotkeyOpt { wantFlags.insert(.maskAlternate) }
+                    if cfg.keyboardBacklightHotkeyCtrl { wantFlags.insert(.maskControl) }
+                    if cfg.keyboardBacklightHotkeyShift { wantFlags.insert(.maskShift) }
+                    if masked == wantFlags {
+                        callback?(Event(kind: "keyboard_backlight_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
                         return nil
                     }
                 }
