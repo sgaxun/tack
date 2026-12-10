@@ -31,6 +31,7 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor private var panel: NSPanel?
     @MainActor private var subPanel: NSPanel?
     @MainActor private var pinnedApps: [AppInfo] = []
+    @MainActor private var runningAppOrder: [String] = []
     @MainActor private var currentEntries: [AppEntry] = []
     @MainActor private var onPinAction: ((String, String, String) -> Void)?
 
@@ -50,8 +51,11 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor private var subPanelGen: UInt64 = 0
 
     @MainActor private var pinnedCardViews: [SwitcherCardView] = []
+    @MainActor private var runningCardViews: [SwitcherCardView] = []
     @MainActor private var pinnedGridColumns: Int = 5
     @MainActor private var pinnedGridStartY: CGFloat = 20
+    @MainActor private var runningGridStartY: CGFloat = 20
+    @MainActor private var draggingIsPinned: Bool = true
     @MainActor private var draggingOriginalIndex: Int?
     @MainActor private var draggingTargetIndex: Int?
 
@@ -69,8 +73,9 @@ final class WindowSwitcherController: @unchecked Sendable {
     private let outerPad: CGFloat = 18
 
     @MainActor
-    func toggle(pinnedApps: [AppInfo], onPinAction: @escaping (String, String, String) -> Void) {
+    func toggle(pinnedApps: [AppInfo], runningAppOrder: [String], onPinAction: @escaping (String, String, String) -> Void) {
         self.pinnedApps = pinnedApps
+        self.runningAppOrder = runningAppOrder
         self.onPinAction = onPinAction
         if let panel, panel.isVisible {
             hide()
@@ -80,8 +85,9 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
-    func updatePinnedApps(_ pinnedApps: [AppInfo]) {
+    func updatePinnedApps(_ pinnedApps: [AppInfo], runningAppOrder: [String]) {
         self.pinnedApps = pinnedApps
+        self.runningAppOrder = runningAppOrder
         if let panel, panel.isVisible {
             rebuildContent(keepingFrameOrigin: true)
         }
@@ -103,6 +109,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         selectedCardView = nil
         hoveredBundleID = nil
         pinnedCardViews = []
+        runningCardViews = []
         draggingOriginalIndex = nil
         draggingTargetIndex = nil
         axRefreshGen &+= 1
@@ -187,12 +194,12 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
-    private func pinnedSlotFrame(index: Int) -> NSRect {
+    private func slotFrame(index: Int, startY: CGFloat) -> NSRect {
         let row = index / pinnedGridColumns
         let col = index % pinnedGridColumns
         return NSRect(
             x: CGFloat(col) * (cardWidth + cardGap),
-            y: pinnedGridStartY + CGFloat(row) * (cardHeight + cardGap),
+            y: startY + CGFloat(row) * (cardHeight + cardGap),
             width: cardWidth,
             height: cardHeight
         )
@@ -203,6 +210,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         guard let panel else { return }
         hideSubPanelImmediately()
         pinnedCardViews = []
+        runningCardViews = []
         draggingOriginalIndex = nil
         draggingTargetIndex = nil
         axRefreshGen &+= 1
@@ -328,6 +336,8 @@ final class WindowSwitcherController: @unchecked Sendable {
             let sec = sectionLabel("运行中的应用", frame: NSRect(x: 0, y: cursorY, width: gridWidth, height: 16))
             docView.addSubview(sec)
             cursorY += 20
+            pinnedGridColumns = cols
+            runningGridStartY = cursorY
             _ = layoutGrid(entries: others, columns: cols, in: docView, startY: cursorY)
         }
 
@@ -431,60 +441,82 @@ final class WindowSwitcherController: @unchecked Sendable {
                         }
                     }
                 },
-                onDragBegin: !entry.isPinned ? nil : { [weak self] card in
-                    guard let self, self.pinnedCardViews.count >= 2,
-                          let origIdx = self.pinnedCardViews.firstIndex(where: { $0 === card }) else { return }
+                onDragBegin: { [weak self] card in
+                    guard let self else { return }
+                    let list = entry.isPinned ? self.pinnedCardViews : self.runningCardViews
+                    guard list.count >= 2,
+                          let origIdx = list.firstIndex(where: { $0 === card }) else { return }
                     self.hideSubPanelImmediately()
+                    self.draggingIsPinned = entry.isPinned
                     self.draggingOriginalIndex = origIdx
                     self.draggingTargetIndex = origIdx
                     card.superview?.addSubview(card, positioned: .above, relativeTo: nil)
                     card.setDraggingStyle(true)
                 },
-                onDragMove: !entry.isPinned ? nil : { [weak self] card in
-                    guard let self, self.draggingOriginalIndex != nil, self.pinnedCardViews.count >= 2 else { return }
+                onDragMove: { [weak self] card in
+                    guard let self, self.draggingOriginalIndex != nil else { return }
+                    let list = self.draggingIsPinned ? self.pinnedCardViews : self.runningCardViews
+                    guard list.count >= 2 else { return }
+                    let sectionStartY = self.draggingIsPinned ? self.pinnedGridStartY : self.runningGridStartY
                     let cx = card.frame.midX
                     let cy = card.frame.midY
                     let col = max(0, min(self.pinnedGridColumns - 1, Int(floor((cx + self.cardGap * 0.5) / (self.cardWidth + self.cardGap)))))
-                    let row = max(0, Int(floor((cy - self.pinnedGridStartY + self.cardGap * 0.5) / (self.cardHeight + self.cardGap))))
-                    let targetIdx = max(0, min(self.pinnedCardViews.count - 1, row * self.pinnedGridColumns + col))
+                    let row = max(0, Int(floor((cy - sectionStartY + self.cardGap * 0.5) / (self.cardHeight + self.cardGap))))
+                    let targetIdx = max(0, min(list.count - 1, row * self.pinnedGridColumns + col))
                     if targetIdx != self.draggingTargetIndex {
                         self.draggingTargetIndex = targetIdx
-                        let others = self.pinnedCardViews.filter { $0 !== card }
+                        let others = list.filter { $0 !== card }
                         NSAnimationContext.runAnimationGroup { ctx in
                             ctx.duration = 0.14
                             ctx.allowsImplicitAnimation = true
                             for (i, other) in others.enumerated() {
                                 let slot = i >= targetIdx ? i + 1 : i
-                                other.animator().frame = self.pinnedSlotFrame(index: slot)
+                                other.animator().frame = self.slotFrame(index: slot, startY: sectionStartY)
                             }
                         }
                     }
                 },
-                onDragEnd: !entry.isPinned ? nil : { [weak self] card in
+                onDragEnd: { [weak self] card in
                     guard let self else { return }
                     card.setDraggingStyle(false)
+                    let isPinned = self.draggingIsPinned
+                    let sectionStartY = isPinned ? self.pinnedGridStartY : self.runningGridStartY
                     let orig = self.draggingOriginalIndex
                     let target = self.draggingTargetIndex
                     self.draggingOriginalIndex = nil
                     self.draggingTargetIndex = nil
                     if let orig, let target, orig != target {
-                        if let appIdx = self.pinnedApps.firstIndex(where: { $0.bundleID == card.bundleID }) {
-                            let moved = self.pinnedApps.remove(at: appIdx)
-                            self.pinnedApps.insert(moved, at: min(target, self.pinnedApps.count))
+                        if isPinned {
+                            if let appIdx = self.pinnedApps.firstIndex(where: { $0.bundleID == card.bundleID }) {
+                                let moved = self.pinnedApps.remove(at: appIdx)
+                                self.pinnedApps.insert(moved, at: min(target, self.pinnedApps.count))
+                            }
+                            self.onPinAction?("switcher_pin_move", card.bundleID, "\(target)")
+                        } else {
+                            var visibleOrder = self.runningCardViews.map { $0.bundleID }
+                            if orig < visibleOrder.count {
+                                let movedID = visibleOrder.remove(at: orig)
+                                visibleOrder.insert(movedID, at: min(target, visibleOrder.count))
+                            }
+                            let visibleSet = Set(visibleOrder)
+                            let merged = visibleOrder + self.runningAppOrder.filter { !visibleSet.contains($0) }
+                            self.runningAppOrder = merged
+                            self.onPinAction?("switcher_running_order", "", merged.joined(separator: ","))
                         }
-                        self.onPinAction?("switcher_pin_move", card.bundleID, "\(target)")
                         self.rebuildContent(keepingFrameOrigin: true)
                     } else if let orig {
                         NSAnimationContext.runAnimationGroup { ctx in
                             ctx.duration = 0.14
                             ctx.allowsImplicitAnimation = true
-                            card.animator().frame = self.pinnedSlotFrame(index: orig)
+                            card.animator().frame = self.slotFrame(index: orig, startY: sectionStartY)
                         }
                     }
                 }
             )
             if entry.isPinned {
                 pinnedCardViews.append(card)
+            } else {
+                runningCardViews.append(card)
             }
             if let cachedBadge = badgeCacheByBundle[entry.bundleID], !cachedBadge.isEmpty {
                 card.setUnreadBadge(cachedBadge)
@@ -911,9 +943,20 @@ final class WindowSwitcherController: @unchecked Sendable {
             ))
         }
 
+        var orderRank: [String: Int] = [:]
+        for (idx, bid) in runningAppOrder.enumerated() where orderRank[bid] == nil {
+            orderRank[bid] = idx
+        }
         let others = runningByBundle
             .filter { !pinnedSet.contains($0.key) }
             .sorted { lhs, rhs in
+                let lr = orderRank[lhs.key]
+                let rr = orderRank[rhs.key]
+                if let lr, let rr {
+                    return lr < rr
+                }
+                if lr != nil { return true }
+                if rr != nil { return false }
                 let ln = lhs.value.localizedName ?? lhs.key
                 let rn = rhs.value.localizedName ?? rhs.key
                 let cmp = ln.localizedCaseInsensitiveCompare(rn)
@@ -1689,7 +1732,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard entry.isPinned, let start = dragStartPointInSuper, let sv = superview else { return }
+            guard onDragBegin != nil, let start = dragStartPointInSuper, let sv = superview else { return }
             let cur = sv.convert(event.locationInWindow, from: nil)
             let dx = cur.x - start.x
             let dy = cur.y - start.y

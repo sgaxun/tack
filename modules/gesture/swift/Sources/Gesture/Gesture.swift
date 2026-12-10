@@ -49,7 +49,8 @@ final class MacGestureService: Service, @unchecked Sendable {
         switcherHotkeyOpt: false,
         switcherHotkeyCtrl: false,
         switcherHotkeyShift: false,
-        pinnedApps: []
+        pinnedApps: [],
+        runningAppOrder: []
     )
     private var onEvent: (@Sendable (Event) -> Void)?
     private var auxEventHandler: (@Sendable (Event) -> Void)?
@@ -350,7 +351,7 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         Task { @MainActor [weak self] in
             self?.overlay.applyConfig(cfg)
-            self?.switcher.updatePinnedApps(cfg.pinnedApps)
+            self?.switcher.updatePinnedApps(cfg.pinnedApps, runningAppOrder: cfg.runningAppOrder)
         }
     }
 
@@ -608,9 +609,10 @@ final class MacGestureService: Service, @unchecked Sendable {
             case "window_switcher":
                 self.lock.lock()
                 let pinned = self.config.pinnedApps
+                let runningOrder = self.config.runningAppOrder
                 let callback = self.onEvent
                 self.lock.unlock()
-                self.switcher.toggle(pinnedApps: pinned) { kind, bid, name in
+                self.switcher.toggle(pinnedApps: pinned, runningAppOrder: runningOrder) { kind, bid, name in
                     callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: name))
                 }
 

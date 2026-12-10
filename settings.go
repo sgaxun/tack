@@ -135,7 +135,12 @@ func colorWithAlpha(p *ui.Painter, c s.Color, alpha float32) s.Color {
 	return s.RGBA(res.R, res.G, res.B, (float32(res.A)/255.0)*alpha)
 }
 
-func drawPatternAnimated(p *ui.Painter, r ui.Rect, pattern []gesture.Dir, progress float32, alpha float32) {
+func drawPatternAnimated(p *ui.Painter, r ui.Rect, pattern []gesture.Dir, progress float32, alpha float32, trailCol s.Color, strokeW float32) {
+	if strokeW < 1.5 {
+		strokeW = 1.5
+	} else if strokeW > 10 {
+		strokeW = 10
+	}
 	pts := gesture.PatternPolyline(pattern)
 	if len(pts) < 2 {
 		return
@@ -184,7 +189,7 @@ func drawPatternAnimated(p *ui.Painter, r ui.Rect, pattern []gesture.Dir, progre
 		progress = 1
 	}
 
-	activeCol := colorWithAlpha(p, s.Palette.Accent, alpha)
+	activeCol := colorWithAlpha(p, trailCol, alpha)
 	var activePath ui.Path
 	for i := range pts {
 		if i == 0 {
@@ -193,10 +198,11 @@ func drawPatternAnimated(p *ui.Painter, r ui.Rect, pattern []gesture.Dir, progre
 			activePath.LineTo(px[i], py[i])
 		}
 	}
-	p.StrokePath(activePath.Trim(0, progress), 3.5, activeCol)
+	p.StrokePath(activePath.Trim(0, progress), strokeW, activeCol)
 
+	dotR := max(float32(3.5), strokeW*1.15)
 	var startDot ui.Path
-	startDot.Circle(px[0], py[0], 4.5)
+	startDot.Circle(px[0], py[0], dotR)
 	p.FillPath(&startDot, activeCol)
 
 	targetDist := progress * totalLen
@@ -215,11 +221,11 @@ func drawPatternAnimated(p *ui.Painter, r ui.Rect, pattern []gesture.Dir, progre
 		}
 	}
 	var halo ui.Path
-	halo.Circle(hx, hy, 9.0)
-	p.FillPath(&halo, colorWithAlpha(p, s.Palette.Accent, alpha*0.28))
+	halo.Circle(hx, hy, max(float32(8.0), strokeW*2.2))
+	p.FillPath(&halo, colorWithAlpha(p, trailCol, alpha*0.28))
 
 	var tip ui.Path
-	tip.Circle(hx, hy, 4.5)
+	tip.Circle(hx, hy, dotR)
 	p.FillPath(&tip, activeCol)
 }
 
@@ -1072,6 +1078,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 				if syncingGeneral {
 					return
 				}
+				padEl.Repaint()
 				persistConfig()
 			})
 
@@ -1365,7 +1372,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
 								pageHeader("右键手势", "按住鼠标右键绘制轨迹或配合滚轮触发快捷键与系统动作")
 								ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
-									ui.Segmented(gestureSubTabSig, "手势规则", "外观与触发", "应用排除").Label("手势子标签页")
+									ui.Segmented(gestureSubTabSig, "手势规则", "应用排除").Label("手势子标签页")
 									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 										ui.Switch(enabledSig, "").Label("启用右键手势")
 										ui.Text("启用右键手势").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
@@ -1373,11 +1380,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								})
 
 								ui.TabPanels(gestureSubTabSig,
-									// Sub-tab 0: Rules & Editor
+									// Sub-tab 0: Rules & Editor + Appearance & Trigger
 									func() {
+						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
 						ui.Row().Style(
 							s.Width(s.Fill),
-							s.Height(s.Fill),
+							s.Height(0),
 							s.Grow(1),
 							s.MinHeight(0),
 							s.Align(s.Stretch),
@@ -1711,6 +1719,13 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														guide.MoveTo(cx, r.Y+16).LineTo(cx, r.Y+r.H-16)
 														p.StrokePath(&guide, 1, guideCol)
 
+														showTrail := showTrailSig.Peek()
+														trailCol := s.Hex(trailColorSig.Peek())
+														if !showTrail {
+															trailCol = s.RGBA(255, 255, 255, 0.28)
+														}
+														strokeW := float32(trailWidthSig.Peek())
+
 														if padDrawing && len(stroke) >= 2 {
 															var path ui.Path
 															for i, pt := range stroke {
@@ -1722,10 +1737,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																	path.LineTo(x, y)
 																}
 															}
-															p.StrokePath(&path, 3, s.Palette.Accent)
+															p.StrokePath(&path, strokeW, trailCol)
 															var dot ui.Path
-															dot.Circle(r.X+float32(stroke[0].X), r.Y+float32(stroke[0].Y), 4.5)
-															p.FillPath(&dot, s.Palette.Accent)
+															dot.Circle(r.X+float32(stroke[0].X), r.Y+float32(stroke[0].Y), max(float32(3.5), strokeW*1.15))
+															p.FillPath(&dot, trailCol)
 															return
 														}
 														if pat := rulePatternSig.Peek(); len(pat) > 0 {
@@ -1747,7 +1762,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																progress = 1.0
 																alpha = 1.0 - (phase-holdEnd)/(cycle-holdEnd)
 															}
-															drawPatternAnimated(p, r, pat, progress, alpha)
+															drawPatternAnimated(p, r, pat, progress, alpha, trailCol, strokeW)
 														}
 													}).OnPointer(func(ev ui.PointerEvent) {
 														switch ev.Kind {
@@ -1895,80 +1910,79 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								})
 							})
 						})
-									},
-									// Sub-tab 1: Appearance & Trigger
-									func() {
-										ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
-											ui.Column().Style(
-												s.Width(s.Fill),
-												s.Background(s.Palette.Surface),
-												s.BorderWidth(1),
-												s.BorderColor(s.Palette.Border),
-												s.Radius(10),
-												s.Padding(14),
-												s.Gap(10),
-											).Children(func() {
-												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(24)).Children(func() {
-													ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-														ui.Switch(showTrailSig, "").Label("显示轨迹线")
-														ui.Text("显示轨迹线").Style(s.FontSize(13))
-													})
-													ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-														ui.Switch(showHUDSig, "").Label("屏幕底部提示")
-														ui.Text("屏幕底部提示").Style(s.FontSize(13))
-													})
-												})
 
-												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-													ui.Text("触发距离阈值").Style(s.Width(100), s.NoShrink(true), s.FontSize(13))
-													ui.Slider(thresholdSig, 6, 36).Label("触发距离阈值").Style(s.Grow(1))
-													ui.Textf("%.0f pt", thresholdSig).Style(s.Width(54), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-												})
-
-												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-													ui.Text("静止自动取消").Style(s.Width(100), s.NoShrink(true), s.FontSize(13))
-													ui.Slider(idleCancelMsSig, 0, 2500).Label("静止自动取消").Style(s.Grow(1))
-													ui.Text(func() string {
-														ms := int(math.Round(idleCancelMsSig.Get()))
-														if ms < 300 {
-															return "关闭"
-														}
-														return fmt.Sprintf("%.1f s", float64(ms)/1000.0)
-													}).Style(s.Width(54), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-												})
-
-												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-													ui.Text("轨迹线粗细").Style(s.Width(100), s.NoShrink(true), s.FontSize(13))
-													ui.Slider(trailWidthSig, 2, 8).Label("轨迹线粗细").Style(s.Grow(1))
-													ui.Textf("%.1f pt", trailWidthSig).Style(s.Width(54), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-												})
-
-												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-													ui.Text("轨迹颜色").Style(s.Width(100), s.NoShrink(true), s.FontSize(13))
-													ui.Row().Style(s.Gap(8)).Children(func() {
-														for _, hex := range presetTrailColors {
-															cHex := hex
-															ui.Box().Style(
-																s.Width(20),
-																s.Height(20),
-																s.Radius(10),
-																s.Background(s.Hex(cHex)),
-																s.BorderWidth(2),
-																s.BorderColor(s.Palette.Border),
-																s.Cursor(s.CursorPointer),
-																s.When(func() bool { return strings.EqualFold(trailColorSig.Get(), cHex) },
-																	s.BorderColor(s.Palette.Text),
-																),
-															).OnClick(func() {
-																trailColorSig.Set(cHex)
-															})
-														}
-													})
-												})
-											})
+						// Compact Appearance & Trigger card synced with live canvas above
+						ui.Column().Style(
+							s.Width(s.Fill),
+							s.NoShrink(true),
+							s.Background(s.Palette.Surface),
+							s.BorderWidth(1),
+							s.BorderColor(s.Palette.Border),
+							s.Radius(10),
+							s.Padding(10, 14),
+							s.Gap(8),
+						).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(18)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+										ui.Switch(showTrailSig, "").Label("显示轨迹线")
+										ui.Text("显示轨迹线").Style(s.FontSize(12.5))
+									})
+									ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+										ui.Switch(showHUDSig, "").Label("屏幕底部提示")
+										ui.Text("屏幕底部提示").Style(s.FontSize(12.5))
+									})
+								})
+								ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+									ui.Text("轨迹颜色").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+									for _, hex := range presetTrailColors {
+										cHex := hex
+										ui.Box().Style(
+											s.Width(18),
+											s.Height(18),
+											s.Radius(9),
+											s.Background(s.Hex(cHex)),
+											s.BorderWidth(2),
+											s.BorderColor(s.Palette.Border),
+											s.Cursor(s.CursorPointer),
+											s.When(func() bool { return strings.EqualFold(trailColorSig.Get(), cHex) },
+												s.BorderColor(s.Palette.Text),
+											),
+										).OnClick(func() {
+											trailColorSig.Set(cHex)
+											padEl.Repaint()
 										})
+									}
+								})
+							})
+
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(14)).Children(func() {
+								ui.Row().Style(s.Width(0), s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Text("粗细").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+									ui.Slider(trailWidthSig, 2, 8).Label("轨迹线粗细").Style(s.Grow(1))
+									ui.Textf("%.1f pt", trailWidthSig).Style(s.Width(42), s.NoShrink(true), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+								})
+								ui.Row().Style(s.Width(0), s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Text("阈值").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+									ui.Slider(thresholdSig, 6, 36).Label("触发距离阈值").Style(s.Grow(1))
+									ui.Textf("%.0f pt", thresholdSig).Style(s.Width(38), s.NoShrink(true), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+								})
+								ui.Row().Style(s.Width(0), s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Text("静止取消").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+									ui.Slider(idleCancelMsSig, 0, 2500).Label("静止自动取消").Style(s.Grow(1))
+									ui.Text(func() string {
+										ms := int(math.Round(idleCancelMsSig.Get()))
+										if ms < 300 {
+											return "关闭"
+										}
+										return fmt.Sprintf("%.1f s", float64(ms)/1000.0)
+									}).Style(s.Width(38), s.NoShrink(true), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+								})
+							})
+						})
+						})
 									},
-									// Sub-tab 2: App Exclusions
+									// Sub-tab 1: App Exclusions
 									func() {
 										ui.Row().Style(
 											s.Width(s.Fill),

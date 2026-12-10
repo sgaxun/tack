@@ -716,6 +716,7 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 		SwitcherHotkeyCtrl:  hotkeyCtrl,
 		SwitcherHotkeyShift: hotkeyShift,
 		PinnedApps:          pinned,
+		RunningAppOrder:     append([]string(nil), cfg.RunningAppOrder...),
 	}
 }
 
@@ -1032,6 +1033,9 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 	case "switcher_pin_toggle", "switcher_pin_left", "switcher_pin_right", "switcher_pin_move":
 		a.updatePinnedApp(ev.Kind, ev.BundleID, ev.Extra)
 
+	case "switcher_running_order":
+		a.updateRunningAppOrder(ev.Extra)
+
 	case "switcher_open_settings":
 		mygo.RunOnMain(a.openSettings)
 
@@ -1231,6 +1235,27 @@ func (a *app) updatePinnedApp(kind, bundleID, name string) {
 	}
 
 	cfg.PinnedApps = pinned
+	a.applyGestureConfig(cfg)
+}
+
+func (a *app) updateRunningAppOrder(csv string) {
+	seen := make(map[string]struct{})
+	var order []string
+	for _, part := range strings.Split(csv, ",") {
+		id := strings.TrimSpace(part)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		order = append(order, id)
+	}
+	a.mu.Lock()
+	cfg := a.cfg.Gesture
+	cfg.RunningAppOrder = order
+	a.mu.Unlock()
 	a.applyGestureConfig(cfg)
 }
 

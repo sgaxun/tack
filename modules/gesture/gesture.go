@@ -30,6 +30,7 @@ type NativeConfig struct {
 	SwitcherHotkeyCtrl  bool
 	SwitcherHotkeyShift bool
 	PinnedApps          []AppInfo
+	RunningAppOrder     []string
 }
 
 // Event represents a pointer gesture event emitted from the native event tap.

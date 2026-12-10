@@ -149,7 +149,8 @@ type Config struct {
 	ScrollSpeed      float64       `json:"scrollSpeed,omitempty"`
 	SwitcherShortcut string        `json:"switcherShortcut,omitempty"`
 	Excluded         []ExcludedApp `json:"excluded"`
-	PinnedApps     []PinnedApp   `json:"pinnedApps,omitempty"`
+	PinnedApps      []PinnedApp   `json:"pinnedApps,omitempty"`
+	RunningAppOrder []string      `json:"runningAppOrder,omitempty"`
 }
 
 // DefaultConfig returns the default gesture configuration.
