@@ -808,6 +808,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			ScrollSpeed:      scrollSpeedOptions[scrollSpeedIdxSig.Peek()],
 			SwitcherShortcut: switcherShortcutSig.Peek(),
 			PinnedApps:       clonePinned(pinnedAppsSig.Peek()),
+			RunningAppOrder:  append([]string(nil), a.state().cfg.Gesture.RunningAppOrder...),
 		}
 		gesture.NormalizeConfig(&next)
 		a.applyGestureConfigWithSource(next, true)
