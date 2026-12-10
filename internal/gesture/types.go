@@ -145,9 +145,10 @@ type Config struct {
 	Rules          []Rule        `json:"rules"`
 	ButtonsEnabled bool          `json:"buttonsEnabled"`
 	Buttons        []ButtonRule  `json:"buttons,omitempty"`
-	ReverseScroll  bool          `json:"reverseScroll,omitempty"`
-	ScrollSpeed    float64       `json:"scrollSpeed,omitempty"`
-	Excluded       []ExcludedApp `json:"excluded"`
+	ReverseScroll    bool          `json:"reverseScroll,omitempty"`
+	ScrollSpeed      float64       `json:"scrollSpeed,omitempty"`
+	SwitcherShortcut string        `json:"switcherShortcut,omitempty"`
+	Excluded         []ExcludedApp `json:"excluded"`
 	PinnedApps     []PinnedApp   `json:"pinnedApps,omitempty"`
 }
 

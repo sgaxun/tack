@@ -174,8 +174,8 @@ func TestNativeButtonConfigAndSummary(t *testing.T) {
 }
 
 func TestAppVersionParsing(t *testing.T) {
-	if appVersion != "0.2.0" {
-		t.Errorf("appVersion = %q, want %q", appVersion, "0.2.0")
+	if want := parseAppVersion(mygoManifest); appVersion == "" || appVersion != want {
+		t.Errorf("appVersion = %q, want %q", appVersion, want)
 	}
 	cases := []struct {
 		name string

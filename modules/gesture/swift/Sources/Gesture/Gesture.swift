@@ -44,6 +44,11 @@ final class MacGestureService: Service, @unchecked Sendable {
         divertLogiModeShift: false,
         reverseScroll: false,
         scrollSpeed: 1.0,
+        switcherHotkeyKey: "",
+        switcherHotkeyCmd: false,
+        switcherHotkeyOpt: false,
+        switcherHotkeyCtrl: false,
+        switcherHotkeyShift: false,
         pinnedApps: []
     )
     private var onEvent: (@Sendable (Event) -> Void)?
@@ -142,6 +147,20 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     func requestInputMonitoring() -> Bool {
         IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+    }
+
+    func isScreenRecordingTrusted() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    func openScreenRecordingSettings() throws {
+        _ = CGRequestScreenCaptureAccess()
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") else {
+            throw GestureServiceError.failedToOpenSettings
+        }
+        if !NSWorkspace.shared.open(url) {
+            throw GestureServiceError.failedToOpenSettings
+        }
     }
 
     func openInputMonitoringSettings() throws {
@@ -698,6 +717,27 @@ final class MacGestureService: Service, @unchecked Sendable {
         lock.unlock()
 
         let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+
+        if type == .keyDown && !tracking && !cfg.switcherHotkeyKey.isEmpty {
+            let isSelfFront = (Bundle.main.bundleIdentifier != nil && frontBundleID == Bundle.main.bundleIdentifier)
+            if !isSelfFront || switcher.isVisible {
+                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+                   let wantCode = Self.virtualKeyCode(for: cfg.switcherHotkeyKey),
+                   CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
+                    let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
+                    var wantFlags: CGEventFlags = []
+                    if cfg.switcherHotkeyCmd { wantFlags.insert(.maskCommand) }
+                    if cfg.switcherHotkeyOpt { wantFlags.insert(.maskAlternate) }
+                    if cfg.switcherHotkeyCtrl { wantFlags.insert(.maskControl) }
+                    if cfg.switcherHotkeyShift { wantFlags.insert(.maskShift) }
+                    if masked == wantFlags {
+                        callback?(Event(kind: "switcher_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
+                        return nil
+                    }
+                }
+            }
+        }
+
         let isOtherMouse = (type == .otherMouseDown || type == .otherMouseUp)
         if !tracking && type != .scrollWheel {
             if isOtherMouse {

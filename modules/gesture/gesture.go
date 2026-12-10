@@ -24,6 +24,11 @@ type NativeConfig struct {
 	DivertLogiModeShift bool
 	ReverseScroll       bool
 	ScrollSpeed         float64
+	SwitcherHotkeyKey   string
+	SwitcherHotkeyCmd   bool
+	SwitcherHotkeyOpt   bool
+	SwitcherHotkeyCtrl  bool
+	SwitcherHotkeyShift bool
 	PinnedApps          []AppInfo
 }
 
@@ -49,6 +54,8 @@ type Service interface {
 	IsInputMonitoringTrusted() bool
 	RequestInputMonitoring() bool
 	OpenInputMonitoringSettings() error
+	IsScreenRecordingTrusted() bool
+	OpenScreenRecordingSettings() error
 	LogiDeviceStatus() string
 	ReconnectLogiDevices()
 	FrontmostApp() AppInfo

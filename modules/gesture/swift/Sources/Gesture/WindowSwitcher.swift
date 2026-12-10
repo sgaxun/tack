@@ -24,6 +24,10 @@ final class WindowSwitcherController: @unchecked Sendable {
         let shortcutIndex: Int?
     }
 
+    private struct SendableWindowBox: @unchecked Sendable {
+        let windows: [WindowEntry]
+    }
+
     @MainActor private var panel: NSPanel?
     @MainActor private var subPanel: NSPanel?
     @MainActor private var pinnedApps: [AppInfo] = []
@@ -50,6 +54,13 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor private var pinnedGridStartY: CGFloat = 20
     @MainActor private var draggingOriginalIndex: Int?
     @MainActor private var draggingTargetIndex: Int?
+
+    @MainActor private var iconCache: [String: NSImage] = [:]
+    @MainActor private var windowCacheByPID: [pid_t: [WindowEntry]] = [:]
+    @MainActor private var cardViewsByBundle: [String: SwitcherCardView] = [:]
+    @MainActor private var orderedCardViews: [SwitcherCardView] = []
+    @MainActor private var activeGridColumns: Int = 5
+    @MainActor private var axRefreshGen: UInt64 = 0
 
     private let cardWidth: CGFloat = 172
     private let cardHeight: CGFloat = 58
@@ -93,6 +104,16 @@ final class WindowSwitcherController: @unchecked Sendable {
         pinnedCardViews = []
         draggingOriginalIndex = nil
         draggingTargetIndex = nil
+        axRefreshGen &+= 1
+        cardViewsByBundle = [:]
+        orderedCardViews = []
+    }
+
+    var isVisible: Bool {
+        frameLock.lock()
+        let v = (visibleFrameCocoa != nil)
+        frameLock.unlock()
+        return v
     }
 
     func containsCGPoint(_ cgPoint: CGPoint) -> Bool {
@@ -183,7 +204,11 @@ final class WindowSwitcherController: @unchecked Sendable {
         pinnedCardViews = []
         draggingOriginalIndex = nil
         draggingTargetIndex = nil
-        let entries = collectEntries()
+        axRefreshGen &+= 1
+        let refreshGen = axRefreshGen
+        cardViewsByBundle = [:]
+        orderedCardViews = []
+        let (entries, externalTargets) = collectFastEntries()
         currentEntries = entries
 
         let pinned = entries.filter { $0.isPinned }
@@ -193,6 +218,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         let screen = NSScreen.screens.first { NSPointInRect(mouseLoc, $0.frame) } ?? NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let cols = visible.width >= 980 ? 5 : 4
+        activeGridColumns = cols
 
         let gridWidth = CGFloat(cols) * cardWidth + CGFloat(cols - 1) * cardGap
         let totalWidth = gridWidth + outerPad * 2
@@ -257,7 +283,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         titleLabel.frame = NSRect(x: outerPad, y: headerY, width: 200, height: 20)
         root.addSubview(titleLabel)
 
-        let hintLabel = NSTextField(labelWithString: "悬停多窗口选窗口 · 拖动固定卡片排序 · 1–9 直达 · Esc 关闭")
+        let hintLabel = NSTextField(labelWithString: "悬停多窗口 · 拖动排序 · 方向键/1–9 选择 · Esc 关闭")
         hintLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         hintLabel.textColor = NSColor(white: 1.0, alpha: 0.55)
         hintLabel.alignment = .right
@@ -316,6 +342,8 @@ final class WindowSwitcherController: @unchecked Sendable {
         scroll.documentView = docView
         root.addSubview(scroll)
         panel.contentView = effect
+
+        refreshWindowsAsync(targets: externalTargets, expectedGen: refreshGen)
     }
 
     private func sectionLabel(_ text: String, frame: NSRect) -> NSTextField {
@@ -343,18 +371,25 @@ final class WindowSwitcherController: @unchecked Sendable {
                     self.selectedCardView?.setHovered(false)
                     cardView.setHovered(true)
                     self.selectedCardView = cardView
-                    if entry.windows.count >= 2 {
-                        self.showSubPanel(for: entry, anchorCard: cardView)
+                    let liveEntry = cardView.entry
+                    if liveEntry.windows.count >= 2 {
+                        self.showSubPanel(for: liveEntry, anchorCard: cardView)
                     } else {
                         self.hideSubPanelImmediately()
                     }
                 },
-                onHoverExit: { [weak self] in
+                onHoverExit: { [weak self] cardView in
                     guard let self, self.draggingOriginalIndex == nil else { return }
+                    if self.hoveredBundleID != cardView.bundleID {
+                        cardView.setHovered(false)
+                        if self.selectedCardView === cardView {
+                            self.selectedCardView = nil
+                        }
+                    }
                     self.scheduleSubPanelHide()
                 },
-                onActivate: { [weak self] in
-                    self?.activateApp(entry)
+                onActivate: { [weak self] cardView in
+                    self?.activateApp(cardView.entry)
                 },
                 onPinAction: { [weak self] kind in
                     self?.onPinAction?(kind, entry.bundleID, entry.name)
@@ -449,6 +484,8 @@ final class WindowSwitcherController: @unchecked Sendable {
             if entry.isPinned {
                 pinnedCardViews.append(card)
             }
+            orderedCardViews.append(card)
+            cardViewsByBundle[entry.bundleID] = card
             container.addSubview(card)
         }
         let rows = (entries.count + columns - 1) / columns
@@ -471,12 +508,28 @@ final class WindowSwitcherController: @unchecked Sendable {
     private func hideSubPanelImmediately() {
         subPanelHideWork?.cancel()
         subPanelHideWork = nil
+        let wasVisible = (hoveredBundleID != nil)
         hoveredBundleID = nil
         subPanelGen &+= 1
         frameLock.lock()
         visibleSubFrameCocoa = nil
         frameLock.unlock()
         subPanel?.orderOut(nil)
+        if wasVisible, let sel = selectedCardView {
+            let mouseLoc = NSEvent.mouseLocation
+            let insideSel: Bool
+            if let panel {
+                let ptInWin = panel.convertPoint(fromScreen: mouseLoc)
+                let ptInSel = sel.convert(ptInWin, from: nil)
+                insideSel = sel.bounds.contains(ptInSel)
+            } else {
+                insideSel = false
+            }
+            if !insideSel {
+                sel.setHovered(false)
+                selectedCardView = nil
+            }
+        }
     }
 
     @MainActor
@@ -747,16 +800,19 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
-    private func collectEntries() -> [AppEntry] {
+    private func collectFastEntries() -> ([AppEntry], [(bundleID: String, pid: pid_t, cgList: [CGWinInfo])]) {
         let selfID = Bundle.main.bundleIdentifier
         var runningByBundle: [String: NSRunningApplication] = [:]
+        var activePIDs = Set<pid_t>()
         for app in NSWorkspace.shared.runningApplications {
             guard app.activationPolicy == .regular else { continue }
+            activePIDs.insert(app.processIdentifier)
             guard let bid = app.bundleIdentifier, !bid.isEmpty, bid != selfID else { continue }
             if runningByBundle[bid] == nil {
                 runningByBundle[bid] = app
             }
         }
+        windowCacheByPID = windowCacheByPID.filter { activePIDs.contains($0.key) }
 
         let selfWins = Self.selfWindowEntries()
         if let selfID, !selfID.isEmpty, !selfWins.isEmpty {
@@ -765,19 +821,42 @@ final class WindowSwitcherController: @unchecked Sendable {
 
         let cgWindowsByPID = Self.collectCGWindowsByPID()
         var result: [AppEntry] = []
+        var externalTargets: [(bundleID: String, pid: pid_t, cgList: [CGWinInfo])] = []
         var pinnedSet = Set<String>()
+
+        func initialExternalWindows(pid: pid_t, cgList: [CGWinInfo]) -> [WindowEntry] {
+            if let cached = windowCacheByPID[pid] {
+                return cached
+            }
+            return cgList.enumerated().map { idx, cg in
+                let title = cg.name.isEmpty ? "窗口 \(idx + 1)" : cg.name
+                return WindowEntry(
+                    title: title,
+                    axElement: nil,
+                    nsWindow: nil,
+                    minimized: false,
+                    frame: cg.frame,
+                    cgWindowID: cg.id
+                )
+            }
+        }
 
         for (idx, p) in pinnedApps.enumerated() {
             guard !p.bundleID.isEmpty, pinnedSet.insert(p.bundleID).inserted else { continue }
             let isSelf = (p.bundleID == selfID)
             let runApp = isSelf ? NSRunningApplication.current : runningByBundle[p.bundleID]
             let name = runApp?.localizedName ?? (p.name.isEmpty ? p.bundleID : p.name)
-            let icon = Self.iconForApp(bundleID: p.bundleID, runningApp: runApp)
+            let icon = iconForApp(bundleID: p.bundleID, runningApp: runApp)
             let windows: [WindowEntry]
             if isSelf {
                 windows = selfWins
+            } else if let runApp {
+                let pid = runApp.processIdentifier
+                let cgList = cgWindowsByPID[pid] ?? []
+                windows = initialExternalWindows(pid: pid, cgList: cgList)
+                externalTargets.append((bundleID: p.bundleID, pid: pid, cgList: cgList))
             } else {
-                windows = runApp.map { Self.axWindows(for: $0.processIdentifier, cgList: cgWindowsByPID[$0.processIdentifier] ?? []) } ?? []
+                windows = []
             }
             result.append(AppEntry(
                 bundleID: p.bundleID,
@@ -804,12 +883,15 @@ final class WindowSwitcherController: @unchecked Sendable {
         let assignNumbersToOthers = result.isEmpty
         for (idx, (bid, runApp)) in others.enumerated() {
             let name = runApp.localizedName ?? bid
-            let icon = Self.iconForApp(bundleID: bid, runningApp: runApp)
+            let icon = iconForApp(bundleID: bid, runningApp: runApp)
             let windows: [WindowEntry]
             if bid == selfID {
                 windows = selfWins
             } else {
-                windows = Self.axWindows(for: runApp.processIdentifier, cgList: cgWindowsByPID[runApp.processIdentifier] ?? [])
+                let pid = runApp.processIdentifier
+                let cgList = cgWindowsByPID[pid] ?? []
+                windows = initialExternalWindows(pid: pid, cgList: cgList)
+                externalTargets.append((bundleID: bid, pid: pid, cgList: cgList))
             }
             result.append(AppEntry(
                 bundleID: bid,
@@ -823,10 +905,47 @@ final class WindowSwitcherController: @unchecked Sendable {
             ))
         }
 
-        return result
+        return (result, externalTargets)
     }
 
-    private struct CGWinInfo {
+    @MainActor
+    private func refreshWindowsAsync(targets: [(bundleID: String, pid: pid_t, cgList: [CGWinInfo])], expectedGen: UInt64) {
+        guard !targets.isEmpty else { return }
+        let primaryW = NSScreen.screens.first?.frame.width ?? 1440
+        Task.detached(priority: .userInitiated) { [weak self] in
+            await withTaskGroup(of: (String, pid_t, SendableWindowBox).self) { group in
+                for t in targets {
+                    group.addTask {
+                        let wins = Self.axWindows(for: t.pid, cgList: t.cgList, primaryWidth: primaryW)
+                        return (t.bundleID, t.pid, SendableWindowBox(windows: wins))
+                    }
+                }
+                for await (bid, pid, box) in group {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.axRefreshGen == expectedGen, self.panel?.isVisible == true else { return }
+                        self.windowCacheByPID[pid] = box.windows
+                        if let idx = self.currentEntries.firstIndex(where: { $0.bundleID == bid }) {
+                            let old = self.currentEntries[idx]
+                            let updated = AppEntry(
+                                bundleID: old.bundleID,
+                                name: old.name,
+                                icon: old.icon,
+                                isPinned: old.isPinned,
+                                isRunning: old.isRunning,
+                                runningApp: old.runningApp,
+                                windows: box.windows,
+                                shortcutIndex: old.shortcutIndex
+                            )
+                            self.currentEntries[idx] = updated
+                            self.cardViewsByBundle[bid]?.updateEntry(updated)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private struct CGWinInfo: Sendable {
         let id: CGWindowID
         let frame: CGRect
         let name: String
@@ -849,21 +968,27 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
-    private static func iconForApp(bundleID: String, runningApp: NSRunningApplication?) -> NSImage {
+    private func iconForApp(bundleID: String, runningApp: NSRunningApplication?) -> NSImage {
+        if let cached = iconCache[bundleID] {
+            return cached
+        }
+        let resolved: NSImage
         if bundleID == Bundle.main.bundleIdentifier, let appIcon = NSApp.applicationIconImage {
-            return appIcon
+            resolved = appIcon
+        } else if let icon = runningApp?.icon {
+            resolved = icon
+        } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            resolved = NSWorkspace.shared.icon(forFile: url.path)
+        } else {
+            resolved = NSWorkspace.shared.icon(for: .applicationBundle)
         }
-        if let icon = runningApp?.icon {
-            return icon
-        }
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            return NSWorkspace.shared.icon(forFile: url.path)
-        }
-        return NSWorkspace.shared.icon(for: .applicationBundle)
+        iconCache[bundleID] = resolved
+        return resolved
     }
 
-    private static func axWindows(for pid: pid_t, cgList: [CGWinInfo]) -> [WindowEntry] {
+    private static func axWindows(for pid: pid_t, cgList: [CGWinInfo], primaryWidth: CGFloat) -> [WindowEntry] {
         let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.08)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value) == .success,
               let list = value as? [AXUIElement] else {
@@ -873,9 +998,10 @@ final class WindowSwitcherController: @unchecked Sendable {
         var usedCGIDs = Set<CGWindowID>()
         var out: [WindowEntry] = []
         var untitledIdx = 0
-        let primaryW = NSScreen.screens.first?.frame.width ?? 1440
+        let primaryW = primaryWidth
 
         for win in list {
+            AXUIElementSetMessagingTimeout(win, 0.05)
             var roleVal: CFTypeRef?
             if AXUIElementCopyAttributeValue(win, kAXRoleAttribute as CFString, &roleVal) == .success,
                let role = roleVal as? String, role != (kAXWindowRole as String) {
@@ -1072,9 +1198,50 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor
     private func handleKeyEvent(_ ev: NSEvent) -> Bool {
         guard let panel, panel.isVisible else { return false }
-        if ev.keyCode == 53 { // Esc
+        switch ev.keyCode {
+        case 53: // Esc
             hide()
             return true
+        case 36, 76: // Return / Keypad Enter
+            if let entry = selectedCardView?.entry ?? currentEntries.first {
+                activateApp(entry)
+                return true
+            }
+            return false
+        case 48: // Tab
+            guard !orderedCardViews.isEmpty else { return false }
+            let backward = ev.modifierFlags.contains(.shift)
+            let cur = selectedCardView.flatMap { sel in orderedCardViews.firstIndex(where: { $0 === sel }) }
+            let next: Int
+            if let cur {
+                next = (cur + (backward ? -1 : 1) + orderedCardViews.count) % orderedCardViews.count
+            } else {
+                next = backward ? orderedCardViews.count - 1 : 0
+            }
+            selectCardByKeyboard(at: next)
+            return true
+        case 123, 124, 125, 126: // Left, Right, Down, Up
+            guard !orderedCardViews.isEmpty else { return false }
+            let cur = selectedCardView.flatMap { sel in orderedCardViews.firstIndex(where: { $0 === sel }) }
+            let next: Int
+            if let cur {
+                switch ev.keyCode {
+                case 123: // Left
+                    next = max(0, cur - 1)
+                case 124: // Right
+                    next = min(orderedCardViews.count - 1, cur + 1)
+                case 125: // Down
+                    next = min(orderedCardViews.count - 1, cur + activeGridColumns)
+                default: // 126 Up
+                    next = max(0, cur - activeGridColumns)
+                }
+            } else {
+                next = 0
+            }
+            selectCardByKeyboard(at: next)
+            return true
+        default:
+            break
         }
         if let chars = ev.charactersIgnoringModifiers, chars.count == 1,
            let num = Int(chars), num >= 1 && num <= 9 {
@@ -1084,6 +1251,19 @@ final class WindowSwitcherController: @unchecked Sendable {
             }
         }
         return false
+    }
+
+    @MainActor
+    private func selectCardByKeyboard(at index: Int) {
+        guard index >= 0 && index < orderedCardViews.count else { return }
+        let card = orderedCardViews[index]
+        subPanelHideWork?.cancel()
+        subPanelHideWork = nil
+        selectedCardView?.setHovered(false)
+        card.setHovered(true)
+        selectedCardView = card
+        card.scrollToVisible(card.bounds)
+        hideSubPanelImmediately()
     }
 
     private final class FlippedView: NSView {
@@ -1114,10 +1294,10 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     private final class SwitcherCardView: NSView {
-        private let entry: AppEntry
+        private(set) var entry: AppEntry
         private let onHover: (SwitcherCardView) -> Void
-        private let onHoverExit: () -> Void
-        private let onActivate: () -> Void
+        private let onHoverExit: (SwitcherCardView) -> Void
+        private let onActivate: (SwitcherCardView) -> Void
         private let onPinAction: (String) -> Void
         private let onHideApp: () -> Void
         private let onQuitApp: () -> Void
@@ -1128,8 +1308,10 @@ final class WindowSwitcherController: @unchecked Sendable {
         var bundleID: String { entry.bundleID }
 
         private var trackingArea: NSTrackingArea?
+        private weak var subLabel: NSTextField?
         private weak var staticBadge: NSView?
         private weak var hoverControls: NSView?
+        private var isCardHovered = false
         private var dragStartPointInSuper: NSPoint?
         private var dragStartOrigin: NSPoint = .zero
         private var isDragging = false
@@ -1138,8 +1320,8 @@ final class WindowSwitcherController: @unchecked Sendable {
             frame: NSRect,
             entry: AppEntry,
             onHover: @escaping (SwitcherCardView) -> Void,
-            onHoverExit: @escaping () -> Void,
-            onActivate: @escaping () -> Void,
+            onHoverExit: @escaping (SwitcherCardView) -> Void,
+            onActivate: @escaping (SwitcherCardView) -> Void,
             onPinAction: @escaping (String) -> Void,
             onHideApp: @escaping () -> Void,
             onQuitApp: @escaping () -> Void,
@@ -1179,40 +1361,15 @@ final class WindowSwitcherController: @unchecked Sendable {
             nameLabel.frame = NSRect(x: titleX, y: frame.height - 25, width: titleW, height: 17)
             addSubview(nameLabel)
 
-            let subtitleText: String
-            if !entry.isRunning {
-                subtitleText = "未运行 · 点击启动"
-            } else if let firstWin = entry.windows.first {
-                subtitleText = firstWin.title
-            } else if entry.bundleID == Bundle.main.bundleIdentifier {
-                subtitleText = "点击打开设置"
-            } else {
-                subtitleText = "运行中"
-            }
-            let subLabel = NSTextField(labelWithString: subtitleText)
+            let subLabel = NSTextField(labelWithString: Self.subtitleText(for: entry))
             subLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
             subLabel.textColor = NSColor(white: 1.0, alpha: entry.isRunning ? 0.62 : 0.42)
             subLabel.lineBreakMode = .byTruncatingTail
             subLabel.frame = NSRect(x: titleX, y: 10, width: frame.width - titleX - 10, height: 14)
             addSubview(subLabel)
+            self.subLabel = subLabel
 
-            if entry.windows.count >= 2 {
-                let badge = NSTextField(labelWithString: "\(entry.windows.count)")
-                badge.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .bold)
-                badge.textColor = .white
-                badge.alignment = .center
-                badge.wantsLayer = true
-                badge.layer?.cornerRadius = 7
-                badge.layer?.backgroundColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.85).cgColor
-                badge.frame = NSRect(x: frame.width - 26, y: frame.height - 22, width: 18, height: 14)
-                addSubview(badge)
-                staticBadge = badge
-            } else if let num = entry.shortcutIndex {
-                let badge = NSTextField(labelWithString: "\(num)")
-                badge.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-                badge.textColor = NSColor(white: 1.0, alpha: 0.55)
-                badge.alignment = .right
-                badge.frame = NSRect(x: frame.width - 24, y: frame.height - 22, width: 16, height: 14)
+            if let badge = Self.makeStaticBadge(for: entry, cardWidth: frame.width, cardHeight: frame.height) {
                 addSubview(badge)
                 staticBadge = badge
             }
@@ -1225,8 +1382,6 @@ final class WindowSwitcherController: @unchecked Sendable {
             var buttons: [NSButton] = []
 
             if entry.isPinned {
-                buttons.append(makeMiniButton(title: "‹", frame: NSRect(x: 0, y: 0, width: 16, height: 17), toolTip: "左移一位", action: #selector(doMoveLeft)))
-                buttons.append(makeMiniButton(title: "›", frame: NSRect(x: 0, y: 0, width: 16, height: 17), toolTip: "右移一位", action: #selector(doMoveRight)))
                 buttons.append(makeMiniButton(title: "解", symbolName: "pin.slash", frame: NSRect(x: 0, y: 0, width: 18, height: 17), toolTip: "取消固定", action: #selector(doTogglePin)))
             } else {
                 buttons.append(makeMiniButton(title: "固", symbolName: "pin", frame: NSRect(x: 0, y: 0, width: 18, height: 17), toolTip: "固定到顶部", action: #selector(doTogglePin)))
@@ -1285,7 +1440,54 @@ final class WindowSwitcherController: @unchecked Sendable {
 
         required init?(coder: NSCoder) { nil }
 
+        private static func subtitleText(for entry: AppEntry) -> String {
+            if !entry.isRunning {
+                return "未运行 · 点击启动"
+            } else if let firstWin = entry.windows.first {
+                return firstWin.title
+            } else if entry.bundleID == Bundle.main.bundleIdentifier {
+                return "点击打开设置"
+            } else {
+                return "运行中"
+            }
+        }
+
+        private static func makeStaticBadge(for entry: AppEntry, cardWidth: CGFloat, cardHeight: CGFloat) -> NSView? {
+            if entry.windows.count >= 2 {
+                let badge = NSTextField(labelWithString: "\(entry.windows.count)")
+                badge.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .bold)
+                badge.textColor = .white
+                badge.alignment = .center
+                badge.wantsLayer = true
+                badge.layer?.cornerRadius = 7
+                badge.layer?.backgroundColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.85).cgColor
+                badge.frame = NSRect(x: cardWidth - 26, y: cardHeight - 22, width: 18, height: 14)
+                return badge
+            } else if let num = entry.shortcutIndex {
+                let badge = NSTextField(labelWithString: "\(num)")
+                badge.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+                badge.textColor = NSColor(white: 1.0, alpha: 0.55)
+                badge.alignment = .right
+                badge.frame = NSRect(x: cardWidth - 24, y: cardHeight - 22, width: 16, height: 14)
+                return badge
+            }
+            return nil
+        }
+
+        func updateEntry(_ newEntry: AppEntry) {
+            self.entry = newEntry
+            subLabel?.stringValue = Self.subtitleText(for: newEntry)
+            staticBadge?.removeFromSuperview()
+            staticBadge = nil
+            if let badge = Self.makeStaticBadge(for: newEntry, cardWidth: bounds.width, cardHeight: bounds.height) {
+                badge.isHidden = isCardHovered
+                addSubview(badge)
+                staticBadge = badge
+            }
+        }
+
         func setHovered(_ hovered: Bool) {
+            isCardHovered = hovered
             hoverControls?.isHidden = !hovered
             staticBadge?.isHidden = hovered
             if hovered {
@@ -1322,7 +1524,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         }
 
         override func mouseExited(with event: NSEvent) {
-            onHoverExit()
+            onHoverExit(self)
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -1368,7 +1570,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                     return
                 }
                 if bounds.contains(loc) {
-                    onActivate()
+                    onActivate(self)
                 }
             }
         }
@@ -1379,14 +1581,6 @@ final class WindowSwitcherController: @unchecked Sendable {
                 let unpin = NSMenuItem(title: "取消固定", action: #selector(doTogglePin), keyEquivalent: "")
                 unpin.target = self
                 menu.addItem(unpin)
-
-                let moveLeft = NSMenuItem(title: "左移一位", action: #selector(doMoveLeft), keyEquivalent: "")
-                moveLeft.target = self
-                menu.addItem(moveLeft)
-
-                let moveRight = NSMenuItem(title: "右移一位", action: #selector(doMoveRight), keyEquivalent: "")
-                moveRight.target = self
-                menu.addItem(moveRight)
             } else {
                 let pin = NSMenuItem(title: "固定到顶部", action: #selector(doTogglePin), keyEquivalent: "")
                 pin.target = self
@@ -1410,8 +1604,6 @@ final class WindowSwitcherController: @unchecked Sendable {
         }
 
         @objc private func doTogglePin() { onPinAction("switcher_pin_toggle") }
-        @objc private func doMoveLeft() { onPinAction("switcher_pin_left") }
-        @objc private func doMoveRight() { onPinAction("switcher_pin_right") }
         @objc private func doHideApp() { onHideApp() }
         @objc private func doQuitApp() { onQuitApp() }
     }

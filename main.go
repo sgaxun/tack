@@ -76,6 +76,33 @@ func (c config) autoCheckUpdateEnabled() bool {
 	return *c.AutoCheckUpdate
 }
 
+func exportFullConfigJSON(c config) ([]byte, error) {
+	gesture.NormalizeConfig(&c.Gesture)
+	return json.MarshalIndent(c, "", "  ")
+}
+
+func importFullConfigJSON(data []byte, fallback config) (config, error) {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return config{}, err
+	}
+	if _, hasGesture := probe["gesture"]; hasGesture {
+		next := fallback
+		if err := json.Unmarshal(data, &next); err != nil {
+			return config{}, err
+		}
+		gesture.NormalizeConfig(&next.Gesture)
+		return next, nil
+	}
+	gcfg, err := gesture.ImportConfigJSON(data)
+	if err != nil {
+		return config{}, err
+	}
+	next := fallback
+	next.Gesture = gcfg
+	return next, nil
+}
+
 type updateState struct {
 	checking   bool
 	installing bool
@@ -116,6 +143,7 @@ type app struct {
 	settingsTabSig       *ui.Signal[int]
 	settingsSync         func(gesture.Config)
 	settingsUpdateSync   func(updateState)
+	settingsInputSync    func(locked bool, lockedID, current string, sources []tis.Source)
 
 	updateMu    sync.Mutex
 	updateState updateState
@@ -305,31 +333,24 @@ func (a *app) syncIcon() {
 // so that the menu keeps its state while it is open.
 func (a *app) buildMenu() {
 	st := a.state()
-	items := []*mygo.MenuItem{
-		{ID: "status", Label: "…", Disabled: true},
-		mygo.Separator(),
-		{ID: "lock", Label: "锁定输入法", Type: mygo.MenuItemCheckbox, Click: func(item *mygo.MenuItem, _ *mygo.Window) {
-			a.setLocked(item.Checked)
-		}},
-		mygo.Separator(),
-		{ID: "targets", Label: "锁定到", Disabled: true},
-	}
+	sourceSubmenu := make([]*mygo.MenuItem, 0, len(st.sources))
 	for _, s := range st.sources {
 		id := s.ID
-		items = append(items, &mygo.MenuItem{
+		sourceSubmenu = append(sourceSubmenu, &mygo.MenuItem{
 			ID:    "src:" + id,
 			Label: s.Name,
 			Type:  mygo.MenuItemRadio,
 			Click: func(*mygo.MenuItem, *mygo.Window) { a.setSource(id) },
 		})
 	}
-	items = append(items,
-		&mygo.MenuItem{
-			Label: "刷新输入法列表",
-			Click: func(*mygo.MenuItem, *mygo.Window) { mygo.RunOnMain(a.reload) },
-		},
+
+	items := []*mygo.MenuItem{
+		{ID: "lock", Label: "锁定输入法", Type: mygo.MenuItemCheckbox, Click: func(item *mygo.MenuItem, _ *mygo.Window) {
+			a.setLocked(item.Checked)
+		}},
+		{ID: "sources_menu", Label: "切换输入法", Submenu: sourceSubmenu},
 		mygo.Separator(),
-		&mygo.MenuItem{
+		{
 			ID:    "gesture_enabled",
 			Label: "启用右键手势",
 			Type:  mygo.MenuItemCheckbox,
@@ -337,7 +358,7 @@ func (a *app) buildMenu() {
 				a.setGestureEnabled(item.Checked)
 			},
 		},
-		&mygo.MenuItem{
+		{
 			ID:     "gesture_perm",
 			Label:  "⚠ 需要辅助功能权限（点击开启）",
 			Hidden: true,
@@ -348,7 +369,7 @@ func (a *app) buildMenu() {
 				}
 			},
 		},
-		&mygo.MenuItem{
+		{
 			ID:     "input_perm",
 			Label:  "⚠ 需要输入监控权限（罗技模式键，点击开启）",
 			Hidden: true,
@@ -359,37 +380,26 @@ func (a *app) buildMenu() {
 				}
 			},
 		},
-		&mygo.MenuItem{
-			ID:    "gesture_exclude_front",
-			Label: "在当前应用中禁用手势",
-			Type:  mygo.MenuItemCheckbox,
-			Click: func(item *mygo.MenuItem, _ *mygo.Window) {
-				a.toggleExcludeFrontApp(item.Checked)
-			},
-		},
 		mygo.Separator(),
-		&mygo.MenuItem{
+		{
 			ID:    "gesture_settings",
 			Label: "设置…",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				mygo.RunOnMain(a.openSettings)
 			},
 		},
-		&mygo.MenuItem{ID: "login", Label: "开机自动启动", Type: mygo.MenuItemCheckbox, Click: func(item *mygo.MenuItem, _ *mygo.Window) {
-			a.setLogin(item.Checked)
-		}},
-		&mygo.MenuItem{
+		{
 			ID:    "check_update",
 			Label: "检查更新…",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				mygo.RunOnMain(a.openSettingsForUpdate)
 			},
 		},
-		&mygo.MenuItem{Label: "关于 Tack", Click: func(*mygo.MenuItem, *mygo.Window) {
+		{Label: "关于 Tack", Click: func(*mygo.MenuItem, *mygo.Window) {
 			mygo.App.ShowAboutPanel(mygo.AboutPanelOptions{})
 		}},
-		&mygo.MenuItem{Role: mygo.RoleQuit},
-	)
+		{Role: mygo.RoleQuit},
+	}
 	a.menu = mygo.NewMenu(items)
 	if a.tray != nil {
 		a.tray.SetMenu(a.menu)
@@ -448,7 +458,6 @@ func (a *app) update() {
 	a.mu.Lock()
 	trusted := a.trusted
 	inputTrusted := a.inputTrusted
-	front := a.lastFrontApp
 	a.mu.Unlock()
 	a.updateMu.Lock()
 	updateVer := ""
@@ -458,10 +467,9 @@ func (a *app) update() {
 	a.updateMu.Unlock()
 	logiRule, logiOK := gesture.FindButtonRule(st.cfg.Gesture.Buttons, gesture.ButtonLogiModeShift)
 	needInputPerm := st.cfg.Gesture.ButtonsEnabled && logiOK && logiRule.Enabled && !inputTrusted
-	frontExcluded := isBundleExcluded(st.cfg.Gesture.Excluded, front.BundleID)
-	key := fmt.Sprintf("%v|%s|%s|%s|%v|%v|%v|%v|%s|%v|%s",
-		st.cfg.Locked, st.cfg.LockedID, st.current, st.err, a.loginNow(),
-		st.cfg.Gesture.Enabled, trusted, needInputPerm, front.BundleID, frontExcluded, updateVer)
+	key := fmt.Sprintf("%v|%s|%s|%s|%v|%v|%v|%s",
+		st.cfg.Locked, st.cfg.LockedID, st.current, st.err,
+		st.cfg.Gesture.Enabled, trusted, needInputPerm, updateVer)
 	if key == a.drawn && a.menu != nil {
 		return
 	}
@@ -477,17 +485,15 @@ func (a *app) update() {
 	if a.menu == nil {
 		return
 	}
-	status := "当前：" + currentName
+	lockLabel := "锁定输入法（当前：" + currentName + "）"
 	if st.cfg.Locked {
-		status = "已锁定：" + lockedName + "　当前：" + currentName
+		lockLabel = "锁定输入法：" + lockedName
 	}
 	if st.err != "" {
-		status += "（" + st.err + "）"
-	}
-	if it := a.menu.ItemByID("status"); it != nil {
-		it.SetLabel(status)
+		lockLabel += "（" + st.err + "）"
 	}
 	if it := a.menu.ItemByID("lock"); it != nil {
+		it.SetLabel(lockLabel)
 		it.SetChecked(st.cfg.Locked)
 	}
 	for _, s := range st.sources {
@@ -495,8 +501,18 @@ func (a *app) update() {
 			it.SetChecked(s.ID == st.cfg.LockedID)
 		}
 	}
-	if it := a.menu.ItemByID("login"); it != nil {
-		it.SetChecked(a.loginNow())
+	a.mu.Lock()
+	settingsWin := a.settingsWin
+	inputSync := a.settingsInputSync
+	a.mu.Unlock()
+	if settingsWin != nil && inputSync != nil {
+		locked := st.cfg.Locked
+		lockedID := st.cfg.LockedID
+		curID := st.current
+		srcs := append([]tis.Source(nil), st.sources...)
+		settingsWin.Update(func() {
+			inputSync(locked, lockedID, curID, srcs)
+		})
 	}
 	if it := a.menu.ItemByID("gesture_enabled"); it != nil {
 		it.SetChecked(st.cfg.Gesture.Enabled)
@@ -506,21 +522,6 @@ func (a *app) update() {
 	}
 	if it := a.menu.ItemByID("input_perm"); it != nil {
 		it.SetVisible(needInputPerm)
-	}
-	if it := a.menu.ItemByID("gesture_exclude_front"); it != nil {
-		if front.BundleID == "" {
-			it.SetLabel("在当前应用中禁用手势")
-			it.SetEnabled(false)
-			it.SetChecked(false)
-		} else {
-			name := front.Name
-			if name == "" {
-				name = front.BundleID
-			}
-			it.SetLabel("在「" + name + "」中禁用手势")
-			it.SetEnabled(true)
-			it.SetChecked(frontExcluded)
-		}
 	}
 	if it := a.menu.ItemByID("check_update"); it != nil {
 		if updateVer != "" {
@@ -662,6 +663,17 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 			})
 		}
 	}
+	var hotkeyKey string
+	var hotkeyCmd, hotkeyOpt, hotkeyCtrl, hotkeyShift bool
+	if sc := strings.TrimSpace(cfg.SwitcherShortcut); sc != "" {
+		if k, c, o, ct, sh, ok := gesture.ParseAccelerator(sc); ok {
+			hotkeyKey = k
+			hotkeyCmd = c
+			hotkeyOpt = o
+			hotkeyCtrl = ct
+			hotkeyShift = sh
+		}
+	}
 	return gesturemod.NativeConfig{
 		Threshold:           cfg.Threshold,
 		IdleCancelMs:        cfg.IdleCancelMs,
@@ -677,6 +689,11 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 		DivertLogiModeShift: logiOK && logiRule.Enabled,
 		ReverseScroll:       cfg.ReverseScroll,
 		ScrollSpeed:         cfg.ScrollSpeed,
+		SwitcherHotkeyKey:   hotkeyKey,
+		SwitcherHotkeyCmd:   hotkeyCmd,
+		SwitcherHotkeyOpt:   hotkeyOpt,
+		SwitcherHotkeyCtrl:  hotkeyCtrl,
+		SwitcherHotkeyShift: hotkeyShift,
 		PinnedApps:          pinned,
 	}
 }
@@ -703,7 +720,7 @@ func (a *app) initGesture() {
 	a.mu.Unlock()
 
 	svc.SetConfig(a.toNativeGestureConfig(cfg))
-	needTap := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0)
+	needTap := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != ""
 	if needTap && trusted {
 		if err := svc.Start(a.handleGestureEvent); err == nil {
 			a.mu.Lock()
@@ -719,7 +736,7 @@ func (a *app) syncGestureTap() {
 	a.mu.Lock()
 	svc := a.gestureSvc
 	cfg := a.cfg.Gesture
-	enabled := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0)
+	enabled := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != ""
 	trusted := a.trusted
 	running := a.tapRunning
 	a.mu.Unlock()
@@ -992,6 +1009,16 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 
 	case "switcher_open_settings":
 		mygo.RunOnMain(a.openSettings)
+
+	case "switcher_hotkey":
+		a.mu.Lock()
+		svc := a.gestureSvc
+		a.mu.Unlock()
+		if svc != nil {
+			go func() {
+				_ = svc.PerformSystemAction(gesture.SystemWindowSwitcher)
+			}()
+		}
 
 	case "cancel":
 		a.gestureMu.Lock()
