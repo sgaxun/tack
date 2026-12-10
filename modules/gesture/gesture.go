@@ -85,6 +85,16 @@ type Service interface {
 	ToggleControlCenter(trayX, trayY, trayW, trayH float64) error
 	UpdateControlCenter(state ControlCenterState) error
 	HideControlCenter() error
+
+	SetKeepAwake(active bool, mode string, durationMin int) error
+	GetKeepAwakeStatus() (KeepAwakeStatus, error)
+}
+
+type KeepAwakeStatus struct {
+	Active       bool
+	Mode         string
+	DurationMin  int
+	RemainingSec int
 }
 
 type BLEConfig struct {
@@ -143,7 +153,11 @@ type ControlCenterState struct {
 	InputSourceID     string
 	InputSources      []InputSourceInfo
 	GestureEnabled    bool
-	UpdateAvailable   bool
-	UpdateVersion     string
-	AppVersion        string
+	UpdateAvailable       bool
+	UpdateVersion         string
+	AppVersion            string
+	KeepAwakeActive       bool
+	KeepAwakeMode         string
+	KeepAwakeDurationMin  int
+	KeepAwakeRemainingSec int
 }

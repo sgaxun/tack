@@ -83,6 +83,7 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     private let switcher = WindowSwitcherController()
     private let bleController = BLEUnlockController()
+    private let keepAwakeController = KeepAwakeController()
     @MainActor
     private lazy var controlCenter = ControlCenterController()
 
@@ -93,6 +94,13 @@ final class MacGestureService: Service, @unchecked Sendable {
             let callback = self.auxEventHandler ?? self.onEvent
             self.lock.unlock()
             callback?(Event(kind: "ble_status_changed", x: 0, y: 0, bundleID: "", extra: ""))
+        }
+        keepAwakeController.onStatusChange = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let callback = self.auxEventHandler ?? self.onEvent
+            self.lock.unlock()
+            callback?(Event(kind: "keep_awake_changed", x: 0, y: 0, bundleID: "", extra: ""))
         }
         let selfID = Bundle.main.bundleIdentifier
         if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, frontID != selfID {
@@ -684,6 +692,14 @@ final class MacGestureService: Service, @unchecked Sendable {
         DispatchQueue.main.async { [weak self] in
             self?.controlCenter.hide()
         }
+    }
+
+    func setKeepAwake(active: Bool, mode: String, durationMin: Int) throws {
+        keepAwakeController.setKeepAwake(active: active, mode: mode, durationMin: durationMin)
+    }
+
+    func getKeepAwakeStatus() throws -> KeepAwakeStatus {
+        keepAwakeController.getStatus()
     }
 
     @MainActor

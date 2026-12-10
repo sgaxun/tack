@@ -22,7 +22,11 @@ final class ControlCenterController: NSObject {
         gestureEnabled: true,
         updateAvailable: false,
         updateVersion: "",
-        appVersion: ""
+        appVersion: "",
+        keepAwakeActive: false,
+        keepAwakeMode: "both",
+        keepAwakeDurationMin: 0,
+        keepAwakeRemainingSec: 0
     )
 
     var onAction: ((String, String) -> Void)?
@@ -35,6 +39,7 @@ final class ControlCenterController: NSObject {
     private var bleBadgeLabel: NSTextField?
     private var inputTile: TileButton?
     private var gestureTile: TileButton?
+    private var keepAwakeTile: TileButton?
     private var updateBadgeView: NSView?
     private var updateLabel: NSTextField?
 
@@ -251,6 +256,25 @@ final class ControlCenterController: NSObject {
         inputTileView.heightAnchor.constraint(equalToConstant: 58).isActive = true
         gestureTileView.heightAnchor.constraint(equalToConstant: 58).isActive = true
 
+        // 2.5 Keep Awake full-width tile
+        let keepAwakeTileView = TileButton(
+            title: "保持常亮",
+            subtitle: "已关闭 · 点击开启",
+            symbolName: "cup.and.saucer.fill",
+            hasDropdown: true,
+            activeColor: .systemOrange
+        )
+        keepAwakeTileView.onTap = { [weak self] in
+            self?.emit("cc_keep_awake_toggle")
+        }
+        keepAwakeTileView.onDropdownTap = { [weak self, weak keepAwakeTileView] in
+            guard let self, let anchor = keepAwakeTileView else { return }
+            self.showKeepAwakeMenu(anchor: anchor)
+        }
+        keepAwakeTile = keepAwakeTileView
+        keepAwakeTileView.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        keepAwakeTileView.heightAnchor.constraint(equalToConstant: 54).isActive = true
+
         // 3. Footer card
         let footerCard = makeCardView()
         let footerStack = NSStackView()
@@ -307,6 +331,7 @@ final class ControlCenterController: NSObject {
 
         root.addArrangedSubview(bleCard)
         root.addArrangedSubview(tilesRow)
+        root.addArrangedSubview(keepAwakeTileView)
         root.addArrangedSubview(footerCard)
 
         p.contentView = effect
@@ -357,6 +382,32 @@ final class ControlCenterController: NSObject {
         inputTile?.setActive(s.inputLocked, subtitle: s.inputSourceName.isEmpty ? (s.inputLocked ? "已锁定" : "未锁定") : s.inputSourceName)
         gestureTile?.setActive(s.gestureEnabled, subtitle: s.gestureEnabled ? "已开启" : "已关闭")
 
+        let modeText: String
+        switch s.keepAwakeMode {
+        case "system": modeText = "仅保持任务"
+        case "display": modeText = "仅保持屏幕"
+        default: modeText = "屏幕与任务"
+        }
+        if s.keepAwakeActive {
+            let durText: String
+            if s.keepAwakeDurationMin <= 0 {
+                durText = "不限时"
+            } else {
+                let rem = max(1, (s.keepAwakeRemainingSec + 59) / 60)
+                if rem >= 60 {
+                    let h = rem / 60
+                    let m = rem % 60
+                    durText = m > 0 ? "剩余 \(h)h \(m)m" : "剩余 \(h)h"
+                } else {
+                    durText = "剩余 \(rem)m"
+                }
+            }
+            keepAwakeTile?.setActive(true, subtitle: "\(modeText) · \(durText)")
+        } else {
+            let preset = s.keepAwakeDurationMin <= 0 ? "不限时" : "\(s.keepAwakeDurationMin / 60)h"
+            keepAwakeTile?.setActive(false, subtitle: "已关闭 · \(modeText) (\(preset))")
+        }
+
         if s.updateAvailable {
             updateLabel?.stringValue = s.updateVersion.isEmpty ? "发现新版本…" : "更新到 \(s.updateVersion)…"
             updateBadgeView?.isHidden = false
@@ -382,6 +433,60 @@ final class ControlCenterController: NSObject {
             }
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchor)
+    }
+
+    private func showKeepAwakeMenu(anchor: NSView) {
+        let menu = NSMenu()
+        let durations: [(String, Int)] = [
+            ("1 小时", 60),
+            ("2 小时", 120),
+            ("4 小时", 240),
+            ("8 小时", 480),
+            ("12 小时", 720),
+            ("不限时 (∞)", 0),
+        ]
+        for (title, mins) in durations {
+            let item = NSMenuItem(title: title, action: #selector(onKeepAwakeDurationPicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mins
+            item.state = currentState.keepAwakeDurationMin == mins ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let modes: [(String, String)] = [
+            ("屏幕与任务", "both"),
+            ("仅保持任务", "system"),
+            ("仅保持屏幕", "display"),
+        ]
+        let curMode = currentState.keepAwakeMode.isEmpty ? "both" : currentState.keepAwakeMode
+        for (title, m) in modes {
+            let item = NSMenuItem(title: title, action: #selector(onKeepAwakeModePicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = m
+            item.state = curMode == m ? .on : .off
+            menu.addItem(item)
+        }
+        if currentState.keepAwakeActive {
+            menu.addItem(.separator())
+            let stop = NSMenuItem(title: "停止常亮", action: #selector(onKeepAwakeStopClicked), keyEquivalent: "")
+            stop.target = self
+            menu.addItem(stop)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchor)
+    }
+
+    @objc private func onKeepAwakeDurationPicked(_ sender: NSMenuItem) {
+        guard let mins = sender.representedObject as? Int else { return }
+        emit("cc_keep_awake_duration", extra: "\(mins)")
+    }
+
+    @objc private func onKeepAwakeModePicked(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? String else { return }
+        emit("cc_keep_awake_mode", extra: mode)
+    }
+
+    @objc private func onKeepAwakeStopClicked() {
+        emit("cc_keep_awake_toggle")
     }
 
     @objc private func onBLEToggled(_ sender: NSSwitch) {
@@ -594,9 +699,11 @@ private final class TileButton: NSView {
     private let titleLabel = NSTextField(labelWithString: "")
     private let subLabel = NSTextField(labelWithString: "")
     private let chevronBtn = NSButton()
+    private let activeColor: NSColor
     private var tracking: NSTrackingArea?
 
-    init(title: String, subtitle: String, symbolName: String, hasDropdown: Bool) {
+    init(title: String, subtitle: String, symbolName: String, hasDropdown: Bool, activeColor: NSColor = .systemBlue) {
+        self.activeColor = activeColor
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 12
@@ -667,7 +774,7 @@ private final class TileButton: NSView {
     func setActive(_ active: Bool, subtitle: String) {
         subLabel.stringValue = subtitle
         if active {
-            iconBg.layer?.backgroundColor = NSColor.systemBlue.cgColor
+            iconBg.layer?.backgroundColor = activeColor.cgColor
             iconView.contentTintColor = .white
         } else {
             iconBg.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor

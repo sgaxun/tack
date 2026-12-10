@@ -66,9 +66,11 @@ type config struct {
 	// Seen lists the input sources at the last refresh, so that a source the
 	// user installs shows up without relaunching.
 	Seen            string         `json:"seen,omitempty"`
-	Gesture         gesture.Config `json:"gesture"`
-	BLE             ble.Config     `json:"ble"`
-	AutoCheckUpdate *bool          `json:"autoCheckUpdate,omitempty"`
+	Gesture              gesture.Config `json:"gesture"`
+	BLE                  ble.Config     `json:"ble"`
+	KeepAwakeMode        string         `json:"keepAwakeMode,omitempty"`
+	KeepAwakeDurationMin int            `json:"keepAwakeDurationMin,omitempty"`
+	AutoCheckUpdate      *bool          `json:"autoCheckUpdate,omitempty"`
 }
 
 func (c config) autoCheckUpdateEnabled() bool {
@@ -181,6 +183,7 @@ func (a *app) load() {
 		a.firstRun = true
 		gesture.NormalizeConfig(&a.cfg.Gesture)
 		a.cfg.BLE = ble.NormalizeConfig(a.cfg.BLE)
+		a.cfg.KeepAwakeMode = "both"
 		a.mu.Unlock()
 		return
 	}
@@ -188,6 +191,9 @@ func (a *app) load() {
 	prevVer := a.cfg.Gesture.ConfigVersion
 	gesture.NormalizeConfig(&a.cfg.Gesture)
 	a.cfg.BLE = ble.NormalizeConfig(a.cfg.BLE)
+	if a.cfg.KeepAwakeMode == "" {
+		a.cfg.KeepAwakeMode = "both"
+	}
 	migrated := a.cfg.Gesture.ConfigVersion != prevVer
 	a.mu.Unlock()
 	if migrated {
@@ -1057,8 +1063,58 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		a.lastHUDMatched = false
 		a.gestureMu.Unlock()
 
-	case "ble_status_changed":
+	case "ble_status_changed", "keep_awake_changed":
 		go a.syncControlCenter()
+
+	case "cc_keep_awake_toggle":
+		a.mu.Lock()
+		svc := a.gestureSvc
+		mode := a.cfg.KeepAwakeMode
+		dur := a.cfg.KeepAwakeDurationMin
+		a.mu.Unlock()
+		if mode == "" {
+			mode = "both"
+		}
+		if svc != nil {
+			ka, _ := svc.GetKeepAwakeStatus()
+			_ = svc.SetKeepAwake(!ka.Active, mode, dur)
+			a.syncControlCenter()
+		}
+
+	case "cc_keep_awake_duration":
+		mins, err := strconv.Atoi(ev.Extra)
+		if err != nil || mins < 0 {
+			mins = 0
+		}
+		a.mu.Lock()
+		a.cfg.KeepAwakeDurationMin = mins
+		mode := a.cfg.KeepAwakeMode
+		svc := a.gestureSvc
+		a.mu.Unlock()
+		if mode == "" {
+			mode = "both"
+		}
+		a.save()
+		if svc != nil {
+			_ = svc.SetKeepAwake(true, mode, mins)
+			a.syncControlCenter()
+		}
+
+	case "cc_keep_awake_mode":
+		mode := ev.Extra
+		if mode != "both" && mode != "system" && mode != "display" {
+			mode = "both"
+		}
+		a.mu.Lock()
+		a.cfg.KeepAwakeMode = mode
+		dur := a.cfg.KeepAwakeDurationMin
+		svc := a.gestureSvc
+		a.mu.Unlock()
+		a.save()
+		if svc != nil {
+			_ = svc.SetKeepAwake(true, mode, dur)
+			a.syncControlCenter()
+		}
 
 	case "cc_ble_toggle":
 		a.mu.Lock()
@@ -1140,6 +1196,18 @@ func (a *app) syncControlCenter() {
 		return
 	}
 	bleSt, _ := svc.GetBLEStatus()
+	kaSt, _ := svc.GetKeepAwakeStatus()
+	kaMode := st.cfg.KeepAwakeMode
+	if kaSt.Active && kaSt.Mode != "" {
+		kaMode = kaSt.Mode
+	}
+	if kaMode == "" {
+		kaMode = "both"
+	}
+	kaDur := st.cfg.KeepAwakeDurationMin
+	if kaSt.Active {
+		kaDur = kaSt.DurationMin
+	}
 
 	a.updateMu.Lock()
 	updateAvail := a.updateState.release != nil
@@ -1175,9 +1243,13 @@ func (a *app) syncControlCenter() {
 		InputSourceID:     activeSourceID,
 		InputSources:      sources,
 		GestureEnabled:    st.cfg.Gesture.Enabled,
-		UpdateAvailable:   updateAvail,
-		UpdateVersion:     updateVer,
-		AppVersion:        appVersion,
+		UpdateAvailable:       updateAvail,
+		UpdateVersion:         updateVer,
+		AppVersion:            appVersion,
+		KeepAwakeActive:       kaSt.Active,
+		KeepAwakeMode:         kaMode,
+		KeepAwakeDurationMin:  kaDur,
+		KeepAwakeRemainingSec: kaSt.RemainingSec,
 	})
 }
 
