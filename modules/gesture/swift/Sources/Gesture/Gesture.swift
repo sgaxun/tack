@@ -788,6 +788,15 @@ final class MacGestureService: Service, @unchecked Sendable {
         displayManager.displayWallpaperPNG(displayID: displayID)
     }
 
+    func isControlCenterVisible() -> Bool {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { controlCenter.isVisible }
+        }
+        return DispatchQueue.main.sync {
+            controlCenter.isVisible
+        }
+    }
+
     @MainActor
     private func ensureControlCenterCallback() {
         if controlCenter.onAction == nil {

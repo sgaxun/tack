@@ -1513,6 +1513,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												if sname == "" {
 													sname = sid
 												}
+												settingsAppPath := tis.FindSettingsApp(sid)
 												ui.Row().Style(
 													s.Width(s.Fill),
 													s.Padding(10, 12),
@@ -1522,21 +1523,37 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													s.BorderColor(s.Palette.Border),
 													s.Align(s.Center),
 													s.Justify(s.SpaceBetween),
-													s.Cursor(s.CursorPointer),
-													s.Hover(s.BorderColor(s.Palette.Accent)),
+													s.Gap(8),
 													s.When(func() bool { return inputLockedIDSig.Get() == sid },
 														s.Background(s.RGBA(56, 189, 248, 0.14)),
 														s.BorderColor(s.Palette.Accent),
 													),
-												).OnClick(func() {
-													a.setSource(sid)
-												}).Children(func() {
-													ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
+												).Children(func() {
+													ui.Column().Style(
+														s.Gap(2),
+														s.Width(0),
+														s.Grow(1),
+														s.Cursor(s.CursorPointer),
+													).OnClick(func() {
+														a.setSource(sid)
+													}).Children(func() {
 														ui.Text(sname).Style(s.FontSize(13), s.FontWeight(s.Medium), s.MaxLines(1))
 														ui.Text(sid).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
 													})
-													ui.Show(func() bool { return inputLockedIDSig.Get() == sid }, func() {
-														ui.Text("目标").Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+													ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+														ui.Show(func() bool { return inputLockedIDSig.Get() == sid }, func() {
+															ui.Text("目标").Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+														})
+														appPath := settingsAppPath
+														ui.Button("打开设置").OnClick(func() {
+															go func() {
+																if appPath != "" {
+																	_ = exec.Command("open", "-a", appPath).Run()
+																} else {
+																	_ = exec.Command("open", "x-apple.systempreferences:com.apple.Keyboard-Settings.extension").Run()
+																}
+															}()
+														})
 													})
 												})
 											})
@@ -3336,9 +3353,16 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											}
 											d, ok := findSelectedDisplay(displaysSig.Peek(), selectedDispIDSig.Peek())
 											if ok && d.Enabled && !d.IsMain {
-												_ = a.gestureSvc.SetMainDisplay(d.DisplayID)
-												refreshDisplays()
-												go a.syncControlCenter()
+												svc := a.gestureSvc
+												id := d.DisplayID
+												curWin := win
+												go func() {
+													_ = svc.SetMainDisplay(id)
+													if curWin != nil {
+														curWin.Update(refreshDisplays)
+													}
+													a.syncControlCenter()
+												}()
 											}
 										})
 
@@ -3370,9 +3394,17 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											}
 											d, ok := findSelectedDisplay(displaysSig.Peek(), selectedDispIDSig.Peek())
 											if ok {
-												_ = a.gestureSvc.SetDisplayEnabled(d.DisplayID, !d.Enabled)
-												refreshDisplays()
-												go a.syncControlCenter()
+												svc := a.gestureSvc
+												id := d.DisplayID
+												enable := !d.Enabled
+												curWin := win
+												go func() {
+													_ = svc.SetDisplayEnabled(id, enable)
+													if curWin != nil {
+														curWin.Update(refreshDisplays)
+													}
+													a.syncControlCenter()
+												}()
 											}
 										})
 
@@ -3469,9 +3501,17 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												}
 											}
 											if bestIdx >= 0 {
-												_ = a.gestureSvc.SetDisplayMode(d.DisplayID, bestIdx)
-												refreshDisplays()
-												go a.syncControlCenter()
+												svc := a.gestureSvc
+												id := d.DisplayID
+												modeIdx := bestIdx
+												curWin := win
+												go func() {
+													_ = svc.SetDisplayMode(id, modeIdx)
+													if curWin != nil {
+														curWin.Update(refreshDisplays)
+													}
+													a.syncControlCenter()
+												}()
 											}
 										})
 									})
@@ -3490,9 +3530,17 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											targetHz := dispHzLabelSig.Peek()
 											for _, m := range d.Modes {
 												if formatDisplayResLabel(m.Width, m.Height, m.HiDPI) == curRes && formatDisplayHzLabel(m.RefreshHz) == targetHz {
-													_ = a.gestureSvc.SetDisplayMode(d.DisplayID, m.ModeIndex)
-													refreshDisplays()
-													go a.syncControlCenter()
+													svc := a.gestureSvc
+													id := d.DisplayID
+													modeIdx := m.ModeIndex
+													curWin := win
+													go func() {
+														_ = svc.SetDisplayMode(id, modeIdx)
+														if curWin != nil {
+															curWin.Update(refreshDisplays)
+														}
+														a.syncControlCenter()
+													}()
 													break
 												}
 											}
@@ -3507,7 +3555,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											}
 											d, ok := findSelectedDisplay(displaysSig.Peek(), selectedDispIDSig.Peek())
 											if ok && d.Enabled {
-												_ = a.gestureSvc.SetDisplayBrightness(d.DisplayID, dispBrightnessSig.Peek()/100.0)
+												a.setDisplayBrightnessAsync(d.DisplayID, dispBrightnessSig.Peek()/100.0)
 											}
 										})
 										ui.Text(func() string {
@@ -3547,7 +3595,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												}
 												d, ok := findSelectedDisplay(displaysSig.Peek(), selectedDispIDSig.Peek())
 												if ok && d.Enabled && d.SupportsVolume {
-													_ = a.gestureSvc.SetDisplayVolume(d.DisplayID, dispVolumeSig.Peek()/100.0)
+													a.setDisplayVolumeAsync(d.DisplayID, dispVolumeSig.Peek()/100.0)
 												}
 											})
 											ui.Text(func() string {
@@ -3682,39 +3730,43 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										ui.Text("暂无已保存的场景预设").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 									})
 
-									for _, preset := range dispPresetsSig.Get() {
-										pItem := preset
-										ui.Row().Style(
-											s.Width(s.Fill),
-											s.Padding(8, 10),
-											s.Radius(8),
-											s.Background(s.RGBA(255, 255, 255, 0.04)),
-											s.Align(s.Center),
-											s.Justify(s.SpaceBetween),
-											s.Gap(8),
-										).Children(func() {
-											ui.Column().Style(s.Gap(1), s.Grow(1)).Children(func() {
-												ui.Text(pItem.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold))
-												ui.Text(fmt.Sprintf("%d 个显示器配置", len(pItem.Displays))).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
-											})
-											ui.Row().Style(s.Gap(6)).Children(func() {
-												ui.Button("应用").OnClick(func() {
-													go a.applyDisplayPreset(pItem)
+									ui.Dynamic(func() {
+										for _, preset := range dispPresetsSig.Get() {
+											pItem := preset
+											ui.Row().Style(
+												s.Width(s.Fill),
+												s.Padding(8, 10),
+												s.Radius(8),
+												s.Background(s.Palette.Background),
+												s.BorderWidth(1),
+												s.BorderColor(s.Palette.Border),
+												s.Align(s.Center),
+												s.Justify(s.SpaceBetween),
+												s.Gap(8),
+											).Children(func() {
+												ui.Column().Style(s.Gap(1), s.Grow(1)).Children(func() {
+													ui.Text(pItem.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+													ui.Text(fmt.Sprintf("%d 个显示器配置", len(pItem.Displays))).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 												})
-												ui.Button("删除").OnClick(func() {
-													cur := dispPresetsSig.Peek()
-													next := make([]display.Preset, 0, len(cur))
-													for _, x := range cur {
-														if x.ID != pItem.ID {
-															next = append(next, x)
+												ui.Row().Style(s.Gap(6)).Children(func() {
+													ui.Button("应用").OnClick(func() {
+														go a.applyDisplayPreset(pItem)
+													})
+													ui.Button("删除").OnClick(func() {
+														cur := dispPresetsSig.Peek()
+														next := make([]display.Preset, 0, len(cur))
+														for _, x := range cur {
+															if x.ID != pItem.ID {
+																next = append(next, x)
+															}
 														}
-													}
-													dispPresetsSig.Set(next)
-													persistDisplayConfig()
+														dispPresetsSig.Set(next)
+														persistDisplayConfig()
+													})
 												})
 											})
-										})
-									}
+										}
+									})
 								})
 							})
 						})
@@ -3917,7 +3969,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
 											ui.Text("软件更新").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-											ui.Text("启动时自动检查新版本（当前版本：v"+appVersion+"）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+											ui.Text("启动时及后台定期自动检查新版本（当前版本：v"+appVersion+"）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
 										ui.Switch(autoCheckUpdateSig, "").Label("启动时自动检查更新")
 									})
@@ -4019,18 +4071,22 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	})
 
 	go func() {
-		ticker := time.NewTicker(16 * time.Millisecond)
-		defer ticker.Stop()
 		for {
+			animating := false
+			win.Update(func() {
+				if tabSig.Peek() == 1 && gestureSubTabSig.Peek() == 0 && !padDrawing && ruleTriggerIdxSig.Peek() == 0 && len(rulePatternSig.Peek()) > 0 {
+					padEl.Repaint()
+					animating = true
+				}
+			})
+			delay := 120 * time.Millisecond
+			if animating {
+				delay = 16 * time.Millisecond
+			}
 			select {
 			case <-stopAnim:
 				return
-			case <-ticker.C:
-				win.Update(func() {
-					if tabSig.Peek() == 1 && gestureSubTabSig.Peek() == 0 && !padDrawing && ruleTriggerIdxSig.Peek() == 0 && len(rulePatternSig.Peek()) > 0 {
-						padEl.Repaint()
-					}
-				})
+			case <-time.After(delay):
 			}
 		}
 	}()
@@ -4060,28 +4116,6 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	win.Focus()
 	if triggerUpdateCheck {
 		a.startUpdateCheck()
-	}
-}
-
-func brightnessKeyModeToIdx(mode string) int {
-	switch mode {
-	case display.BrightnessKeyModeAll:
-		return 1
-	case display.BrightnessKeyModeBuiltIn:
-		return 2
-	default:
-		return 0
-	}
-}
-
-func idxToBrightnessKeyMode(idx int) string {
-	switch idx {
-	case 1:
-		return display.BrightnessKeyModeAll
-	case 2:
-		return display.BrightnessKeyModeBuiltIn
-	default:
-		return display.BrightnessKeyModeMouse
 	}
 }
 

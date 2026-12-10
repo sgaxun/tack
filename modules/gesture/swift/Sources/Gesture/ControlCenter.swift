@@ -38,6 +38,7 @@ final class ControlCenterController: NSObject {
     )
 
     var onAction: ((String, String) -> Void)?
+    var isVisible: Bool { panel?.isVisible == true }
 
     // UI references for live updates
     private var rootStack: NSStackView?
@@ -934,10 +935,18 @@ final class ControlCenterController: NSObject {
             menu.addItem(empty)
         } else {
             for src in currentState.inputSources {
-                let item = NSMenuItem(title: src.name, action: #selector(onInputSourcePicked(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = src.id
-                item.state = src.id == currentState.inputSourceID ? .on : .off
+                let item = NSMenuItem()
+                let rowView = InputSourceMenuItemView(
+                    name: src.name,
+                    isSelected: src.id == currentState.inputSourceID,
+                    onSelect: { [weak self] in
+                        self?.emit("cc_select_input_source", extra: src.id)
+                    },
+                    onOpenSettings: { [weak self] in
+                        self?.openInputSourceSettings(path: src.settingsAppPath)
+                    }
+                )
+                item.view = rowView
                 menu.addItem(item)
             }
         }
@@ -1002,9 +1011,15 @@ final class ControlCenterController: NSObject {
         emit("cc_ble_toggle", extra: sender.state == .on ? "1" : "0")
     }
 
-    @objc private func onInputSourcePicked(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        emit("cc_select_input_source", extra: id)
+    private func openInputSourceSettings(path: String) {
+        hide()
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        if !path.isEmpty {
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: cfg, completionHandler: nil)
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+            NSWorkspace.shared.open(url, configuration: cfg, completionHandler: nil)
+        }
     }
 
     @objc private func onSettingsClicked() {
@@ -1366,6 +1381,7 @@ private final class CircleToggleButton: NSView {
     private let titleLabel = NSTextField(labelWithString: "")
     private let activeColor: NSColor
     private var isActive = false
+    private var pressedInside = false
 
     init(title: String, symbolName: String, activeColor: NSColor) {
         self.activeColor = activeColor
@@ -1429,7 +1445,15 @@ private final class CircleToggleButton: NSView {
         }
     }
 
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        pressedInside = bounds.contains(pt)
+    }
+
     override func mouseUp(with event: NSEvent) {
+        let wasPressed = pressedInside
+        pressedInside = false
+        guard wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
             onTap?()
@@ -1772,5 +1796,85 @@ private final class CCThemedBadgeView: NSView {
 
     private func applyTheme() {
         layer?.backgroundColor = CCTheme.badgeBlueBg
+    }
+}
+
+private final class InputSourceMenuItemView: NSView {
+    private let onSelect: () -> Void
+    private let onOpenSettings: () -> Void
+    private let hoverBg = NSView()
+    private let gearBtn = NSButton()
+    private var tracking: NSTrackingArea?
+
+    init(name: String, isSelected: Bool, onSelect: @escaping () -> Void, onOpenSettings: @escaping () -> Void) {
+        self.onSelect = onSelect
+        self.onOpenSettings = onOpenSettings
+        super.init(frame: NSRect(x: 0, y: 0, width: 196, height: 26))
+
+        hoverBg.frame = NSRect(x: 5, y: 1, width: 186, height: 24)
+        hoverBg.wantsLayer = true
+        hoverBg.layer?.cornerRadius = 5
+        hoverBg.layer?.backgroundColor = NSColor.clear.cgColor
+        addSubview(hoverBg)
+
+        let check = NSTextField(labelWithString: isSelected ? "✓" : "")
+        check.font = .systemFont(ofSize: 12, weight: .semibold)
+        check.textColor = .labelColor
+        check.alignment = .center
+        check.frame = NSRect(x: 8, y: 5, width: 14, height: 16)
+        addSubview(check)
+
+        let titleLbl = NSTextField(labelWithString: name)
+        titleLbl.font = .systemFont(ofSize: 13, weight: .regular)
+        titleLbl.textColor = .labelColor
+        titleLbl.lineBreakMode = .byTruncatingTail
+        titleLbl.frame = NSRect(x: 24, y: 5, width: 136, height: 16)
+        addSubview(titleLbl)
+
+        gearBtn.frame = NSRect(x: 164, y: 2, width: 22, height: 22)
+        gearBtn.isBordered = false
+        gearBtn.bezelStyle = .inline
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .regular)
+        gearBtn.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "打开设置")?.withSymbolConfiguration(cfg)
+        gearBtn.contentTintColor = .secondaryLabelColor
+        gearBtn.toolTip = "打开设置"
+        gearBtn.target = self
+        gearBtn.action = #selector(onGearClicked)
+        addSubview(gearBtn)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hoverBg.layer?.backgroundColor = CCTheme.menuHoverBg
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverBg.layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    @objc private func onGearClicked() {
+        enclosingMenuItem?.menu?.cancelTracking()
+        onOpenSettings()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if gearBtn.frame.contains(pt) {
+            onGearClicked()
+            return
+        }
+        if bounds.contains(pt) {
+            enclosingMenuItem?.menu?.cancelTracking()
+            onSelect()
+        }
     }
 }

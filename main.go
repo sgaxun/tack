@@ -159,6 +159,12 @@ type app struct {
 	updateMu    sync.Mutex
 	updateState updateState
 
+	dispSliderMu       sync.Mutex
+	pendingBright      map[uint32]float64
+	pendingVol         map[uint32]float64
+	brightWorkerActive bool
+	volWorkerActive    bool
+
 	// The state the menu was last drawn from, to skip redraws that change
 	// nothing: update runs on every input source change.
 	drawn     string
@@ -429,7 +435,9 @@ func (a *app) buildMenu() {
 			if svc == nil || tray == nil {
 				return
 			}
-			a.syncControlCenter()
+			if !svc.IsControlCenterVisible() {
+				a.syncControlCenterForce()
+			}
 			b := tray.Bounds()
 			_ = svc.ToggleControlCenter(float64(b.X), float64(b.Y), float64(b.Width), float64(b.Height))
 		})
@@ -446,6 +454,7 @@ func (a *app) buildMenu() {
 // reload reads the input sources again, after the user installed one, and
 // redraws the menu with them.
 func (a *app) reload() {
+	tis.RefreshSettingsApps()
 	a.refresh()
 	a.buildMenu()
 }
@@ -588,6 +597,7 @@ func (a *app) loop() {
 		awaiting        time.Time // when the last select was made
 		nextTry         time.Time
 		lastGesturePoll time.Time
+		lastInputPoll   time.Time
 	)
 	for range ticker.C {
 		if a.gestureSvc != nil && time.Since(lastGesturePoll) >= time.Second {
@@ -599,6 +609,11 @@ func (a *app) loop() {
 		target := a.cfg.LockedID
 		previous := a.current
 		a.mu.Unlock()
+
+		if !locked && time.Since(lastInputPoll) < time.Second {
+			continue
+		}
+		lastInputPoll = time.Now()
 
 		var current string
 		var err error
@@ -1131,12 +1146,7 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		if idStr, valStr, ok := strings.Cut(ev.Extra, ":"); ok {
 			if id, err := strconv.ParseUint(idStr, 10, 32); err == nil {
 				if val, err := strconv.ParseFloat(valStr, 64); err == nil {
-					a.mu.Lock()
-					svc := a.gestureSvc
-					a.mu.Unlock()
-					if svc != nil {
-						_ = svc.SetDisplayBrightness(uint32(id), val)
-					}
+					a.setDisplayBrightnessAsync(uint32(id), val)
 				}
 			}
 		}
@@ -1145,28 +1155,7 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		if idStr, valStr, ok := strings.Cut(ev.Extra, ":"); ok {
 			if id, err := strconv.ParseUint(idStr, 10, 32); err == nil {
 				if val, err := strconv.ParseFloat(valStr, 64); err == nil {
-					a.mu.Lock()
-					svc := a.gestureSvc
-					a.mu.Unlock()
-					if svc != nil {
-						_ = svc.SetDisplayVolume(uint32(id), val)
-					}
-				}
-			}
-		}
-
-	case "cc_display_combined_brightness":
-		if val, err := strconv.ParseFloat(ev.Extra, 64); err == nil {
-			a.mu.Lock()
-			svc := a.gestureSvc
-			a.mu.Unlock()
-			if svc != nil {
-				if displays, err := svc.GetDisplays(); err == nil {
-					for _, d := range displays {
-						if d.Enabled {
-							_ = svc.SetDisplayBrightness(d.DisplayID, val)
-						}
-					}
+					a.setDisplayVolumeAsync(uint32(id), val)
 				}
 			}
 		}
@@ -1471,6 +1460,16 @@ func (a *app) restoreKeepAwake(svc gesturemod.Service) {
 }
 
 func (a *app) syncControlCenter() {
+	a.mu.Lock()
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	if svc == nil || !svc.IsControlCenterVisible() {
+		return
+	}
+	a.syncControlCenterForce()
+}
+
+func (a *app) syncControlCenterForce() {
 	st := a.state()
 	a.mu.Lock()
 	svc := a.gestureSvc
@@ -1502,7 +1501,11 @@ func (a *app) syncControlCenter() {
 
 	sources := make([]gesturemod.InputSourceInfo, 0, len(st.sources))
 	for _, s := range st.sources {
-		sources = append(sources, gesturemod.InputSourceInfo{ID: s.ID, Name: s.Name})
+		sources = append(sources, gesturemod.InputSourceInfo{
+			ID:              s.ID,
+			Name:            s.Name,
+			SettingsAppPath: tis.FindSettingsApp(s.ID),
+		})
 	}
 	activeSourceID := st.cfg.LockedID
 	if !st.cfg.Locked && st.current != "" {
@@ -1617,6 +1620,80 @@ func (a *app) notifySettingsDisplaySync() {
 	if syncFn != nil {
 		syncFn()
 	}
+}
+
+func (a *app) setDisplayBrightnessAsync(displayID uint32, level float64) {
+	a.dispSliderMu.Lock()
+	if a.pendingBright == nil {
+		a.pendingBright = make(map[uint32]float64)
+	}
+	a.pendingBright[displayID] = level
+	if a.brightWorkerActive {
+		a.dispSliderMu.Unlock()
+		return
+	}
+	a.brightWorkerActive = true
+	a.dispSliderMu.Unlock()
+
+	go func() {
+		for {
+			a.dispSliderMu.Lock()
+			if len(a.pendingBright) == 0 {
+				a.brightWorkerActive = false
+				a.dispSliderMu.Unlock()
+				return
+			}
+			batch := a.pendingBright
+			a.pendingBright = make(map[uint32]float64)
+			a.dispSliderMu.Unlock()
+
+			a.mu.Lock()
+			svc := a.gestureSvc
+			a.mu.Unlock()
+			if svc != nil {
+				for id, val := range batch {
+					_ = svc.SetDisplayBrightness(id, val)
+				}
+			}
+		}
+	}()
+}
+
+func (a *app) setDisplayVolumeAsync(displayID uint32, level float64) {
+	a.dispSliderMu.Lock()
+	if a.pendingVol == nil {
+		a.pendingVol = make(map[uint32]float64)
+	}
+	a.pendingVol[displayID] = level
+	if a.volWorkerActive {
+		a.dispSliderMu.Unlock()
+		return
+	}
+	a.volWorkerActive = true
+	a.dispSliderMu.Unlock()
+
+	go func() {
+		for {
+			a.dispSliderMu.Lock()
+			if len(a.pendingVol) == 0 {
+				a.volWorkerActive = false
+				a.dispSliderMu.Unlock()
+				return
+			}
+			batch := a.pendingVol
+			a.pendingVol = make(map[uint32]float64)
+			a.dispSliderMu.Unlock()
+
+			a.mu.Lock()
+			svc := a.gestureSvc
+			a.mu.Unlock()
+			if svc != nil {
+				for id, val := range batch {
+					_ = svc.SetDisplayVolume(id, val)
+				}
+			}
+		}
+	}()
 }
 
 func (a *app) applyAutoDisconnectBuiltIn() {
@@ -2068,11 +2145,19 @@ func main() {
 		a.buildMenu()
 		go a.loop()
 
-		time.AfterFunc(5*time.Second, func() {
+		go func() {
+			time.Sleep(5 * time.Second)
 			if a.state().cfg.autoCheckUpdateEnabled() {
 				a.startUpdateCheck()
 			}
-		})
+			ticker := time.NewTicker(6 * time.Hour)
+			defer ticker.Stop()
+			for range ticker.C {
+				if a.state().cfg.autoCheckUpdateEnabled() {
+					a.startUpdateCheck()
+				}
+			}
+		}()
 	})
 	// The app lives in the menu bar, with no window to keep it running.
 	mygo.App.OnWindowAllClosed(func() {})

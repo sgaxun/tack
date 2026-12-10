@@ -43,11 +43,17 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
     private var lastUnlockAttemptAt: Date = .distantPast
     private var pausedMediaByUs = false
     private var displaySleep = false
+    private var cachedHasPassword: Bool?
+    private var armedForAutoLock = false
+    private var lastScreenUnlockAt: Date = .distantPast
     private var wakeObserver: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
+    private var unlockObserver: NSObjectProtocol?
     private var wakeTimer: DispatchSourceTimer?
 
     var onStatusChange: (@Sendable () -> Void)?
+
+    private static let postUnlockGraceSeconds: TimeInterval = 15.0
 
     private static let keychainService = "dev.sgaxun.tack.ble-unlock"
     private static let keychainAccount = "login-password"
@@ -71,6 +77,13 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         ) { [weak self] _ in
             self?.handleScreenSleep()
         }
+        unlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleScreenUnlocked()
+        }
     }
 
     deinit {
@@ -79,6 +92,9 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         }
         if let obs = sleepObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let obs = unlockObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
         }
         stopWakeTimer()
         stopAllTimers()
@@ -101,12 +117,20 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         if !cfg.enabled {
             proximityState = "idle"
             lastSignalMode = "Idle"
+            armedForAutoLock = false
+            lastSignalAt = nil
+        } else if !prev.enabled || deviceChanged {
+            armedForAutoLock = false
+            lastSignalAt = nil
+            lastScreenUnlockAt = Date()
         }
         lock.unlock()
 
+        if deviceChanged || (!prev.enabled && cfg.enabled) {
+            cancelLockDelay()
+        }
         if deviceChanged {
             disconnectActivePeripheral()
-            cancelLockDelay()
         }
         if shouldStartBLE {
             ensureCentralManager()
@@ -225,6 +249,9 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         if status != errSecSuccess {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [NSLocalizedDescriptionKey: "保存密码到钥匙串失败 (\(status))"])
         }
+        lock.lock()
+        cachedHasPassword = true
+        lock.unlock()
         notifyStatusChanged()
     }
 
@@ -235,11 +262,24 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
             kSecAttrAccount as String: Self.keychainAccount,
         ]
         SecItemDelete(query as CFDictionary)
+        lock.lock()
+        cachedHasPassword = false
+        lock.unlock()
         notifyStatusChanged()
     }
 
     func hasPassword() -> Bool {
-        fetchPassword() != nil
+        lock.lock()
+        let cached = cachedHasPassword
+        lock.unlock()
+        if let cached {
+            return cached
+        }
+        let exists = fetchPassword() != nil
+        lock.lock()
+        cachedHasPassword = exists
+        lock.unlock()
+        return exists
     }
 
     func lockScreenNow() {
@@ -560,11 +600,16 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
             if rssi <= cfg.lockRSSI {
                 lock.lock()
                 proximityState = "far"
+                let armed = armedForAutoLock
+                let unlockedAt = lastScreenUnlockAt
                 lock.unlock()
-                scheduleLockDelay(seconds: cfg.lockDelaySeconds, cfg: cfg)
+                if armed && Date().timeIntervalSince(unlockedAt) >= Self.postUnlockGraceSeconds {
+                    scheduleLockDelay(seconds: cfg.lockDelaySeconds, cfg: cfg)
+                }
             } else {
                 lock.lock()
                 proximityState = "near"
+                armedForAutoLock = true
                 lock.unlock()
                 cancelLockDelay()
             }
@@ -576,9 +621,13 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         lock.lock()
         let cfg = config
         let lastAt = lastSignalAt
+        let armed = armedForAutoLock
+        let unlockedAt = lastScreenUnlockAt
         lock.unlock()
 
         guard cfg.enabled, !cfg.deviceID.isEmpty else { return }
+        guard armed else { return }
+        guard Date().timeIntervalSince(unlockedAt) >= Self.postUnlockGraceSeconds else { return }
         guard !Self.isScreenLocked() else { return }
         guard let lastAt else { return }
 
@@ -586,6 +635,8 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
             lock.lock()
             proximityState = "away"
             lastSignalMode = "Timeout"
+            armedForAutoLock = false
+            lastSignalAt = nil
             lock.unlock()
             performLock(cfg: cfg)
             notifyStatusChanged()
@@ -604,8 +655,12 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
             self.lockDelayWorkItem = nil
             let currentCfg = self.config
             let currentRSSI = self.lastRSSI
+            let armed = self.armedForAutoLock
+            let unlockedAt = self.lastScreenUnlockAt
             self.lock.unlock()
-            guard currentCfg.enabled, !Self.isScreenLocked() else { return }
+            guard currentCfg.enabled, armed,
+                  Date().timeIntervalSince(unlockedAt) >= Self.postUnlockGraceSeconds,
+                  !Self.isScreenLocked() else { return }
             if currentRSSI <= currentCfg.lockRSSI {
                 self.performLock(cfg: currentCfg)
             }
@@ -626,6 +681,23 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         lock.lock()
         displaySleep = true
         lock.unlock()
+    }
+
+    private func handleScreenUnlocked() {
+        cancelLockDelay()
+        lock.lock()
+        lastScreenUnlockAt = Date()
+        armedForAutoLock = false
+        lastSignalAt = nil
+        let cfg = config
+        lock.unlock()
+
+        if cfg.enabled {
+            bleQueue.async { [weak self] in
+                self?.reconcileMonitoring()
+            }
+        }
+        notifyStatusChanged()
     }
 
     private func handleScreenWake() {
@@ -681,6 +753,10 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
     private func performLock(cfg: BLEConfig) {
         if Self.isScreenLocked() { return }
         cancelLockDelay()
+        lock.lock()
+        armedForAutoLock = false
+        lastSignalAt = nil
+        lock.unlock()
 
         if cfg.pauseMediaOnLock {
             pauseNowPlayingIfNeeded()

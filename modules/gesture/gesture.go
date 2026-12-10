@@ -91,6 +91,7 @@ type Service interface {
 	ToggleControlCenter(trayX, trayY, trayW, trayH float64) error
 	UpdateControlCenter(state ControlCenterState) error
 	HideControlCenter() error
+	IsControlCenterVisible() bool
 
 	SetKeepAwake(active bool, mode string, durationMin int) error
 	GetKeepAwakeStatus() (KeepAwakeStatus, error)
@@ -209,8 +210,9 @@ type BLEStatus struct {
 }
 
 type InputSourceInfo struct {
-	ID   string
-	Name string
+	ID              string
+	Name            string
+	SettingsAppPath string
 }
 
 type ControlCenterState struct {
