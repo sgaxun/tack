@@ -49,6 +49,7 @@ final class MacGestureService: Service, @unchecked Sendable {
         switcherHotkeyOpt: false,
         switcherHotkeyCtrl: false,
         switcherHotkeyShift: false,
+        switcherShortcutMode: "grid",
         keyboardBacklightHotkeyKey: "",
         keyboardBacklightHotkeyCmd: false,
         keyboardBacklightHotkeyOpt: false,
@@ -78,6 +79,7 @@ final class MacGestureService: Service, @unchecked Sendable {
     private var idleWorkItem: DispatchWorkItem?
     private var swallowedOtherButtons = Set<Int64>()
     private var logiController: LogiHIDPPController?
+    private var switcherHoldModMask: CGEventFlags = []
 
     private var currentActiveBundleID: String?
     private var previousActiveBundleID: String?
@@ -412,7 +414,8 @@ final class MacGestureService: Service, @unchecked Sendable {
             (1 << CGEventType.otherMouseDown.rawValue) |
             (1 << CGEventType.otherMouseUp.rawValue) |
             (1 << CGEventType.scrollWheel.rawValue) |
-            (1 << CGEventType.keyDown.rawValue)
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.flagsChanged.rawValue)
 
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -651,6 +654,16 @@ final class MacGestureService: Service, @unchecked Sendable {
                 let callback = self.onEvent
                 self.lock.unlock()
                 self.switcher.toggle(pinnedApps: pinned, runningAppOrder: runningOrder) { kind, bid, name in
+                    callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: name))
+                }
+
+            case "window_switcher_compact":
+                self.lock.lock()
+                let pinned = self.config.pinnedApps
+                let runningOrder = self.config.runningAppOrder
+                let callback = self.onEvent
+                self.lock.unlock()
+                self.switcher.toggleCompact(pinnedApps: pinned, runningAppOrder: runningOrder) { kind, bid, name in
                     callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: name))
                 }
 
@@ -1011,24 +1024,92 @@ final class MacGestureService: Service, @unchecked Sendable {
         let savedFlags = downFlags
         let savedClickState = downClickState
         let bundleID = activeBundleID
+        let holdModMask = switcherHoldModMask
         lock.unlock()
+
+        if type == .flagsChanged {
+            if !holdModMask.isEmpty && !event.flags.contains(holdModMask) {
+                lock.lock()
+                switcherHoldModMask = []
+                lock.unlock()
+                Task { @MainActor [weak self] in
+                    self?.switcher.commitHoldSessionOnModifierRelease()
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .keyDown && !holdModMask.isEmpty {
+            let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+            switch keyCode {
+            case 53: // Esc
+                lock.lock()
+                switcherHoldModMask = []
+                lock.unlock()
+                Task { @MainActor [weak self] in
+                    self?.switcher.hide()
+                }
+                return nil
+            case 123: // Left
+                Task { @MainActor [weak self] in
+                    self?.switcher.stepHoldSelection(backward: true)
+                }
+                return nil
+            case 124: // Right
+                Task { @MainActor [weak self] in
+                    self?.switcher.stepHoldSelection(backward: false)
+                }
+                return nil
+            case 36, 76: // Return / Keypad Enter
+                lock.lock()
+                switcherHoldModMask = []
+                lock.unlock()
+                Task { @MainActor [weak self] in
+                    self?.switcher.commitHoldSessionOnModifierRelease()
+                }
+                return nil
+            default:
+                break
+            }
+        }
 
         let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
 
         if type == .keyDown && !tracking && !cfg.switcherHotkeyKey.isEmpty {
             let isSelfFront = (Bundle.main.bundleIdentifier != nil && frontBundleID == Bundle.main.bundleIdentifier)
             let isCmdTab = cfg.switcherHotkeyCmd && !cfg.switcherHotkeyOpt && !cfg.switcherHotkeyCtrl && !cfg.switcherHotkeyShift && cfg.switcherHotkeyKey.lowercased() == "tab"
-            if !isSelfFront || switcher.isVisible || isCmdTab {
+            if !isSelfFront || switcher.isVisible || isCmdTab || !holdModMask.isEmpty {
                 if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
                    let wantCode = Self.virtualKeyCode(for: cfg.switcherHotkeyKey),
                    CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
                     let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
-                    var wantFlags: CGEventFlags = []
-                    if cfg.switcherHotkeyCmd { wantFlags.insert(.maskCommand) }
-                    if cfg.switcherHotkeyOpt { wantFlags.insert(.maskAlternate) }
-                    if cfg.switcherHotkeyCtrl { wantFlags.insert(.maskControl) }
+                    var baseFlags: CGEventFlags = []
+                    if cfg.switcherHotkeyCmd { baseFlags.insert(.maskCommand) }
+                    if cfg.switcherHotkeyOpt { baseFlags.insert(.maskAlternate) }
+                    if cfg.switcherHotkeyCtrl { baseFlags.insert(.maskControl) }
+                    var wantFlags = baseFlags
                     if cfg.switcherHotkeyShift { wantFlags.insert(.maskShift) }
-                    if masked == wantFlags {
+
+                    if cfg.switcherShortcutMode == "compact" && !baseFlags.isEmpty {
+                        let backwardMatch = (!holdModMask.isEmpty || switcher.isVisible) && masked == baseFlags.union(.maskShift)
+                        if masked == wantFlags || backwardMatch {
+                            lock.lock()
+                            switcherHoldModMask = baseFlags
+                            lock.unlock()
+                            let backward = masked.contains(.maskShift) && !cfg.switcherHotkeyShift
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                self.switcher.beginOrStepHoldSession(
+                                    pinnedApps: cfg.pinnedApps,
+                                    runningAppOrder: cfg.runningAppOrder,
+                                    backward: backward
+                                ) { kind, bid, extra in
+                                    callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: extra))
+                                }
+                            }
+                            return nil
+                        }
+                    } else if masked == wantFlags {
                         callback?(Event(kind: "switcher_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
                         return nil
                     }

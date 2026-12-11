@@ -759,6 +759,7 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 		SwitcherHotkeyOpt:            hotkeyOpt,
 		SwitcherHotkeyCtrl:           hotkeyCtrl,
 		SwitcherHotkeyShift:          hotkeyShift,
+		SwitcherShortcutMode:         cfg.SwitcherShortcutMode,
 		KeyboardBacklightHotkeyKey:   kbKey,
 		KeyboardBacklightHotkeyCmd:   kbCmd,
 		KeyboardBacklightHotkeyOpt:   kbOpt,

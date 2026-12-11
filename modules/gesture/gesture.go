@@ -29,6 +29,7 @@ type NativeConfig struct {
 	SwitcherHotkeyOpt   bool
 	SwitcherHotkeyCtrl           bool
 	SwitcherHotkeyShift          bool
+	SwitcherShortcutMode         string
 	KeyboardBacklightHotkeyKey   string
 	KeyboardBacklightHotkeyCmd   bool
 	KeyboardBacklightHotkeyOpt   bool

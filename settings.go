@@ -775,6 +775,14 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	btShowInCCSig := ui.NewSignal(bleCfg.ShowDevicesInControlCenter)
 	btLowBattAlertSig := ui.NewSignal(bleCfg.LowBatteryAlertEnabled)
 	btLowBattThresholdSig := ui.NewSignal(bleCfg.LowBatteryThreshold)
+	initialLowBattIdx := 1
+	switch bleCfg.LowBatteryThreshold {
+	case 10:
+		initialLowBattIdx = 0
+	case 20:
+		initialLowBattIdx = 2
+	}
+	btLowBattIdxSig := ui.NewSignal(initialLowBattIdx)
 	btHiddenIDsSig := ui.NewSignalFunc(append([]string(nil), bleCfg.HiddenDeviceIDs...), deepEqual)
 	btDevicesSig := ui.NewSignalFunc(initialBTDevices, deepEqual)
 	btShowDisconnectedInSettingsSig := ui.NewSignal(false)
@@ -890,6 +898,16 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	}
 	scrollSpeedIdxSig := ui.NewSignal(scrollSpeedToIdx(cfg.ScrollSpeed))
 	switcherShortcutSig := ui.NewSignal(cfg.SwitcherShortcut)
+	initialSwitcherMode := cfg.SwitcherShortcutMode
+	if initialSwitcherMode != "compact" {
+		initialSwitcherMode = "grid"
+	}
+	switcherModeSig := ui.NewSignal(initialSwitcherMode)
+	initialSwitcherModeIdx := 0
+	if initialSwitcherMode == "compact" {
+		initialSwitcherModeIdx = 1
+	}
+	switcherModeIdxSig := ui.NewSignal(initialSwitcherModeIdx)
 	screenRecTrustedSig := ui.NewSignal(screenRecInitial)
 	clonePinned := func(in []gesture.PinnedApp) []gesture.PinnedApp {
 		return append([]gesture.PinnedApp(nil), in...)
@@ -1007,7 +1025,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			Buttons:          cloneButtonRules(buttonsSig.Peek()),
 			ReverseScroll:    reverseScrollSig.Peek(),
 			ScrollSpeed:      scrollSpeedOptions[scrollSpeedIdxSig.Peek()],
-			SwitcherShortcut: switcherShortcutSig.Peek(),
+			SwitcherShortcut:     switcherShortcutSig.Peek(),
+			SwitcherShortcutMode: switcherModeSig.Peek(),
 			PinnedApps:       clonePinned(pinnedAppsSig.Peek()),
 			RunningAppOrder:  append([]string(nil), a.state().cfg.Gesture.RunningAppOrder...),
 		}
@@ -1087,6 +1106,16 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		reverseScrollSig.Set(next.ReverseScroll)
 		scrollSpeedIdxSig.Set(scrollSpeedToIdx(next.ScrollSpeed))
 		switcherShortcutSig.Set(next.SwitcherShortcut)
+		mode := next.SwitcherShortcutMode
+		if mode != "compact" {
+			mode = "grid"
+		}
+		switcherModeSig.Set(mode)
+		if mode == "compact" {
+			switcherModeIdxSig.Set(1)
+		} else {
+			switcherModeIdxSig.Set(0)
+		}
 		pinnedAppsSig.Set(clonePinned(next.PinnedApps))
 		syncingGeneral = false
 
@@ -1119,6 +1148,16 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		reverseScrollSig.Set(next.ReverseScroll)
 		scrollSpeedIdxSig.Set(scrollSpeedToIdx(next.ScrollSpeed))
 		switcherShortcutSig.Set(next.SwitcherShortcut)
+		mode := next.SwitcherShortcutMode
+		if mode != "compact" {
+			mode = "grid"
+		}
+		switcherModeSig.Set(mode)
+		if mode == "compact" {
+			switcherModeIdxSig.Set(1)
+		} else {
+			switcherModeIdxSig.Set(0)
+		}
 		pinnedAppsSig.Set(clonePinned(next.PinnedApps))
 		syncingGeneral = false
 
@@ -2534,6 +2573,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 						initSwitcherEffect := true
 						ui.Effect(func() {
 							switcherShortcutSig.Get()
+							idx := switcherModeIdxSig.Get()
+							if idx == 1 {
+								switcherModeSig.Set("compact")
+							} else {
+								switcherModeSig.Set("grid")
+							}
 							if initSwitcherEffect {
 								initSwitcherEffect = false
 								return
@@ -2641,17 +2686,131 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										if a.gestureSvc == nil {
 											return
 										}
+										action := gesture.SystemWindowSwitcher
+										if switcherModeSig.Peek() == "compact" {
+											action = "window_switcher_compact"
+										}
 										go func() {
-											_ = a.gestureSvc.PerformSystemAction(gesture.SystemWindowSwitcher)
+											_ = a.gestureSvc.PerformSystemAction(action)
 										}()
 									})
 								})
+								ui.Row().Style(
+									s.Width(s.Fill),
+									s.Align(s.Center),
+									s.Gap(10),
+								).Children(func() {
+									ui.Text("快捷键样式").Style(s.FontSize(12), s.FontWeight(s.Medium), s.NoShrink(true))
+									ui.Segmented(switcherModeIdxSig, "固定网格面板", "紧凑横向切换条").Label("快捷键样式")
+								})
+								ui.Text(func() string {
+									if switcherModeSig.Get() == "compact" {
+										return "轻点快捷键秒切上一个应用；按住连按 Tab 横向切换，松开即切（鼠标侧键/手势仍呼出固定网格）"
+									}
+									return "按快捷键呼出完整固定网格面板，支持悬停多窗口缩略图与拖动排序"
+								}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 								ui.Show(func() bool {
 									return switcherHotkeyWarning(switcherShortcutSig.Get()) != ""
 								}, func() {
 									ui.Text(func() string {
 										return switcherHotkeyWarning(switcherShortcutSig.Get())
 									}).Style(s.FontSize(11), s.TextColor(s.Palette.Warning))
+								})
+							})
+
+							// Live preview card for Compact Horizontal MRU Strip mode
+							ui.Show(func() bool { return switcherModeSig.Get() == "compact" }, func() {
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.NoShrink(true),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(8),
+								).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Text("紧凑横向切换条预览").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+										ui.Text("按最近使用顺序横向排列 · 悬停多窗口可预览单个窗口").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									})
+									ui.Dynamic(func() {
+										type previewItem struct {
+											BundleID string
+											Name     string
+										}
+										var items []previewItem
+										for _, app := range runningSig.Get() {
+											if app.BundleID == "" {
+												continue
+											}
+											items = append(items, previewItem{BundleID: app.BundleID, Name: app.Name})
+											if len(items) >= 6 {
+												break
+											}
+										}
+										if len(items) == 0 {
+											for _, p := range pinnedAppsSig.Get() {
+												if p.BundleID == "" {
+													continue
+												}
+												items = append(items, previewItem{BundleID: p.BundleID, Name: p.Name})
+												if len(items) >= 6 {
+													break
+												}
+											}
+										}
+										highlightIdx := 1
+										if len(items) <= 1 {
+											highlightIdx = 0
+										}
+										ui.Column().Style(
+											s.Width(s.Fill),
+											s.Align(s.Center),
+											s.Padding(12, 14),
+											s.Radius(14),
+											s.Background(s.Palette.Background),
+											s.BorderWidth(1),
+											s.BorderColor(s.Palette.Border),
+											s.Gap(8),
+										).Children(func() {
+											if len(items) == 0 {
+												ui.Text("暂无运行中的应用").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+											} else {
+												ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+													for idx, it := range items {
+														isSel := idx == highlightIdx
+														bg := s.Palette.Surface
+														borderCol := s.Palette.Border
+														borderW := 1.0
+														if isSel {
+															bg = s.RGBA(56, 189, 248, 0.14)
+															borderCol = s.Palette.Accent
+															borderW = 1.5
+														}
+														ui.Column().Style(
+															s.Width(78),
+															s.Height(80),
+															s.Align(s.Center),
+															s.Justify(s.Center),
+															s.Padding(8, 6),
+															s.Radius(10),
+															s.Background(bg),
+															s.BorderWidth(borderW),
+															s.BorderColor(borderCol),
+															s.Gap(6),
+														).Children(func() {
+															if bmp := getAppIcon(it.BundleID); bmp != nil {
+																ui.Image(bmp).Style(s.Width(34), s.Height(34), s.NoShrink(true))
+															}
+															ui.Text(it.Name).Style(s.FontSize(11), s.FontWeight(s.Medium), s.MaxLines(1))
+														})
+													}
+												})
+											}
+											ui.Text("Tab / ⇧Tab 切换 · 悬停多窗口 · 松开即切 · Esc 取消").Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+										})
+									})
 								})
 							})
 
@@ -2690,6 +2849,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							})
 
 							// WYSIWYG Switcher Grid
+							ui.Show(func() bool { return switcherModeSig.Get() != "compact" }, func() {
 							ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 								ui.Column().Style(
 									s.Width(s.Fill),
@@ -2952,6 +3112,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 								})
 							})
+							})
 						})
 					},
 
@@ -2997,17 +3158,21 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											ui.Text("低电量提醒").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text("已连接设备电量低于阈值时弹出一次提醒").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
-										ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-											for _, th := range []int{10, 15, 20} {
-												th := th
-												ui.Button(fmt.Sprintf("%d%%", th)).Style(
-													s.When(func() bool { return btLowBattThresholdSig.Get() == th }, s.Background(s.Palette.Accent)),
-													s.When(func() bool { return btLowBattThresholdSig.Get() == th }, s.TextColor(s.Hex("#FFFFFF"))),
-												).OnClick(func() {
-													btLowBattThresholdSig.Set(th)
-													persistBLE()
-												})
-											}
+										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+											initLowBattEffect := true
+											ui.Effect(func() {
+												idx := btLowBattIdxSig.Get()
+												thresholds := []int{10, 15, 20}
+												if idx >= 0 && idx < len(thresholds) {
+													btLowBattThresholdSig.Set(thresholds[idx])
+												}
+												if initLowBattEffect {
+													initLowBattEffect = false
+													return
+												}
+												persistBLE()
+											})
+											ui.Segmented(btLowBattIdxSig, "10%", "15%", "20%").Label("低电量阈值")
 											ui.Switch(btLowBattAlertSig, "").Label("低电量提醒").OnChange(func() {
 												persistBLE()
 											})

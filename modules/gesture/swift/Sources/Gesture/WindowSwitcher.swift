@@ -45,7 +45,16 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor private var globalClickMonitor: Any?
     @MainActor private var localClickMonitor: Any?
 
-    @MainActor private weak var selectedCardView: SwitcherCardView?
+    @MainActor
+    private protocol SwitcherItemView: NSView {
+        var entry: AppEntry { get }
+        var bundleID: String { get }
+        func setHovered(_ hovered: Bool)
+        func setUnreadBadge(_ text: String?)
+        func updateEntry(_ newEntry: AppEntry)
+    }
+
+    @MainActor private weak var selectedCardView: (any SwitcherItemView)?
     @MainActor private var hoveredBundleID: String?
     @MainActor private var subPanelHideWork: DispatchWorkItem?
     @MainActor private var subPanelGen: UInt64 = 0
@@ -63,14 +72,143 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor private var windowCacheByPID: [pid_t: [WindowEntry]] = [:]
     @MainActor private var badgeCacheByBundle: [String: String] = [:]
     @MainActor private var cardViewsByBundle: [String: SwitcherCardView] = [:]
-    @MainActor private var orderedCardViews: [SwitcherCardView] = []
+    @MainActor private var badgeViewsByBundle: [String: any SwitcherItemView] = [:]
+    @MainActor private var orderedCardViews: [any SwitcherItemView] = []
     @MainActor private var activeGridColumns: Int = 5
     @MainActor private var axRefreshGen: UInt64 = 0
+
+    private var appActivateObserver: NSObjectProtocol?
+    @MainActor private var mruBundleIDs: [String] = []
+    @MainActor private var isHoldSession = false
+    @MainActor private var isCompactMRUMode = false
+    @MainActor private var holdPinnedByMouse = false
+    @MainActor private var pendingHoldShowWork: DispatchWorkItem?
+    @MainActor private var keyboardSubPanelWork: DispatchWorkItem?
+    @MainActor private var panelShownAt: CFAbsoluteTime = 0
 
     private let cardWidth: CGFloat = 172
     private let cardHeight: CGFloat = 58
     private let cardGap: CGFloat = 10
     private let outerPad: CGFloat = 18
+
+    init() {
+        if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, !frontID.isEmpty {
+            MainActor.assumeIsolated {
+                mruBundleIDs = [frontID]
+            }
+        }
+        appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self else { return }
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let bid = app.bundleIdentifier, !bid.isEmpty else { return }
+            MainActor.assumeIsolated {
+                self.recordActivatedBundle(bid)
+            }
+        }
+    }
+
+    deinit {
+        if let obs = appActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
+
+    @MainActor
+    private func recordActivatedBundle(_ bundleID: String) {
+        mruBundleIDs.removeAll { $0 == bundleID }
+        mruBundleIDs.insert(bundleID, at: 0)
+        if mruBundleIDs.count > 20 {
+            mruBundleIDs.removeLast(mruBundleIDs.count - 20)
+        }
+    }
+
+    @MainActor
+    private func previousActiveBundleID() -> String? {
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        for bid in mruBundleIDs where bid != front {
+            if !NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty {
+                return bid
+            }
+        }
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            if let bid = app.bundleIdentifier, !bid.isEmpty, bid != front {
+                return bid
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    func beginOrStepHoldSession(
+        pinnedApps: [AppInfo],
+        runningAppOrder: [String],
+        backward: Bool,
+        onPinAction: @escaping (String, String, String) -> Void
+    ) {
+        self.pinnedApps = pinnedApps
+        self.runningAppOrder = runningAppOrder
+        self.onPinAction = onPinAction
+
+        if !isHoldSession && !(panel?.isVisible ?? false) {
+            isHoldSession = true
+            holdPinnedByMouse = false
+            pendingHoldShowWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.isHoldSession else { return }
+                self.pendingHoldShowWork = nil
+                self.showCompactMRU(initialBackward: backward)
+            }
+            pendingHoldShowWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        } else if let work = pendingHoldShowWork {
+            work.cancel()
+            pendingHoldShowWork = nil
+            showCompactMRU(initialBackward: false)
+            stepSelection(backward: backward)
+        } else if panel?.isVisible == true {
+            stepSelection(backward: backward)
+        }
+    }
+
+    @MainActor
+    func stepHoldSelection(backward: Bool) {
+        guard panel?.isVisible == true else { return }
+        stepSelection(backward: backward)
+    }
+
+    @MainActor
+    func commitHoldSessionOnModifierRelease() {
+        guard isHoldSession else { return }
+        if holdPinnedByMouse {
+            isHoldSession = false
+            return
+        }
+        if let work = pendingHoldShowWork {
+            work.cancel()
+            pendingHoldShowWork = nil
+            isHoldSession = false
+            if let prevID = previousActiveBundleID(),
+               let app = NSRunningApplication.runningApplications(withBundleIdentifier: prevID).first {
+                if app.isHidden {
+                    app.unhide()
+                }
+                app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            }
+            return
+        }
+        isHoldSession = false
+        if panel?.isVisible == true {
+            if let entry = selectedCardView?.entry ?? currentEntries.first {
+                activateApp(entry)
+            } else {
+                hide()
+            }
+        }
+    }
 
     @MainActor
     func toggle(pinnedApps: [AppInfo], runningAppOrder: [String], onPinAction: @escaping (String, String, String) -> Void) {
@@ -81,7 +219,24 @@ final class WindowSwitcherController: @unchecked Sendable {
             hide()
             return
         }
+        isCompactMRUMode = false
+        isHoldSession = false
+        holdPinnedByMouse = false
         show()
+    }
+
+    @MainActor
+    func toggleCompact(pinnedApps: [AppInfo], runningAppOrder: [String], onPinAction: @escaping (String, String, String) -> Void) {
+        self.pinnedApps = pinnedApps
+        self.runningAppOrder = runningAppOrder
+        self.onPinAction = onPinAction
+        if let panel, panel.isVisible {
+            hide()
+            return
+        }
+        isHoldSession = false
+        holdPinnedByMouse = false
+        showCompactMRU(initialBackward: false)
     }
 
     @MainActor
@@ -95,6 +250,13 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor
     func hide() {
+        pendingHoldShowWork?.cancel()
+        pendingHoldShowWork = nil
+        keyboardSubPanelWork?.cancel()
+        keyboardSubPanelWork = nil
+        isHoldSession = false
+        isCompactMRUMode = false
+        holdPinnedByMouse = false
         subPanelHideWork?.cancel()
         subPanelHideWork = nil
         subPanelGen &+= 1
@@ -114,6 +276,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         draggingTargetIndex = nil
         axRefreshGen &+= 1
         cardViewsByBundle = [:]
+        badgeViewsByBundle = [:]
         orderedCardViews = []
     }
 
@@ -141,7 +304,31 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
+    private func showCompactMRU(initialBackward: Bool) {
+        panelShownAt = CFAbsoluteTimeGetCurrent()
+        ensurePanel()
+        rebuildCompactMRUContent()
+        if orderedCardViews.count >= 2 {
+            let idx = initialBackward ? (orderedCardViews.count - 1) : 1
+            selectCardByKeyboard(at: idx)
+        } else if !orderedCardViews.isEmpty {
+            selectCardByKeyboard(at: 0)
+        }
+        installMonitors()
+        if let frame = panel?.frame {
+            let pHeight = NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
+            frameLock.lock()
+            visibleFrameCocoa = frame
+            cachedPrimaryHeight = pHeight
+            frameLock.unlock()
+        }
+        panel?.orderFrontRegardless()
+    }
+
+    @MainActor
     private func show() {
+        panelShownAt = CFAbsoluteTimeGetCurrent()
+        isCompactMRUMode = false
         ensurePanel()
         rebuildContent(keepingFrameOrigin: false)
         installMonitors()
@@ -216,6 +403,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         axRefreshGen &+= 1
         let refreshGen = axRefreshGen
         cardViewsByBundle = [:]
+        badgeViewsByBundle = [:]
         orderedCardViews = []
         let (entries, externalTargets) = collectFastEntries()
         currentEntries = entries
@@ -354,6 +542,224 @@ final class WindowSwitcherController: @unchecked Sendable {
         root.addSubview(scroll)
         panel.contentView = effect
 
+        refreshWindowsAsync(targets: externalTargets, expectedGen: refreshGen)
+        refreshDockBadgesAsync(expectedGen: refreshGen)
+    }
+
+    @MainActor
+    private func collectMRUEntries() -> ([AppEntry], [(bundleID: String, pid: pid_t, cgList: [CGWinInfo])]) {
+        let selfID = Bundle.main.bundleIdentifier
+        var runningByBundle: [String: NSRunningApplication] = [:]
+        var activePIDs = Set<pid_t>()
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular else { continue }
+            activePIDs.insert(app.processIdentifier)
+            guard let bid = app.bundleIdentifier, !bid.isEmpty, bid != selfID else { continue }
+            if runningByBundle[bid] == nil {
+                runningByBundle[bid] = app
+            }
+        }
+        windowCacheByPID = windowCacheByPID.filter { activePIDs.contains($0.key) }
+
+        let selfWins = Self.selfWindowEntries()
+        let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        if let selfID, !selfID.isEmpty, (!selfWins.isEmpty || frontID == selfID) {
+            runningByBundle[selfID] = NSRunningApplication.current
+        }
+
+        let cgWindowsByPID = Self.collectCGWindowsByPID()
+        var orderedBundles: [String] = []
+        var seen = Set<String>()
+        if !frontID.isEmpty, runningByBundle[frontID] != nil, seen.insert(frontID).inserted {
+            orderedBundles.append(frontID)
+        }
+        for bid in mruBundleIDs where runningByBundle[bid] != nil {
+            if seen.insert(bid).inserted {
+                orderedBundles.append(bid)
+            }
+        }
+        let remaining = runningByBundle.keys
+            .filter { !seen.contains($0) }
+            .sorted { lhs, rhs in
+                let ln = runningByBundle[lhs]?.localizedName ?? lhs
+                let rn = runningByBundle[rhs]?.localizedName ?? rhs
+                let cmp = ln.localizedCaseInsensitiveCompare(rn)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs < rhs
+            }
+        orderedBundles.append(contentsOf: remaining)
+
+        var entries: [AppEntry] = []
+        var externalTargets: [(bundleID: String, pid: pid_t, cgList: [CGWinInfo])] = []
+        for bid in orderedBundles {
+            guard let runApp = runningByBundle[bid] else { continue }
+            let name = runApp.localizedName ?? bid
+            let icon = iconForApp(bundleID: bid, runningApp: runApp)
+            let windows: [WindowEntry]
+            if bid == selfID {
+                windows = selfWins
+            } else {
+                let pid = runApp.processIdentifier
+                let cgList = cgWindowsByPID[pid] ?? []
+                if let cached = windowCacheByPID[pid] {
+                    windows = cached
+                } else {
+                    windows = cgList.enumerated().map { idx, cg in
+                        let title = cg.name.isEmpty ? "窗口 \(idx + 1)" : cg.name
+                        return WindowEntry(
+                            title: title,
+                            axElement: nil,
+                            nsWindow: nil,
+                            minimized: false,
+                            frame: cg.frame,
+                            cgWindowID: cg.id
+                        )
+                    }
+                }
+                externalTargets.append((bundleID: bid, pid: pid, cgList: cgList))
+            }
+            entries.append(AppEntry(
+                bundleID: bid,
+                name: name,
+                icon: icon,
+                isPinned: false,
+                isRunning: true,
+                runningApp: runApp,
+                windows: windows,
+                shortcutIndex: nil
+            ))
+        }
+        return (entries, externalTargets)
+    }
+
+    @MainActor
+    private func rebuildCompactMRUContent() {
+        guard let panel else { return }
+        hideSubPanelImmediately()
+        isCompactMRUMode = true
+        pinnedCardViews = []
+        runningCardViews = []
+        draggingOriginalIndex = nil
+        draggingTargetIndex = nil
+        axRefreshGen &+= 1
+        let refreshGen = axRefreshGen
+        cardViewsByBundle = [:]
+        badgeViewsByBundle = [:]
+        orderedCardViews = []
+        selectedCardView = nil
+
+        let (entries, externalTargets) = collectMRUEntries()
+        currentEntries = entries
+
+        let mouseLoc = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSPointInRect(mouseLoc, $0.frame) } ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let tileW: CGFloat = 86
+        let tileH: CGFloat = 92
+        let tileGap: CGFloat = 8
+        let pad: CGFloat = 16
+        let footerH: CGFloat = 18
+
+        let count = max(1, entries.count)
+        let rawRowW = CGFloat(count) * tileW + CGFloat(max(0, count - 1)) * tileGap
+        let maxStripW = max(248, visible.width - 80 - pad * 2)
+        let stripW = min(rawRowW, maxStripW)
+        let totalW = max(280, stripW + pad * 2)
+        let totalH = pad + tileH + 8 + footerH + 10
+
+        let origin = NSPoint(
+            x: visible.midX - totalW * 0.5,
+            y: visible.minY + (visible.height - totalH) * 0.54
+        )
+        panel.setFrame(NSRect(x: origin.x, y: origin.y, width: totalW, height: totalH), display: false)
+
+        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: totalW, height: totalH))
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 18
+        effect.layer?.masksToBounds = true
+        effect.layer?.borderWidth = 1.0
+        effect.layer?.borderColor = SwitcherTheme.panelBorder
+
+        let root = NSView(frame: effect.bounds)
+        root.autoresizingMask = [.width, .height]
+        effect.addSubview(root)
+
+        let scrollW = totalW - pad * 2
+        let scroll = NSScrollView(frame: NSRect(x: pad, y: 10 + footerH + 8, width: scrollW, height: tileH))
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = false
+        scroll.hasHorizontalScroller = (rawRowW > scrollW + 1)
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+
+        let docW = max(rawRowW, scrollW)
+        let docView = NSView(frame: NSRect(x: 0, y: 0, width: docW, height: tileH))
+        let startX = entries.isEmpty ? 0 : max(0, (docW - rawRowW) * 0.5)
+
+        if entries.isEmpty {
+            let empty = NSTextField(labelWithString: "暂无运行中的应用")
+            empty.font = NSFont.systemFont(ofSize: 13)
+            empty.textColor = .secondaryLabelColor
+            empty.alignment = .center
+            empty.frame = NSRect(x: 0, y: (tileH - 20) * 0.5, width: docW, height: 20)
+            docView.addSubview(empty)
+        } else {
+            for (idx, entry) in entries.enumerated() {
+                let x = startX + CGFloat(idx) * (tileW + tileGap)
+                let tile = CompactMRUTileView(
+                    frame: NSRect(x: x, y: 0, width: tileW, height: tileH),
+                    entry: entry,
+                    onHover: { [weak self] item in
+                        guard let self else { return }
+                        if CFAbsoluteTimeGetCurrent() - self.panelShownAt <= 0.20 { return }
+                        self.keyboardSubPanelWork?.cancel()
+                        self.keyboardSubPanelWork = nil
+                        self.subPanelHideWork?.cancel()
+                        self.subPanelHideWork = nil
+                        self.selectedCardView?.setHovered(false)
+                        item.setHovered(true)
+                        self.selectedCardView = item
+                        let liveEntry = item.entry
+                        if liveEntry.windows.count >= 2 {
+                            if self.isHoldSession {
+                                self.holdPinnedByMouse = true
+                            }
+                            self.showSubPanel(for: liveEntry, anchorCard: item)
+                        } else {
+                            self.hideSubPanelImmediately()
+                        }
+                    },
+                    onHoverExit: { [weak self] _ in
+                        self?.scheduleSubPanelHide()
+                    },
+                    onActivate: { [weak self] item in
+                        self?.activateApp(item.entry)
+                    }
+                )
+                if let cachedBadge = badgeCacheByBundle[entry.bundleID], !cachedBadge.isEmpty {
+                    tile.setUnreadBadge(cachedBadge)
+                }
+                orderedCardViews.append(tile)
+                badgeViewsByBundle[entry.bundleID] = tile
+                docView.addSubview(tile)
+            }
+        }
+
+        scroll.documentView = docView
+        root.addSubview(scroll)
+
+        let footer = NSTextField(labelWithString: "Tab / ⇧Tab 切换 · 悬停多窗口 · 松开即切 · Esc 取消")
+        footer.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        footer.textColor = .secondaryLabelColor
+        footer.alignment = .center
+        footer.frame = NSRect(x: pad, y: 10, width: scrollW, height: footerH)
+        root.addSubview(footer)
+
+        panel.contentView = effect
         refreshWindowsAsync(targets: externalTargets, expectedGen: refreshGen)
         refreshDockBadgesAsync(expectedGen: refreshGen)
     }
@@ -523,6 +929,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             }
             orderedCardViews.append(card)
             cardViewsByBundle[entry.bundleID] = card
+            badgeViewsByBundle[entry.bundleID] = card
             container.addSubview(card)
         }
         let rows = (entries.count + columns - 1) / columns
@@ -1021,7 +1428,14 @@ final class WindowSwitcherController: @unchecked Sendable {
                                 shortcutIndex: old.shortcutIndex
                             )
                             self.currentEntries[idx] = updated
-                            self.cardViewsByBundle[bid]?.updateEntry(updated)
+                            self.badgeViewsByBundle[bid]?.updateEntry(updated)
+                            if self.isCompactMRUMode,
+                               let sel = self.selectedCardView,
+                               sel.bundleID == bid,
+                               updated.windows.count >= 2,
+                               self.subPanel?.isVisible != true {
+                                self.showSubPanel(for: updated, anchorCard: sel)
+                            }
                         }
                     }
                 }
@@ -1036,8 +1450,8 @@ final class WindowSwitcherController: @unchecked Sendable {
             await MainActor.run { [weak self] in
                 guard let self, self.axRefreshGen == expectedGen, self.panel?.isVisible == true else { return }
                 self.badgeCacheByBundle = badges
-                for (bid, card) in self.cardViewsByBundle {
-                    card.setUnreadBadge(badges[bid])
+                for (bid, view) in self.badgeViewsByBundle {
+                    view.setUnreadBadge(badges[bid])
                 }
             }
         }
@@ -1349,6 +1763,21 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
+    @discardableResult
+    private func stepSelection(backward: Bool) -> Bool {
+        guard !orderedCardViews.isEmpty else { return false }
+        let cur = selectedCardView.flatMap { sel in orderedCardViews.firstIndex(where: { $0 === sel }) }
+        let next: Int
+        if let cur {
+            next = (cur + (backward ? -1 : 1) + orderedCardViews.count) % orderedCardViews.count
+        } else {
+            next = backward ? orderedCardViews.count - 1 : 0
+        }
+        selectCardByKeyboard(at: next)
+        return true
+    }
+
+    @MainActor
     private func handleKeyEvent(_ ev: NSEvent) -> Bool {
         guard let panel, panel.isVisible else { return false }
         switch ev.keyCode {
@@ -1362,18 +1791,18 @@ final class WindowSwitcherController: @unchecked Sendable {
             }
             return false
         case 48: // Tab
-            guard !orderedCardViews.isEmpty else { return false }
-            let backward = ev.modifierFlags.contains(.shift)
-            let cur = selectedCardView.flatMap { sel in orderedCardViews.firstIndex(where: { $0 === sel }) }
-            let next: Int
-            if let cur {
-                next = (cur + (backward ? -1 : 1) + orderedCardViews.count) % orderedCardViews.count
-            } else {
-                next = backward ? orderedCardViews.count - 1 : 0
-            }
-            selectCardByKeyboard(at: next)
-            return true
+            return stepSelection(backward: ev.modifierFlags.contains(.shift))
         case 123, 124, 125, 126: // Left, Right, Down, Up
+            if isCompactMRUMode {
+                switch ev.keyCode {
+                case 123: // Left
+                    return stepSelection(backward: true)
+                case 124: // Right
+                    return stepSelection(backward: false)
+                default:
+                    return true
+                }
+            }
             guard !orderedCardViews.isEmpty else { return false }
             let cur = selectedCardView.flatMap { sel in orderedCardViews.firstIndex(where: { $0 === sel }) }
             let next: Int
@@ -1396,7 +1825,8 @@ final class WindowSwitcherController: @unchecked Sendable {
         default:
             break
         }
-        if let chars = ev.charactersIgnoringModifiers, chars.count == 1,
+        if !isCompactMRUMode,
+           let chars = ev.charactersIgnoringModifiers, chars.count == 1,
            let num = Int(chars), num >= 1 && num <= 9 {
             if let entry = currentEntries.first(where: { $0.shortcutIndex == num }) {
                 activateApp(entry)
@@ -1410,6 +1840,8 @@ final class WindowSwitcherController: @unchecked Sendable {
     private func selectCardByKeyboard(at index: Int) {
         guard index >= 0 && index < orderedCardViews.count else { return }
         let card = orderedCardViews[index]
+        keyboardSubPanelWork?.cancel()
+        keyboardSubPanelWork = nil
         subPanelHideWork?.cancel()
         subPanelHideWork = nil
         selectedCardView?.setHovered(false)
@@ -1417,6 +1849,20 @@ final class WindowSwitcherController: @unchecked Sendable {
         selectedCardView = card
         card.scrollToVisible(card.bounds)
         hideSubPanelImmediately()
+        if isCompactMRUMode && card.entry.windows.count >= 2 {
+            let work = DispatchWorkItem { [weak self, weak card] in
+                guard let self, let card,
+                      self.panel?.isVisible == true,
+                      self.isCompactMRUMode,
+                      self.selectedCardView === card else { return }
+                let liveEntry = card.entry
+                if liveEntry.windows.count >= 2 {
+                    self.showSubPanel(for: liveEntry, anchorCard: card)
+                }
+            }
+            keyboardSubPanelWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+        }
     }
 
     private final class FlippedView: NSView {
@@ -1446,7 +1892,153 @@ final class WindowSwitcherController: @unchecked Sendable {
         override func mouseExited(with event: NSEvent) { onHoverChange(false) }
     }
 
-    private final class SwitcherCardView: NSView {
+    private final class CompactMRUTileView: NSView, SwitcherItemView {
+        private(set) var entry: AppEntry
+        var bundleID: String { entry.bundleID }
+        private let onHover: (CompactMRUTileView) -> Void
+        private let onHoverExit: (CompactMRUTileView) -> Void
+        private let onActivate: (CompactMRUTileView) -> Void
+        private var trackingArea: NSTrackingArea?
+        private weak var nameLabel: NSTextField?
+        private var unreadBadgeView: NSView?
+        private var countBadgeView: NSTextField?
+
+        init(
+            frame: NSRect,
+            entry: AppEntry,
+            onHover: @escaping (CompactMRUTileView) -> Void,
+            onHoverExit: @escaping (CompactMRUTileView) -> Void,
+            onActivate: @escaping (CompactMRUTileView) -> Void
+        ) {
+            self.entry = entry
+            self.onHover = onHover
+            self.onHoverExit = onHoverExit
+            self.onActivate = onActivate
+            super.init(frame: frame)
+
+            wantsLayer = true
+            layer?.cornerRadius = 12
+            layer?.borderWidth = 1.0
+
+            let iconSize: CGFloat = 48
+            let iconX = (frame.width - iconSize) * 0.5
+            let iconY = frame.height - 10 - iconSize
+            let iconView = NSImageView(frame: NSRect(x: iconX, y: iconY, width: iconSize, height: iconSize))
+            iconView.image = entry.icon
+            iconView.imageScaling = .scaleProportionallyUpOrDown
+            addSubview(iconView)
+
+            let countBadge = NSTextField(labelWithString: "")
+            countBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .bold)
+            countBadge.textColor = .white
+            countBadge.alignment = .center
+            countBadge.wantsLayer = true
+            countBadge.layer?.cornerRadius = 7
+            countBadge.layer?.backgroundColor = SwitcherTheme.countBadgeBg
+            countBadge.frame = NSRect(x: 6, y: frame.height - 20, width: 18, height: 14)
+            addSubview(countBadge)
+            self.countBadgeView = countBadge
+
+            let unreadBadge = NSView(frame: NSRect(x: iconX + iconSize - 12, y: iconY + iconSize - 14, width: 16, height: 16))
+            unreadBadge.wantsLayer = true
+            unreadBadge.layer?.backgroundColor = NSColor.systemRed.cgColor
+            unreadBadge.layer?.cornerRadius = 8
+            unreadBadge.layer?.borderWidth = 1
+            unreadBadge.layer?.borderColor = SwitcherTheme.unreadRingBorder
+            unreadBadge.isHidden = true
+            let unreadLabel = NSTextField(labelWithString: "")
+            unreadLabel.tag = 901
+            unreadLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .bold)
+            unreadLabel.textColor = .white
+            unreadLabel.alignment = .center
+            unreadLabel.frame = NSRect(x: 0, y: 1.5, width: 16, height: 13)
+            unreadBadge.addSubview(unreadLabel)
+            addSubview(unreadBadge)
+            self.unreadBadgeView = unreadBadge
+
+            let nameLabel = NSTextField(labelWithString: entry.name)
+            nameLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+            nameLabel.textColor = .labelColor
+            nameLabel.alignment = .center
+            nameLabel.lineBreakMode = .byTruncatingTail
+            nameLabel.frame = NSRect(x: 5, y: 8, width: frame.width - 10, height: 16)
+            addSubview(nameLabel)
+            self.nameLabel = nameLabel
+
+            refreshCountBadge()
+            setHovered(false)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        private func refreshCountBadge() {
+            guard let countBadgeView else { return }
+            if entry.windows.count >= 2 {
+                countBadgeView.stringValue = "\(entry.windows.count)"
+                countBadgeView.isHidden = false
+            } else {
+                countBadgeView.isHidden = true
+            }
+        }
+
+        func updateEntry(_ newEntry: AppEntry) {
+            self.entry = newEntry
+            refreshCountBadge()
+        }
+
+        func setHovered(_ hovered: Bool) {
+            layer?.backgroundColor = SwitcherTheme.cardFill(running: true, selected: hovered, dragged: false)
+            layer?.borderColor = SwitcherTheme.cardBorder(pinned: false, selected: hovered, dragged: false)
+            nameLabel?.font = NSFont.systemFont(ofSize: 11.5, weight: hovered ? .semibold : .medium)
+        }
+
+        func setUnreadBadge(_ text: String?) {
+            guard let badge = unreadBadgeView else { return }
+            let clean = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if clean.isEmpty {
+                badge.isHidden = true
+                return
+            }
+            let display = clean.count > 4 ? "99+" : clean
+            if let lbl = badge.viewWithTag(901) as? NSTextField {
+                lbl.stringValue = display
+                let w = max(16, ceil(lbl.intrinsicContentSize.width) + 7)
+                let iconSize: CGFloat = 48
+                let iconX = (bounds.width - iconSize) * 0.5
+                let iconY = bounds.height - 10 - iconSize
+                badge.frame = NSRect(x: iconX + iconSize - w * 0.65, y: iconY + iconSize - 14, width: w, height: 16)
+                lbl.frame = NSRect(x: 0, y: 1.5, width: w, height: 13)
+            }
+            badge.isHidden = false
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let trackingArea { removeTrackingArea(trackingArea) }
+            let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+            addTrackingArea(area)
+            trackingArea = area
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            onHover(self)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            onHoverExit(self)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            if event.buttonNumber == 0 {
+                let loc = convert(event.locationInWindow, from: nil)
+                if bounds.contains(loc) {
+                    onActivate(self)
+                }
+            }
+        }
+    }
+
+    private final class SwitcherCardView: NSView, SwitcherItemView {
         private(set) var entry: AppEntry
         private let onHover: (SwitcherCardView) -> Void
         private let onHoverExit: (SwitcherCardView) -> Void

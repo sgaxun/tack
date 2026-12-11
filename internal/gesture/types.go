@@ -145,10 +145,11 @@ type Config struct {
 	Rules          []Rule        `json:"rules"`
 	ButtonsEnabled bool          `json:"buttonsEnabled"`
 	Buttons        []ButtonRule  `json:"buttons,omitempty"`
-	ReverseScroll    bool          `json:"reverseScroll,omitempty"`
-	ScrollSpeed      float64       `json:"scrollSpeed,omitempty"`
-	SwitcherShortcut string        `json:"switcherShortcut,omitempty"`
-	Excluded         []ExcludedApp `json:"excluded"`
+	ReverseScroll        bool          `json:"reverseScroll,omitempty"`
+	ScrollSpeed          float64       `json:"scrollSpeed,omitempty"`
+	SwitcherShortcut     string        `json:"switcherShortcut,omitempty"`
+	SwitcherShortcutMode string        `json:"switcherShortcutMode,omitempty"`
+	Excluded             []ExcludedApp `json:"excluded"`
 	PinnedApps      []PinnedApp   `json:"pinnedApps,omitempty"`
 	RunningAppOrder []string      `json:"runningAppOrder,omitempty"`
 }
@@ -284,6 +285,9 @@ func NormalizeConfig(c *Config) {
 	}
 	if c.TrailWidth <= 0 {
 		c.TrailWidth = def.TrailWidth
+	}
+	if c.SwitcherShortcutMode != "compact" {
+		c.SwitcherShortcutMode = "grid"
 	}
 	if c.ScrollSpeed <= 0 || math.IsNaN(c.ScrollSpeed) || math.IsInf(c.ScrollSpeed, 0) {
 		c.ScrollSpeed = 1.0
