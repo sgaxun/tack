@@ -36,7 +36,9 @@ final class ControlCenterController: NSObject {
         syncExternalBrightness: false,
         displayPresets: [],
         showBluetoothDevices: false,
-        bluetoothDevices: []
+        bluetoothDevices: [],
+        screenCleanActive: false,
+        keyboardLockActive: false
     )
 
     var onAction: ((String, String) -> Void)?
@@ -72,6 +74,8 @@ final class ControlCenterController: NSObject {
     private var inputTile: TileButton?
     private var gestureTile: TileButton?
     private var keepAwakeTile: TileButton?
+    private var screenCleanTile: TileButton?
+    private var keyboardLockTile: TileButton?
     private var updateBadgeView: NSView?
     private var updateLabel: NSTextField?
 
@@ -351,6 +355,42 @@ final class ControlCenterController: NSObject {
         keepAwakeTileView.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
         keepAwakeTileView.heightAnchor.constraint(equalToConstant: 54).isActive = true
 
+        // 2.6 Clean & Lock Quick Tiles (2 columns)
+        let cleanLockRow = NSStackView()
+        cleanLockRow.orientation = .horizontal
+        cleanLockRow.spacing = 8
+        cleanLockRow.distribution = .fillEqually
+
+        let screenCleanTileView = TileButton(
+            title: "屏幕清洁",
+            subtitle: "点击开启",
+            symbolName: "sparkles",
+            hasDropdown: false,
+            activeColor: .systemIndigo
+        )
+        screenCleanTileView.onTap = { [weak self] in
+            self?.emit("cc_toggle_screen_clean")
+        }
+        screenCleanTile = screenCleanTileView
+
+        let keyboardLockTileView = TileButton(
+            title: "锁定键盘",
+            subtitle: "点击锁定",
+            symbolName: "lock.fill",
+            hasDropdown: false,
+            activeColor: .systemPurple
+        )
+        keyboardLockTileView.onTap = { [weak self] in
+            self?.emit("cc_toggle_keyboard_lock")
+        }
+        keyboardLockTile = keyboardLockTileView
+
+        cleanLockRow.addArrangedSubview(screenCleanTileView)
+        cleanLockRow.addArrangedSubview(keyboardLockTileView)
+        cleanLockRow.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        screenCleanTileView.heightAnchor.constraint(equalToConstant: 54).isActive = true
+        keyboardLockTileView.heightAnchor.constraint(equalToConstant: 54).isActive = true
+
         // 3. Footer card
         let footerCard = makeCardView()
         let footerStack = NSStackView()
@@ -407,6 +447,7 @@ final class ControlCenterController: NSObject {
         root.addArrangedSubview(bleCard)
         root.addArrangedSubview(tilesRow)
         root.addArrangedSubview(keepAwakeTileView)
+        root.addArrangedSubview(cleanLockRow)
         root.addArrangedSubview(footerCard)
 
         p.contentView = effect
@@ -484,6 +525,9 @@ final class ControlCenterController: NSObject {
             let preset = s.keepAwakeDurationMin <= 0 ? "不限时" : "\(s.keepAwakeDurationMin / 60)h"
             keepAwakeTile?.setActive(false, subtitle: "已关闭 · \(modeText) (\(preset))")
         }
+
+        screenCleanTile?.setActive(s.screenCleanActive, subtitle: s.screenCleanActive ? "清洁中" : "点击开启")
+        keyboardLockTile?.setActive(s.keyboardLockActive, subtitle: s.keyboardLockActive ? "已锁定" : "点击锁定")
 
         if s.updateAvailable {
             updateLabel?.stringValue = s.updateVersion.isEmpty ? "发现新版本…" : "更新到 \(s.updateVersion)…"

@@ -55,6 +55,16 @@ final class MacGestureService: Service, @unchecked Sendable {
         keyboardBacklightHotkeyOpt: false,
         keyboardBacklightHotkeyCtrl: false,
         keyboardBacklightHotkeyShift: false,
+        screenCleanHotkeyKey: "",
+        screenCleanHotkeyCmd: false,
+        screenCleanHotkeyOpt: false,
+        screenCleanHotkeyCtrl: false,
+        screenCleanHotkeyShift: false,
+        keyboardLockHotkeyKey: "",
+        keyboardLockHotkeyCmd: false,
+        keyboardLockHotkeyOpt: false,
+        keyboardLockHotkeyCtrl: false,
+        keyboardLockHotkeyShift: false,
         pinnedApps: [],
         runningAppOrder: []
     )
@@ -92,6 +102,7 @@ final class MacGestureService: Service, @unchecked Sendable {
     private let bleController = BLEUnlockController()
     private let btDevicesController = BluetoothDevicesController()
     private let keepAwakeController = KeepAwakeController()
+    private let cleanLockController = CleanLockController()
     private let displayManager = DisplayManager()
     @MainActor
     private lazy var controlCenter = ControlCenterController()
@@ -117,6 +128,13 @@ final class MacGestureService: Service, @unchecked Sendable {
             let callback = self.auxEventHandler ?? self.onEvent
             self.lock.unlock()
             callback?(Event(kind: "keep_awake_changed", x: 0, y: 0, bundleID: "", extra: ""))
+        }
+        cleanLockController.onStatusChange = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let callback = self.auxEventHandler ?? self.onEvent
+            self.lock.unlock()
+            callback?(Event(kind: "clean_lock_changed", x: 0, y: 0, bundleID: "", extra: ""))
         }
         displayManager.onDisplaysChanged = { [weak self] in
             guard let self else { return }
@@ -153,6 +171,7 @@ final class MacGestureService: Service, @unchecked Sendable {
         if let obs = appObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
+        cleanLockController.stop()
         stop()
     }
 
@@ -667,6 +686,14 @@ final class MacGestureService: Service, @unchecked Sendable {
                     callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: name))
                 }
 
+            case "screen_clean":
+                let cur = self.cleanLockController.getStatus().screenCleanActive
+                try? self.setScreenClean(active: !cur)
+
+            case "lock_keyboard":
+                let cur = self.cleanLockController.getStatus().keyboardLockActive
+                try? self.setKeyboardLock(active: !cur)
+
             default:
                 break
             }
@@ -767,6 +794,79 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     func getKeepAwakeStatus() throws -> KeepAwakeStatus {
         keepAwakeController.getStatus()
+    }
+
+    private func resolveHotkeyParams(
+        key: String,
+        cmd: Bool,
+        opt: Bool,
+        ctrl: Bool,
+        shift: Bool
+    ) -> (CGKeyCode?, CGEventFlags, String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let code = Self.virtualKeyCode(for: trimmed) else {
+            return (nil, [], "")
+        }
+        var flags: CGEventFlags = []
+        var label = ""
+        if ctrl { flags.insert(.maskControl); label += "⌃" }
+        if opt { flags.insert(.maskAlternate); label += "⌥" }
+        if shift { flags.insert(.maskShift); label += "⇧" }
+        if cmd { flags.insert(.maskCommand); label += "⌘" }
+        label += trimmed.uppercased()
+        return (code, flags, label)
+    }
+
+    func setScreenClean(active: Bool) throws {
+        if active {
+            DispatchQueue.main.async { [weak self] in
+                self?.controlCenter.hide()
+            }
+        }
+        lock.lock()
+        let cfg = config
+        lock.unlock()
+        let (code, flags, label) = resolveHotkeyParams(
+            key: cfg.screenCleanHotkeyKey,
+            cmd: cfg.screenCleanHotkeyCmd,
+            opt: cfg.screenCleanHotkeyOpt,
+            ctrl: cfg.screenCleanHotkeyCtrl,
+            shift: cfg.screenCleanHotkeyShift
+        )
+        try cleanLockController.setScreenClean(
+            active: active,
+            hotkeyKeyCode: code,
+            hotkeyFlags: flags,
+            hotkeyLabel: label
+        )
+    }
+
+    func setKeyboardLock(active: Bool) throws {
+        if active {
+            DispatchQueue.main.async { [weak self] in
+                self?.controlCenter.hide()
+            }
+        }
+        lock.lock()
+        let cfg = config
+        lock.unlock()
+        let (code, flags, label) = resolveHotkeyParams(
+            key: cfg.keyboardLockHotkeyKey,
+            cmd: cfg.keyboardLockHotkeyCmd,
+            opt: cfg.keyboardLockHotkeyOpt,
+            ctrl: cfg.keyboardLockHotkeyCtrl,
+            shift: cfg.keyboardLockHotkeyShift
+        )
+        try cleanLockController.setKeyboardLock(
+            active: active,
+            hotkeyKeyCode: code,
+            hotkeyFlags: flags,
+            hotkeyLabel: label
+        )
+    }
+
+    func getCleanLockStatus() throws -> CleanLockStatus {
+        cleanLockController.getStatus()
     }
 
     func getDisplays() throws -> [DisplayInfo] {
@@ -1131,6 +1231,46 @@ final class MacGestureService: Service, @unchecked Sendable {
                     if cfg.keyboardBacklightHotkeyShift { wantFlags.insert(.maskShift) }
                     if masked == wantFlags {
                         callback?(Event(kind: "keyboard_backlight_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
+                        return nil
+                    }
+                }
+            }
+        }
+
+        if type == .keyDown && !tracking && !cfg.screenCleanHotkeyKey.isEmpty {
+            let isSelfFront = (Bundle.main.bundleIdentifier != nil && frontBundleID == Bundle.main.bundleIdentifier)
+            if !isSelfFront {
+                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+                   let wantCode = Self.virtualKeyCode(for: cfg.screenCleanHotkeyKey),
+                   CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
+                    let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
+                    var wantFlags: CGEventFlags = []
+                    if cfg.screenCleanHotkeyCmd { wantFlags.insert(.maskCommand) }
+                    if cfg.screenCleanHotkeyOpt { wantFlags.insert(.maskAlternate) }
+                    if cfg.screenCleanHotkeyCtrl { wantFlags.insert(.maskControl) }
+                    if cfg.screenCleanHotkeyShift { wantFlags.insert(.maskShift) }
+                    if masked == wantFlags {
+                        callback?(Event(kind: "screen_clean_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
+                        return nil
+                    }
+                }
+            }
+        }
+
+        if type == .keyDown && !tracking && !cfg.keyboardLockHotkeyKey.isEmpty {
+            let isSelfFront = (Bundle.main.bundleIdentifier != nil && frontBundleID == Bundle.main.bundleIdentifier)
+            if !isSelfFront {
+                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+                   let wantCode = Self.virtualKeyCode(for: cfg.keyboardLockHotkeyKey),
+                   CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
+                    let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
+                    var wantFlags: CGEventFlags = []
+                    if cfg.keyboardLockHotkeyCmd { wantFlags.insert(.maskCommand) }
+                    if cfg.keyboardLockHotkeyOpt { wantFlags.insert(.maskAlternate) }
+                    if cfg.keyboardLockHotkeyCtrl { wantFlags.insert(.maskControl) }
+                    if cfg.keyboardLockHotkeyShift { wantFlags.insert(.maskShift) }
+                    if masked == wantFlags {
+                        callback?(Event(kind: "keyboard_lock_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
                         return nil
                     }
                 }

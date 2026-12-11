@@ -222,3 +222,36 @@ func TestAutoCheckUpdateDefaultAndRoundTrip(t *testing.T) {
 		t.Fatalf("expected AutoCheckUpdate = true after round-trip, got %+v", c.state().cfg.AutoCheckUpdate)
 	}
 }
+
+func TestCleanLockShortcutsRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("TACK_CONFIG", path)
+
+	a := &app{}
+	a.load()
+	a.setCleanLockShortcuts("Ctrl+Opt+Shift+Cmd+T", "Ctrl+Opt+L")
+
+	raw, err := exportFullConfigJSON(a.state().cfg)
+	if err != nil {
+		t.Fatalf("exportFullConfigJSON: %v", err)
+	}
+
+	imported, err := importFullConfigJSON(raw, config{})
+	if err != nil {
+		t.Fatalf("importFullConfigJSON: %v", err)
+	}
+	if imported.ScreenCleanShortcut != "Ctrl+Opt+Shift+Cmd+T" {
+		t.Errorf("ScreenCleanShortcut = %q, want Ctrl+Opt+Shift+Cmd+T", imported.ScreenCleanShortcut)
+	}
+	if imported.KeyboardLockShortcut != "Ctrl+Opt+L" {
+		t.Errorf("KeyboardLockShortcut = %q, want Ctrl+Opt+L", imported.KeyboardLockShortcut)
+	}
+
+	native := a.toNativeGestureConfig(a.cfg.Gesture)
+	if native.ScreenCleanHotkeyKey != "T" || !native.ScreenCleanHotkeyCmd || !native.ScreenCleanHotkeyOpt || !native.ScreenCleanHotkeyCtrl || !native.ScreenCleanHotkeyShift {
+		t.Errorf("unexpected native screen clean hotkey: %+v", native)
+	}
+	if native.KeyboardLockHotkeyKey != "L" || native.KeyboardLockHotkeyCmd || !native.KeyboardLockHotkeyOpt || !native.KeyboardLockHotkeyCtrl || native.KeyboardLockHotkeyShift {
+		t.Errorf("unexpected native keyboard lock hotkey: %+v", native)
+	}
+}

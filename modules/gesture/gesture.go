@@ -35,6 +35,16 @@ type NativeConfig struct {
 	KeyboardBacklightHotkeyOpt   bool
 	KeyboardBacklightHotkeyCtrl  bool
 	KeyboardBacklightHotkeyShift bool
+	ScreenCleanHotkeyKey         string
+	ScreenCleanHotkeyCmd         bool
+	ScreenCleanHotkeyOpt         bool
+	ScreenCleanHotkeyCtrl        bool
+	ScreenCleanHotkeyShift       bool
+	KeyboardLockHotkeyKey        string
+	KeyboardLockHotkeyCmd        bool
+	KeyboardLockHotkeyOpt        bool
+	KeyboardLockHotkeyCtrl       bool
+	KeyboardLockHotkeyShift      bool
 	PinnedApps                   []AppInfo
 	RunningAppOrder     []string
 }
@@ -96,6 +106,10 @@ type Service interface {
 
 	SetKeepAwake(active bool, mode string, durationMin int) error
 	GetKeepAwakeStatus() (KeepAwakeStatus, error)
+
+	SetScreenClean(active bool) error
+	SetKeyboardLock(active bool) error
+	GetCleanLockStatus() (CleanLockStatus, error)
 
 	GetDisplays() ([]DisplayInfo, error)
 	SetDisplayBrightness(displayID uint32, level float64) error
@@ -200,6 +214,11 @@ type KeepAwakeStatus struct {
 	RemainingSec int
 }
 
+type CleanLockStatus struct {
+	ScreenCleanActive  bool
+	KeyboardLockActive bool
+}
+
 type BLEConfig struct {
 	Enabled                bool
 	DeviceID               string
@@ -274,4 +293,6 @@ type ControlCenterState struct {
 	DisplayPresets         []DisplayPresetSummary
 	ShowBluetoothDevices   bool
 	BluetoothDevices       []BluetoothDeviceBattery
+	ScreenCleanActive      bool
+	KeyboardLockActive     bool
 }

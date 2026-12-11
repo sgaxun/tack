@@ -74,6 +74,8 @@ type config struct {
 	KeepAwakeDurationMin int            `json:"keepAwakeDurationMin,omitempty"`
 	KeepAwakeActive      bool           `json:"keepAwakeActive,omitempty"`
 	KeepAwakeExpiresAt   int64          `json:"keepAwakeExpiresAt,omitempty"`
+	ScreenCleanShortcut  string         `json:"screenCleanShortcut,omitempty"`
+	KeyboardLockShortcut string         `json:"keyboardLockShortcut,omitempty"`
 	AutoCheckUpdate      *bool          `json:"autoCheckUpdate,omitempty"`
 }
 
@@ -739,6 +741,28 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 			kbShift = sh
 		}
 	}
+	var scKey string
+	var scCmd, scOpt, scCtrl, scShift bool
+	if scSc := strings.TrimSpace(a.state().cfg.ScreenCleanShortcut); scSc != "" {
+		if k, c, o, ct, sh, ok := gesture.ParseAccelerator(scSc); ok {
+			scKey = k
+			scCmd = c
+			scOpt = o
+			scCtrl = ct
+			scShift = sh
+		}
+	}
+	var klKey string
+	var klCmd, klOpt, klCtrl, klShift bool
+	if klSc := strings.TrimSpace(a.state().cfg.KeyboardLockShortcut); klSc != "" {
+		if k, c, o, ct, sh, ok := gesture.ParseAccelerator(klSc); ok {
+			klKey = k
+			klCmd = c
+			klOpt = o
+			klCtrl = ct
+			klShift = sh
+		}
+	}
 	return gesturemod.NativeConfig{
 		Threshold:                    cfg.Threshold,
 		IdleCancelMs:                 cfg.IdleCancelMs,
@@ -765,6 +789,16 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 		KeyboardBacklightHotkeyOpt:   kbOpt,
 		KeyboardBacklightHotkeyCtrl:  kbCtrl,
 		KeyboardBacklightHotkeyShift: kbShift,
+		ScreenCleanHotkeyKey:         scKey,
+		ScreenCleanHotkeyCmd:         scCmd,
+		ScreenCleanHotkeyOpt:         scOpt,
+		ScreenCleanHotkeyCtrl:        scCtrl,
+		ScreenCleanHotkeyShift:       scShift,
+		KeyboardLockHotkeyKey:        klKey,
+		KeyboardLockHotkeyCmd:        klCmd,
+		KeyboardLockHotkeyOpt:        klOpt,
+		KeyboardLockHotkeyCtrl:       klCtrl,
+		KeyboardLockHotkeyShift:      klShift,
 		PinnedApps:                   pinned,
 		RunningAppOrder:              append([]string(nil), cfg.RunningAppOrder...),
 	}
@@ -801,7 +835,7 @@ func (a *app) initGesture() {
 	a.restoreKeepAwake(svc)
 	a.applyAutoDisconnectBuiltIn()
 	a.syncControlCenter()
-	needTap := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(dispCfg.KeyboardBacklightShortcut) != ""
+	needTap := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(dispCfg.KeyboardBacklightShortcut) != "" || strings.TrimSpace(a.cfg.ScreenCleanShortcut) != "" || strings.TrimSpace(a.cfg.KeyboardLockShortcut) != ""
 	if needTap && trusted {
 		if err := svc.Start(a.handleGestureEvent); err == nil {
 			a.mu.Lock()
@@ -817,7 +851,7 @@ func (a *app) syncGestureTap() {
 	a.mu.Lock()
 	svc := a.gestureSvc
 	cfg := a.cfg.Gesture
-	enabled := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(a.cfg.Display.KeyboardBacklightShortcut) != ""
+	enabled := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(a.cfg.Display.KeyboardBacklightShortcut) != "" || strings.TrimSpace(a.cfg.ScreenCleanShortcut) != "" || strings.TrimSpace(a.cfg.KeyboardLockShortcut) != ""
 	trusted := a.trusted
 	running := a.tapRunning
 	a.mu.Unlock()
@@ -1134,6 +1168,15 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 			}
 			a.syncControlCenter()
 		}()
+
+	case "clean_lock_changed":
+		go a.syncControlCenter()
+
+	case "cc_toggle_screen_clean", "screen_clean_hotkey":
+		go a.toggleScreenClean()
+
+	case "cc_toggle_keyboard_lock", "keyboard_lock_hotkey":
+		go a.toggleKeyboardLock()
 
 	case "displays_changed":
 		go func() {
@@ -1603,6 +1646,8 @@ func (a *app) syncControlCenterForce() {
 		}
 	}
 
+	clSt, _ := svc.GetCleanLockStatus()
+
 	_ = svc.UpdateControlCenter(gesturemod.ControlCenterState{
 		BLEEnabled:        st.cfg.BLE.Enabled,
 		BLEDeviceName:     deviceName,
@@ -1632,7 +1677,57 @@ func (a *app) syncControlCenterForce() {
 		DisplayPresets:         presetSummaries,
 		ShowBluetoothDevices:   st.cfg.BLE.ShowDevicesInControlCenter,
 		BluetoothDevices:       btDevices,
+		ScreenCleanActive:      clSt.ScreenCleanActive,
+		KeyboardLockActive:     clSt.KeyboardLockActive,
 	})
+}
+
+func (a *app) setCleanLockShortcuts(screenClean, keyboardLock string) {
+	a.mu.Lock()
+	a.cfg.ScreenCleanShortcut = strings.TrimSpace(screenClean)
+	a.cfg.KeyboardLockShortcut = strings.TrimSpace(keyboardLock)
+	curGesture := a.cfg.Gesture
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	a.save()
+	if svc != nil {
+		svc.SetConfig(a.toNativeGestureConfig(curGesture))
+	}
+	a.syncGestureTap()
+}
+
+func (a *app) toggleScreenClean() {
+	a.mu.Lock()
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	if svc == nil {
+		return
+	}
+	if !svc.IsTrusted() {
+		svc.PromptTrust()
+		svc.FlashHUD("需要辅助功能权限", "请在系统设置中授权后使用", false)
+		return
+	}
+	st, _ := svc.GetCleanLockStatus()
+	_ = svc.SetScreenClean(!st.ScreenCleanActive)
+	a.syncControlCenter()
+}
+
+func (a *app) toggleKeyboardLock() {
+	a.mu.Lock()
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	if svc == nil {
+		return
+	}
+	if !svc.IsTrusted() {
+		svc.PromptTrust()
+		svc.FlashHUD("需要辅助功能权限", "请在系统设置中授权后使用", false)
+		return
+	}
+	st, _ := svc.GetCleanLockStatus()
+	_ = svc.SetKeyboardLock(!st.KeyboardLockActive)
+	a.syncControlCenter()
 }
 
 func (a *app) setDisplayConfig(cfg display.Config) {

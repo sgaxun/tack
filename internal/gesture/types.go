@@ -48,6 +48,8 @@ const (
 	SystemSpaceLeft        = "space_left"
 	SystemSpaceRight       = "space_right"
 	SystemWindowSwitcher   = "window_switcher"
+	SystemScreenClean      = "screen_clean"
+	SystemLockKeyboard     = "lock_keyboard"
 )
 
 // SystemActionOption pairs a stable system action ID with its display label.
@@ -71,6 +73,8 @@ var systemActionOptions = []SystemActionOption{
 	{ID: SystemSpaceLeft, Label: "桌面向左"},
 	{ID: SystemSpaceRight, Label: "桌面向右"},
 	{ID: SystemWindowSwitcher, Label: "窗口切换面板"},
+	{ID: SystemScreenClean, Label: "屏幕清洁"},
+	{ID: SystemLockKeyboard, Label: "锁定键盘"},
 }
 
 // MouseButtonID identifies a customizable mouse button trigger.

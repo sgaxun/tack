@@ -976,6 +976,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	initialUpdate := a.updateState
 	a.updateMu.Unlock()
 	autoCheckUpdateSig := ui.NewSignal(st.cfg.autoCheckUpdateEnabled())
+	screenCleanShortcutSig := ui.NewSignal(st.cfg.ScreenCleanShortcut)
+	keyboardLockShortcutSig := ui.NewSignal(st.cfg.KeyboardLockShortcut)
+	syncingCleanLock := false
 	updateCheckingSig := ui.NewSignal(initialUpdate.checking)
 	updateInstallingSig := ui.NewSignal(initialUpdate.installing)
 	updateStatusSig := ui.NewSignal(initialUpdate.status)
@@ -1331,6 +1334,20 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 					return
 				}
 				a.setAutoCheckUpdate(enabled)
+			})
+
+			initCleanLockEffect := true
+			ui.Effect(func() {
+				sc := screenCleanShortcutSig.Get()
+				kl := keyboardLockShortcutSig.Get()
+				if initCleanLockEffect {
+					initCleanLockEffect = false
+					return
+				}
+				if syncingCleanLock {
+					return
+				}
+				a.setCleanLockShortcuts(sc, kl)
 			})
 
 			// Root sidebar + content layout
@@ -4189,6 +4206,47 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 								})
 
+								// Screen clean & keyboard lock card
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(10, 14),
+									s.Gap(6),
+								).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+										ui.Text("屏幕清洁与锁定键盘").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+										ui.Text("长按 Esc 1.5 秒或 Control+Option+Esc 退出").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									})
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1)).Children(func() {
+											ui.Text("屏幕清洁").Style(s.FontSize(12), s.FontWeight(s.Medium))
+											ui.Text("全屏黑幕并屏蔽键鼠").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+											shortcutRecorderField(screenCleanShortcutSig)
+											ui.Button("开启").OnClick(func() {
+												go a.toggleScreenClean()
+											})
+										})
+									})
+									hairline()
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1)).Children(func() {
+											ui.Text("锁定键盘").Style(s.FontSize(12), s.FontWeight(s.Medium))
+											ui.Text("仅屏蔽键盘，鼠标可解锁").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+											shortcutRecorderField(keyboardLockShortcutSig)
+											ui.Button("锁定").OnClick(func() {
+												go a.toggleKeyboardLock()
+											})
+										})
+									})
+								})
+
 								// System permissions card
 								ui.Column().Style(
 									s.Width(s.Fill),
@@ -4336,6 +4394,11 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														}
 														a.setAutoCheckUpdate(imported.autoCheckUpdateEnabled())
 														autoCheckUpdateSig.Set(imported.autoCheckUpdateEnabled())
+														syncingCleanLock = true
+														screenCleanShortcutSig.Set(imported.ScreenCleanShortcut)
+														keyboardLockShortcutSig.Set(imported.KeyboardLockShortcut)
+														syncingCleanLock = false
+														a.setCleanLockShortcuts(imported.ScreenCleanShortcut, imported.KeyboardLockShortcut)
 														applyLoadedConfig(imported.Gesture)
 														a.applyGestureConfigWithSource(imported.Gesture, true)
 														ioStatusSig.Set("已导入")

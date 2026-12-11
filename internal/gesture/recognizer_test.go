@@ -364,8 +364,14 @@ func TestSystemActionDefaultsAndMigration(t *testing.T) {
 	}
 	opts := SystemActionOptions()
 	labels := SystemActionLabels()
-	if len(opts) != 14 || len(labels) != 14 {
-		t.Fatalf("expected 14 system actions, got %d opts / %d labels", len(opts), len(labels))
+	if len(opts) != 16 || len(labels) != 16 {
+		t.Fatalf("expected 16 system actions, got %d opts / %d labels", len(opts), len(labels))
+	}
+	if got := FormatSystemAction(SystemScreenClean); got != "屏幕清洁" {
+		t.Fatalf("FormatSystemAction(SystemScreenClean) = %q", got)
+	}
+	if got := FormatSystemAction(SystemLockKeyboard); got != "锁定键盘" {
+		t.Fatalf("FormatSystemAction(SystemLockKeyboard) = %q", got)
 	}
 	if got := FormatSystemAction(SystemWindowSwitcher); got != "窗口切换面板" {
 		t.Fatalf("FormatSystemAction(SystemWindowSwitcher) = %q", got)
