@@ -405,7 +405,7 @@ func (a *app) syncIcon() {
 	style := batCfg.MenuBarStyle
 	if style == battery.MenuBarBatteryPercent && batInfo.Present {
 		paused := batCfg.Enabled && !topUp && !calActive && !batInfo.IsCharging && batInfo.ExternalConnected && batInfo.Percent >= batCfg.ChargeLimit
-		discharging := batInfo.ExternalConnected && (batCfg.Enabled && batCfg.AutoDischarge && batInfo.Percent > batCfg.ChargeLimit || calActive && (calPhase == battery.CalDischargeLow || calPhase == battery.CalDischargeLimit))
+		discharging := batInfo.ExternalConnected && ((!topUp && !calActive && batCfg.Enabled && batCfg.AutoDischarge && batInfo.Percent > batCfg.ChargeLimit) || (calActive && (calPhase == battery.CalDischargeLow || calPhase == battery.CalDischargeLimit)))
 		state := "normal"
 		if optState != "" && time.Now().Before(optUntil) && batInfo.ExternalConnected {
 			state = optState
