@@ -106,3 +106,71 @@ func TestRenderTrayBatteryPNGAndHardwareRead(t *testing.T) {
 		t.Fatalf("unexpected PNG dimensions: %v", img.Bounds())
 	}
 }
+
+func TestDecideActionWithCHIEForceDischargeOscillationFix(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.ChargeLimit = 80
+	cfg.AutoDischarge = true
+
+	// While CHIE=0x08 is active, macOS reports ExternalConnected=false even though
+	// the 65W adapter is still physically attached (AdapterWatts=65).
+	info := LiveInfo{
+		Present:           true,
+		Percent:           86,
+		ExternalConnected: false,
+		AdapterWatts:      65,
+	}
+	act, _ := DecideAction(cfg, info, false, CalibrationState{}, 100)
+	if act.Mode != ModeForceDischarge {
+		t.Fatalf("expected ModeForceDischarge to stay stable while CHIE active, got %+v", act)
+	}
+
+	// Top-up must not be prematurely cleared while CHIE is turning off.
+	act, _ = DecideAction(cfg, info, true, CalibrationState{}, 100)
+	if act.TopUpDone || act.Mode != ModeNormal {
+		t.Fatalf("expected topUp to remain active while adapter attached, got %+v", act)
+	}
+}
+
+func TestResolveTrayStateAllCases(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.ChargeLimit = 80
+	cfg.AutoDischarge = true
+
+	// 1. Calibration Step 1 at 86% while IsCharging is still false and AutoDischarge=true -> must be "charging"
+	if got := ResolveTrayState(cfg, LiveInfo{Present: true, Percent: 86, ExternalConnected: true, IsCharging: false}, false, CalibrationState{Phase: CalChargeFull1}, ""); got != "charging" {
+		t.Fatalf("CalChargeFull1 at 86%% = %q, want charging", got)
+	}
+
+	// 2. Calibration Step 2 -> "discharging"
+	if got := ResolveTrayState(cfg, LiveInfo{Present: true, Percent: 86, ExternalConnected: false, AdapterWatts: 65}, false, CalibrationState{Phase: CalDischargeLow}, ""); got != "discharging" {
+		t.Fatalf("CalDischargeLow = %q, want discharging", got)
+	}
+
+	// 3. Calibration Hold -> "paused"
+	if got := ResolveTrayState(cfg, LiveInfo{Present: true, Percent: 100, ExternalConnected: true}, false, CalibrationState{Phase: CalHoldFull}, ""); got != "paused" {
+		t.Fatalf("CalHoldFull = %q, want paused", got)
+	}
+
+	// 4. Top-up at 86% with AutoDischarge=true -> "charging"
+	if got := ResolveTrayState(cfg, LiveInfo{Present: true, Percent: 86, ExternalConnected: true, IsCharging: false}, true, CalibrationState{}, ""); got != "charging" {
+		t.Fatalf("topUp at 86%% = %q, want charging", got)
+	}
+
+	// 5. Normal 80% limit reached -> "paused"
+	if got := ResolveTrayState(cfg, LiveInfo{Present: true, Percent: 80, ExternalConnected: true, IsCharging: false}, false, CalibrationState{}, ""); got != "paused" {
+		t.Fatalf("normal 80%% limit = %q, want paused", got)
+	}
+
+	// 6. Normal 85% with AutoDischarge=true -> "discharging"
+	if got := ResolveTrayState(cfg, LiveInfo{Present: true, Percent: 85, ExternalConnected: true, IsCharging: false}, false, CalibrationState{}, ""); got != "discharging" {
+		t.Fatalf("normal 85%% auto-discharge = %q, want discharging", got)
+	}
+
+	// 7. Truly unplugged -> "normal"
+	if got := ResolveTrayState(cfg, LiveInfo{Present: true, Percent: 85, ExternalConnected: false, AdapterWatts: 0}, false, CalibrationState{}, "charging"); got != "normal" {
+		t.Fatalf("unplugged = %q, want normal", got)
+	}
+}

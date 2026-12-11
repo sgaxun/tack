@@ -395,8 +395,7 @@ func (a *app) syncIcon() {
 	batCfg := a.cfg.Battery
 	batInfo := a.batteryInfo
 	topUp := a.batteryTopUp
-	calActive := a.batteryCal.IsActive()
-	calPhase := a.batteryCal.Phase
+	batCal := a.batteryCal
 	optState := a.batteryOptimisticState
 	optUntil := a.batteryOptimisticUntil
 	svc := a.gestureSvc
@@ -404,27 +403,21 @@ func (a *app) syncIcon() {
 
 	style := batCfg.MenuBarStyle
 	if style == battery.MenuBarBatteryPercent && batInfo.Present {
-		paused := batCfg.Enabled && !topUp && !calActive && !batInfo.IsCharging && batInfo.ExternalConnected && batInfo.Percent >= batCfg.ChargeLimit
-		discharging := batInfo.ExternalConnected && ((!topUp && !calActive && batCfg.Enabled && batCfg.AutoDischarge && batInfo.Percent > batCfg.ChargeLimit) || (calActive && (calPhase == battery.CalDischargeLow || calPhase == battery.CalDischargeLimit)))
-		state := "normal"
-		if optState != "" && time.Now().Before(optUntil) && batInfo.ExternalConnected {
-			state = optState
-			paused = (state == "paused")
-			discharging = (state == "discharging")
-		} else if discharging {
-			state = "discharging"
-		} else if paused {
-			state = "paused"
-		} else if batInfo.IsCharging {
-			state = "charging"
+		activeOpt := ""
+		if optState != "" && time.Now().Before(optUntil) {
+			activeOpt = optState
 		}
+		state := battery.ResolveTrayState(batCfg, batInfo, topUp, batCal, activeOpt)
+		paused := (state == "paused")
+		discharging := (state == "discharging")
+		charging := (state == "charging")
 		var pngBytes []byte
 		title := ""
 		if svc != nil {
 			pngBytes = svc.TrayBatteryPNG(batInfo.Percent, state)
 		}
 		if len(pngBytes) == 0 {
-			pngBytes = battery.RenderTrayBatteryPNG(batInfo.Percent, batInfo.IsCharging, paused, discharging)
+			pngBytes = battery.RenderTrayBatteryPNG(batInfo.Percent, charging, paused, discharging)
 			title = fmt.Sprintf("%d%%", batInfo.Percent)
 		}
 		_ = a.tray.SetIcon(pngBytes, true)
@@ -1743,10 +1736,11 @@ func (a *app) syncControlCenterForce() {
 	optState := a.batteryOptimisticState
 	optUntil := a.batteryOptimisticUntil
 	a.mu.Unlock()
-	ccCharging := st.batteryInfo.IsCharging
-	if optState != "" && time.Now().Before(optUntil) && st.batteryInfo.ExternalConnected {
-		ccCharging = (optState == "charging")
+	activeOpt := ""
+	if optState != "" && time.Now().Before(optUntil) {
+		activeOpt = optState
 	}
+	ccCharging := battery.ResolveTrayState(st.cfg.Battery, st.batteryInfo, st.batteryTopUp, st.batteryCal, activeOpt) == "charging"
 
 	_ = svc.UpdateControlCenter(gesturemod.ControlCenterState{
 		BLEEnabled:        st.cfg.BLE.Enabled,
@@ -1962,7 +1956,7 @@ func (a *app) batteryTick() {
 	a.batteryBackend = backend
 	if a.batteryOptimisticState != "" {
 		expired := time.Now().After(a.batteryOptimisticUntil)
-		matched := !info.ExternalConnected ||
+		matched := !info.PluggedIn() ||
 			(a.batteryOptimisticState == "charging" && info.IsCharging) ||
 			(a.batteryOptimisticState == "paused" && !info.IsCharging && info.BatteryWatts >= -0.5) ||
 			(a.batteryOptimisticState == "discharging" && info.BatteryWatts < -0.5)
@@ -1997,6 +1991,31 @@ func (a *app) batteryTick() {
 	}
 
 	var applyErrStr string
+	applyDaemon := func() {
+		if !helperOK {
+			return
+		}
+		sig := fmt.Sprintf("%s:%d:%d:%v", act.Mode, act.Limit, act.Delta, act.Inhibit)
+		if sig != lastApplied || act.Mode != battery.ModeNormal {
+			if err := battery.ApplyViaDaemon(act.Mode, act.Limit, act.Delta, act.Inhibit); err == nil {
+				a.mu.Lock()
+				a.batteryLastApplied = sig
+				a.mu.Unlock()
+			} else {
+				if applyErrStr == "" {
+					applyErrStr = err.Error()
+				}
+				if a.debug {
+					log.Println("battery apply:", err)
+				}
+			}
+		}
+	}
+
+	if act.Mode != battery.ModeForceDischarge {
+		applyDaemon()
+	}
+
 	if powerUIOK && (cfg.Enabled || topUp || cal.IsActive() || lastPowerUI != "") {
 		var pOp string
 		var pErr error
@@ -2027,22 +2046,8 @@ func (a *app) batteryTick() {
 		}
 	}
 
-	if helperOK {
-		sig := fmt.Sprintf("%s:%d:%d:%v", act.Mode, act.Limit, act.Delta, act.Inhibit)
-		if sig != lastApplied || act.Mode != battery.ModeNormal {
-			if err := battery.ApplyViaDaemon(act.Mode, act.Limit, act.Delta, act.Inhibit); err == nil {
-				a.mu.Lock()
-				a.batteryLastApplied = sig
-				a.mu.Unlock()
-			} else {
-				if applyErrStr == "" {
-					applyErrStr = err.Error()
-				}
-				if a.debug {
-					log.Println("battery apply:", err)
-				}
-			}
-		}
+	if act.Mode == battery.ModeForceDischarge {
+		applyDaemon()
 	}
 	a.mu.Lock()
 	a.batteryApplyErr = applyErrStr
@@ -2067,7 +2072,7 @@ func (a *app) batteryTick() {
 }
 
 func (a *app) setBatteryOptimisticLocked(state string) {
-	if state == "" || !a.batteryInfo.ExternalConnected {
+	if state == "" || !a.batteryInfo.PluggedIn() {
 		a.batteryOptimisticState = ""
 		return
 	}

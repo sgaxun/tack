@@ -111,6 +111,13 @@ type LiveInfo struct {
 	NotChargingReason int
 }
 
+// PluggedIn reports whether an external charger is physically attached,
+// accounting for macOS reporting ExternalConnected=false while CHIE=0x08
+// force-discharge is active.
+func (i LiveInfo) PluggedIn() bool {
+	return i.ExternalConnected || i.AdapterWatts > 0
+}
+
 // CalibrationState tracks the progress of an active 4-step calibration run.
 type CalibrationState struct {
 	Phase         string
@@ -258,7 +265,7 @@ func DecideAction(cfg Config, info LiveInfo, topUp bool, cal CalibrationState, n
 
 	// 2. Temporary Top-Up to 100%.
 	if topUp {
-		if !info.ExternalConnected || (info.Percent >= 100 && (!info.IsCharging || info.FullyCharged)) {
+		if !info.PluggedIn() || (info.Percent >= 100 && (!info.IsCharging || info.FullyCharged)) {
 			return Action{
 				Mode:      ModeNormal,
 				Limit:     100,
@@ -273,7 +280,7 @@ func DecideAction(cfg Config, info LiveInfo, topUp bool, cal CalibrationState, n
 
 	// 3. Normal charge limit mode.
 	if cfg.Enabled && cfg.ChargeLimit < 100 {
-		if cfg.AutoDischarge && info.ExternalConnected && info.Percent > cfg.ChargeLimit {
+		if cfg.AutoDischarge && info.PluggedIn() && info.Percent > cfg.ChargeLimit {
 			return Action{
 				Mode:  ModeForceDischarge,
 				Limit: cfg.ChargeLimit,
@@ -305,4 +312,48 @@ func sailingDelta(cfg Config) int {
 		return 0
 	}
 	return cfg.SailingDelta
+}
+
+// ResolveTrayState determines the menu bar battery icon state ("charging",
+// "discharging", "paused", or "normal") as a single source of truth shared by
+// the menu bar icon and Control Center.
+func ResolveTrayState(cfg Config, info LiveInfo, topUp bool, cal CalibrationState, optState string) string {
+	cfg = NormalizeConfig(cfg)
+	if !info.PluggedIn() {
+		return "normal"
+	}
+	if cal.IsActive() {
+		switch cal.Phase {
+		case CalChargeFull1, CalChargeFull2:
+			if info.Percent < 100 || info.IsCharging {
+				return "charging"
+			}
+			return "paused"
+		case CalDischargeLow, CalDischargeLimit:
+			return "discharging"
+		case CalHoldFull:
+			return "paused"
+		}
+	}
+	if topUp {
+		if info.Percent < 100 || info.IsCharging {
+			return "charging"
+		}
+		return "paused"
+	}
+	if optState != "" {
+		return optState
+	}
+	if cfg.Enabled && cfg.ChargeLimit < 100 {
+		if cfg.AutoDischarge && info.Percent > cfg.ChargeLimit {
+			return "discharging"
+		}
+		if !info.IsCharging && info.Percent >= cfg.ChargeLimit {
+			return "paused"
+		}
+	}
+	if info.IsCharging {
+		return "charging"
+	}
+	return "normal"
 }
