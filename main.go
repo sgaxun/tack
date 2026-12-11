@@ -19,6 +19,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"tack/internal/battery"
 	"tack/internal/ble"
 	"tack/internal/display"
 	"tack/internal/gesture"
@@ -70,6 +71,7 @@ type config struct {
 	Gesture              gesture.Config `json:"gesture"`
 	BLE                  ble.Config     `json:"ble"`
 	Display              display.Config `json:"display"`
+	Battery              battery.Config `json:"battery"`
 	KeepAwakeMode        string         `json:"keepAwakeMode,omitempty"`
 	KeepAwakeDurationMin int            `json:"keepAwakeDurationMin,omitempty"`
 	KeepAwakeActive      bool           `json:"keepAwakeActive,omitempty"`
@@ -90,6 +92,7 @@ func exportFullConfigJSON(c config) ([]byte, error) {
 	gesture.NormalizeConfig(&c.Gesture)
 	c.Display = display.NormalizeConfig(c.Display)
 	c.BLE = ble.NormalizeConfig(c.BLE)
+	c.Battery = battery.NormalizeConfig(c.Battery)
 	return json.MarshalIndent(c, "", "  ")
 }
 
@@ -106,6 +109,7 @@ func importFullConfigJSON(data []byte, fallback config) (config, error) {
 		gesture.NormalizeConfig(&next.Gesture)
 		next.Display = display.NormalizeConfig(next.Display)
 		next.BLE = ble.NormalizeConfig(next.BLE)
+		next.Battery = battery.NormalizeConfig(next.Battery)
 		return next, nil
 	}
 	gcfg, err := gesture.ImportConfigJSON(data)
@@ -160,6 +164,22 @@ type app struct {
 	settingsInputSync     func(locked bool, lockedID, current string, sources []tis.Source)
 	settingsDisplaySync   func()
 	settingsBluetoothSync func()
+	settingsBatterySync   func()
+
+	batteryInfo         battery.LiveInfo
+	batteryTopUp        bool
+	batteryCal          battery.CalibrationState
+	batteryHelperOK     bool
+	batteryDaemonStatus string
+	batteryBackend      string
+	batteryApplyErr     string
+	batteryLastApplied  string
+	batteryLastPowerUI  string
+	batteryCalKeepAwake    bool
+	batteryWakeCh          chan struct{}
+	batteryBurstSeq        uint64
+	batteryOptimisticState string
+	batteryOptimisticUntil time.Time
 
 	updateMu    sync.Mutex
 	updateState updateState
@@ -202,6 +222,7 @@ func (a *app) load() {
 		gesture.NormalizeConfig(&a.cfg.Gesture)
 		a.cfg.BLE = ble.NormalizeConfig(a.cfg.BLE)
 		a.cfg.Display = display.NormalizeConfig(a.cfg.Display)
+		a.cfg.Battery = battery.NormalizeConfig(a.cfg.Battery)
 		a.cfg.KeepAwakeMode = "both"
 		a.mu.Unlock()
 		return
@@ -211,6 +232,7 @@ func (a *app) load() {
 	gesture.NormalizeConfig(&a.cfg.Gesture)
 	a.cfg.BLE = ble.NormalizeConfig(a.cfg.BLE)
 	a.cfg.Display = display.NormalizeConfig(a.cfg.Display)
+	a.cfg.Battery = battery.NormalizeConfig(a.cfg.Battery)
 	if a.cfg.KeepAwakeMode == "" {
 		a.cfg.KeepAwakeMode = "both"
 	}
@@ -238,16 +260,35 @@ func (a *app) save() {
 }
 
 type state struct {
-	cfg     config
-	sources []tis.Source
-	current string
-	err     string
+	cfg             config
+	sources         []tis.Source
+	current         string
+	err             string
+	batteryInfo     battery.LiveInfo
+	batteryTopUp    bool
+	batteryCal      battery.CalibrationState
+	batteryHelperOK bool
+	batteryDaemonStatus string
+	batteryBackend  string
+	batteryApplyErr string
 }
 
 func (a *app) state() state {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return state{cfg: a.cfg, sources: a.sources, current: a.current, err: a.lastErr}
+	return state{
+		cfg:             a.cfg,
+		sources:         a.sources,
+		current:         a.current,
+		err:             a.lastErr,
+		batteryInfo:     a.batteryInfo,
+		batteryTopUp:    a.batteryTopUp,
+		batteryCal:      a.batteryCal,
+		batteryHelperOK: a.batteryHelperOK,
+		batteryDaemonStatus: a.batteryDaemonStatus,
+		batteryBackend:  a.batteryBackend,
+		batteryApplyErr: a.batteryApplyErr,
+	}
 }
 
 // refresh reads the input sources and the current one. The TIS API belongs to
@@ -351,12 +392,56 @@ func (a *app) syncIcon() {
 	}
 	a.mu.Lock()
 	locked := a.cfg.Locked
+	batCfg := a.cfg.Battery
+	batInfo := a.batteryInfo
+	topUp := a.batteryTopUp
+	calActive := a.batteryCal.IsActive()
+	calPhase := a.batteryCal.Phase
+	optState := a.batteryOptimisticState
+	optUntil := a.batteryOptimisticUntil
+	svc := a.gestureSvc
 	a.mu.Unlock()
+
+	style := batCfg.MenuBarStyle
+	if style == battery.MenuBarBatteryPercent && batInfo.Present {
+		paused := batCfg.Enabled && !topUp && !calActive && !batInfo.IsCharging && batInfo.ExternalConnected && batInfo.Percent >= batCfg.ChargeLimit
+		discharging := batInfo.ExternalConnected && (batCfg.Enabled && batCfg.AutoDischarge && batInfo.Percent > batCfg.ChargeLimit || calActive && (calPhase == battery.CalDischargeLow || calPhase == battery.CalDischargeLimit))
+		state := "normal"
+		if optState != "" && time.Now().Before(optUntil) && batInfo.ExternalConnected {
+			state = optState
+			paused = (state == "paused")
+			discharging = (state == "discharging")
+		} else if discharging {
+			state = "discharging"
+		} else if paused {
+			state = "paused"
+		} else if batInfo.IsCharging {
+			state = "charging"
+		}
+		var pngBytes []byte
+		title := ""
+		if svc != nil {
+			pngBytes = svc.TrayBatteryPNG(batInfo.Percent, state)
+		}
+		if len(pngBytes) == 0 {
+			pngBytes = battery.RenderTrayBatteryPNG(batInfo.Percent, batInfo.IsCharging, paused, discharging)
+			title = fmt.Sprintf("%d%%", batInfo.Percent)
+		}
+		_ = a.tray.SetIcon(pngBytes, true)
+		a.tray.SetTitle(title)
+		return
+	}
+
 	icon := trayStruckPNG
 	if locked {
 		icon = trayPNG
 	}
 	_ = a.tray.SetIcon(icon, true)
+	if style == battery.MenuBarIconPercent && batInfo.Present {
+		a.tray.SetTitle(fmt.Sprintf("%d%%", batInfo.Percent))
+	} else {
+		a.tray.SetTitle("")
+	}
 }
 
 // buildMenu makes the menu once: its items are updated in place from then on,
@@ -1178,6 +1263,12 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 	case "cc_toggle_keyboard_lock", "keyboard_lock_hotkey":
 		go a.toggleKeyboardLock()
 
+	case "cc_battery_topup_toggle":
+		go a.toggleBatteryTopUp()
+
+	case "cc_battery_calibration_stop":
+		go a.stopBatteryCalibration()
+
 	case "displays_changed":
 		go func() {
 			a.applyAutoDisconnectBuiltIn()
@@ -1648,6 +1739,15 @@ func (a *app) syncControlCenterForce() {
 
 	clSt, _ := svc.GetCleanLockStatus()
 
+	a.mu.Lock()
+	optState := a.batteryOptimisticState
+	optUntil := a.batteryOptimisticUntil
+	a.mu.Unlock()
+	ccCharging := st.batteryInfo.IsCharging
+	if optState != "" && time.Now().Before(optUntil) && st.batteryInfo.ExternalConnected {
+		ccCharging = (optState == "charging")
+	}
+
 	_ = svc.UpdateControlCenter(gesturemod.ControlCenterState{
 		BLEEnabled:        st.cfg.BLE.Enabled,
 		BLEDeviceName:     deviceName,
@@ -1677,8 +1777,22 @@ func (a *app) syncControlCenterForce() {
 		DisplayPresets:         presetSummaries,
 		ShowBluetoothDevices:   st.cfg.BLE.ShowDevicesInControlCenter,
 		BluetoothDevices:       btDevices,
-		ScreenCleanActive:      clSt.ScreenCleanActive,
-		KeyboardLockActive:     clSt.KeyboardLockActive,
+		ScreenCleanActive:        clSt.ScreenCleanActive,
+		KeyboardLockActive:       clSt.KeyboardLockActive,
+		BatteryPresent:           st.batteryInfo.Present,
+		BatteryControlEnabled:    st.cfg.Battery.Enabled,
+		BatteryHelperInstalled:   st.batteryHelperOK || (svc != nil && svc.PowerUISupported()),
+		BatteryPercent:           st.batteryInfo.Percent,
+		BatteryChargeLimit:       st.cfg.Battery.ChargeLimit,
+		BatteryIsCharging:        ccCharging,
+		BatteryExternalConnected: st.batteryInfo.ExternalConnected,
+		BatteryTopUp:             st.batteryTopUp,
+		BatteryCalibrationPhase:  st.batteryCal.Phase,
+		BatteryWatts:             st.batteryInfo.BatteryWatts,
+		BatterySystemWatts:       st.batteryInfo.SystemWatts,
+		BatteryHealthPercent:     st.batteryInfo.HealthPercent,
+		BatteryCycleCount:        st.batteryInfo.CycleCount,
+		BatteryTemperatureC:      st.batteryInfo.TemperatureC,
 	})
 }
 
@@ -1728,6 +1842,382 @@ func (a *app) toggleKeyboardLock() {
 	st, _ := svc.GetCleanLockStatus()
 	_ = svc.SetKeyboardLock(!st.KeyboardLockActive)
 	a.syncControlCenter()
+}
+
+func (a *app) notifySettingsBatterySync() {
+	a.mu.Lock()
+	fn := a.settingsBatterySync
+	a.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (a *app) wakeBatteryLoop() {
+	a.mu.Lock()
+	ch := a.batteryWakeCh
+	a.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (a *app) scheduleBatteryBurstRefresh() {
+	a.mu.Lock()
+	a.batteryBurstSeq++
+	seq := a.batteryBurstSeq
+	a.mu.Unlock()
+	go func() {
+		for i := 0; i < 15; i++ {
+			time.Sleep(1 * time.Second)
+			a.mu.Lock()
+			cur := a.batteryBurstSeq
+			a.mu.Unlock()
+			if cur != seq {
+				return
+			}
+			a.wakeBatteryLoop()
+		}
+	}()
+}
+
+func (a *app) batteryLoop() {
+	a.mu.Lock()
+	if a.batteryWakeCh == nil {
+		a.batteryWakeCh = make(chan struct{}, 1)
+	}
+	ch := a.batteryWakeCh
+	a.mu.Unlock()
+
+	a.batteryTick()
+	for {
+		st := a.state()
+		interval := 15 * time.Second
+		if st.cfg.Battery.Enabled || st.batteryTopUp || st.batteryCal.IsActive() || st.batteryInfo.IsCharging {
+			interval = 5 * time.Second
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-timer.C:
+		case <-ch:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		a.batteryTick()
+	}
+}
+
+func (a *app) batteryTick() {
+	info, err := battery.ReadLiveInfo()
+	if err != nil && a.debug {
+		log.Println("battery read:", err)
+	}
+
+	a.mu.Lock()
+	svc := a.gestureSvc
+	a.mu.Unlock()
+
+	daemonSt, pingErr := battery.PingDaemon()
+	helperOK := (pingErr == nil && daemonSt.OK)
+	powerUIOK := svc != nil && svc.PowerUISupported()
+	backend := ""
+	if powerUIOK {
+		backend = "PowerUI"
+	}
+	if helperOK {
+		if daemonSt.LimitBackend != "" {
+			if backend != "" {
+				backend += " + "
+			}
+			backend += daemonSt.LimitBackend
+		}
+		if daemonSt.DischargeBackend != "" {
+			if backend != "" {
+				backend += " + "
+			}
+			backend += daemonSt.DischargeBackend
+		}
+	}
+
+	a.mu.Lock()
+	cfg := a.cfg.Battery
+	topUp := a.batteryTopUp
+	cal := a.batteryCal
+	lastApplied := a.batteryLastApplied
+	lastPowerUI := a.batteryLastPowerUI
+	prevCalKeepAwake := a.batteryCalKeepAwake
+	if err == nil {
+		a.batteryInfo = info
+	} else {
+		info = a.batteryInfo
+	}
+	a.batteryHelperOK = helperOK
+	a.batteryBackend = backend
+	if a.batteryOptimisticState != "" {
+		expired := time.Now().After(a.batteryOptimisticUntil)
+		matched := !info.ExternalConnected ||
+			(a.batteryOptimisticState == "charging" && info.IsCharging) ||
+			(a.batteryOptimisticState == "paused" && !info.IsCharging && info.BatteryWatts >= -0.5) ||
+			(a.batteryOptimisticState == "discharging" && info.BatteryWatts < -0.5)
+		if expired || matched {
+			a.batteryOptimisticState = ""
+		}
+	}
+	a.mu.Unlock()
+
+	if svc != nil {
+		ds := svc.BatteryDaemonStatus()
+		a.mu.Lock()
+		a.batteryDaemonStatus = ds
+		a.mu.Unlock()
+	}
+
+	act, nextCal := battery.DecideAction(cfg, info, topUp, cal, time.Now().Unix())
+
+	var saveNeeded bool
+	a.mu.Lock()
+	if act.TopUpDone {
+		a.batteryTopUp = false
+	}
+	a.batteryCal = nextCal
+	if act.CalibrationCompleted {
+		a.cfg.Battery.LastCalibratedAt = time.Now().Unix()
+		saveNeeded = true
+	}
+	a.mu.Unlock()
+	if saveNeeded {
+		a.save()
+	}
+
+	var applyErrStr string
+	if powerUIOK && (cfg.Enabled || topUp || cal.IsActive() || lastPowerUI != "") {
+		var pOp string
+		var pErr error
+		if topUp && cfg.Enabled && cfg.ChargeLimit < 100 && !cal.IsActive() {
+			pOp = "limit:100"
+		} else if act.Mode == battery.ModeNormal {
+			pOp = "limit:100"
+		} else {
+			pOp = fmt.Sprintf("limit:%d", act.Limit)
+		}
+		if pOp != lastPowerUI {
+			if pOp == "limit:100" {
+				pErr = svc.PowerUISetChargeLimit(100)
+			} else {
+				pErr = svc.PowerUISetChargeLimit(act.Limit)
+			}
+			if pErr == nil {
+				a.mu.Lock()
+				a.batteryLastPowerUI = pOp
+				a.mu.Unlock()
+				a.scheduleBatteryBurstRefresh()
+			} else {
+				applyErrStr = pErr.Error()
+				if a.debug {
+					log.Println("battery PowerUI:", pErr)
+				}
+			}
+		}
+	}
+
+	if helperOK {
+		sig := fmt.Sprintf("%s:%d:%d:%v", act.Mode, act.Limit, act.Delta, act.Inhibit)
+		if sig != lastApplied || act.Mode != battery.ModeNormal {
+			if err := battery.ApplyViaDaemon(act.Mode, act.Limit, act.Delta, act.Inhibit); err == nil {
+				a.mu.Lock()
+				a.batteryLastApplied = sig
+				a.mu.Unlock()
+			} else {
+				if applyErrStr == "" {
+					applyErrStr = err.Error()
+				}
+				if a.debug {
+					log.Println("battery apply:", err)
+				}
+			}
+		}
+	}
+	a.mu.Lock()
+	a.batteryApplyErr = applyErrStr
+	a.mu.Unlock()
+
+	if svc != nil && act.KeepAwake != prevCalKeepAwake {
+		if act.KeepAwake {
+			_ = svc.SetKeepAwake(true, "system", 0)
+		} else if !a.state().cfg.KeepAwakeActive {
+			_ = svc.SetKeepAwake(false, "both", 0)
+		} else {
+			a.restoreKeepAwake(svc)
+		}
+		a.mu.Lock()
+		a.batteryCalKeepAwake = act.KeepAwake
+		a.mu.Unlock()
+	}
+
+	a.syncIcon()
+	a.syncControlCenter()
+	a.notifySettingsBatterySync()
+}
+
+func (a *app) setBatteryOptimisticLocked(state string) {
+	if state == "" || !a.batteryInfo.ExternalConnected {
+		a.batteryOptimisticState = ""
+		return
+	}
+	a.batteryOptimisticState = state
+	a.batteryOptimisticUntil = time.Now().Add(25 * time.Second)
+}
+
+func (a *app) setBatteryConfig(cfg battery.Config) {
+	cfg = battery.NormalizeConfig(cfg)
+	a.mu.Lock()
+	a.cfg.Battery = cfg
+	a.batteryLastApplied = ""
+	a.batteryLastPowerUI = ""
+	if !cfg.Enabled || cfg.ChargeLimit >= 100 {
+		if a.batteryInfo.Percent < 100 {
+			a.setBatteryOptimisticLocked("charging")
+		}
+	} else if cfg.AutoDischarge && a.batteryInfo.Percent > cfg.ChargeLimit {
+		a.setBatteryOptimisticLocked("discharging")
+	} else if a.batteryInfo.Percent >= cfg.ChargeLimit {
+		a.setBatteryOptimisticLocked("paused")
+	}
+	a.mu.Unlock()
+	a.save()
+	a.syncIcon()
+	a.syncControlCenter()
+	a.notifySettingsBatterySync()
+	a.wakeBatteryLoop()
+	a.scheduleBatteryBurstRefresh()
+}
+
+func (a *app) toggleBatteryTopUp() {
+	a.mu.Lock()
+	a.batteryTopUp = !a.batteryTopUp
+	a.batteryLastApplied = ""
+	a.batteryLastPowerUI = ""
+	if a.batteryTopUp {
+		a.setBatteryOptimisticLocked("charging")
+	} else if a.cfg.Battery.Enabled {
+		if a.cfg.Battery.AutoDischarge && a.batteryInfo.Percent > a.cfg.Battery.ChargeLimit {
+			a.setBatteryOptimisticLocked("discharging")
+		} else if a.batteryInfo.Percent >= a.cfg.Battery.ChargeLimit {
+			a.setBatteryOptimisticLocked("paused")
+		}
+	}
+	a.mu.Unlock()
+	a.syncIcon()
+	a.syncControlCenter()
+	a.notifySettingsBatterySync()
+	a.wakeBatteryLoop()
+	a.scheduleBatteryBurstRefresh()
+}
+
+func (a *app) startBatteryCalibration() {
+	a.mu.Lock()
+	a.batteryTopUp = false
+	a.batteryCal = battery.CalibrationState{
+		Phase:     battery.CalChargeFull1,
+		StartedAt: time.Now().Unix(),
+	}
+	a.batteryLastApplied = ""
+	a.batteryLastPowerUI = ""
+	if a.batteryInfo.Percent < 100 {
+		a.setBatteryOptimisticLocked("charging")
+	} else {
+		a.setBatteryOptimisticLocked("discharging")
+	}
+	a.mu.Unlock()
+	a.syncIcon()
+	a.syncControlCenter()
+	a.notifySettingsBatterySync()
+	a.wakeBatteryLoop()
+	a.scheduleBatteryBurstRefresh()
+}
+
+func (a *app) stopBatteryCalibration() {
+	a.mu.Lock()
+	a.batteryCal = battery.CalibrationState{Phase: battery.CalIdle}
+	a.batteryLastApplied = ""
+	a.batteryLastPowerUI = ""
+	if a.cfg.Battery.Enabled && a.batteryInfo.Percent >= a.cfg.Battery.ChargeLimit {
+		a.setBatteryOptimisticLocked("paused")
+	}
+	a.mu.Unlock()
+	a.syncIcon()
+	a.syncControlCenter()
+	a.notifySettingsBatterySync()
+	a.wakeBatteryLoop()
+	a.scheduleBatteryBurstRefresh()
+}
+
+func (a *app) installBatteryDaemon() (string, error) {
+	a.mu.Lock()
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	if svc == nil {
+		return "", fmt.Errorf("gesture service unavailable")
+	}
+	status, err := svc.RegisterBatteryDaemon()
+	if err != nil {
+		return status, err
+	}
+	if status == "enabled" {
+		for i := 0; i < 15; i++ {
+			if battery.DaemonAvailable() {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	a.mu.Lock()
+	a.batteryDaemonStatus = status
+	a.batteryLastApplied = ""
+	a.mu.Unlock()
+	a.wakeBatteryLoop()
+	return status, nil
+}
+
+func (a *app) uninstallBatteryDaemon() error {
+	_ = battery.ResetViaDaemon()
+	a.mu.Lock()
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	if svc == nil {
+		return fmt.Errorf("gesture service unavailable")
+	}
+	if err := svc.UnregisterBatteryDaemon(); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.batteryLastApplied = ""
+	a.batteryHelperOK = false
+	a.batteryDaemonStatus = "not_registered"
+	a.batteryBackend = ""
+	a.mu.Unlock()
+	a.wakeBatteryLoop()
+	return nil
+}
+
+func (a *app) openLoginItemsSettings() {
+	a.mu.Lock()
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	if svc != nil {
+		_ = svc.OpenLoginItemsSettings()
+	}
+}
+
+func (a *app) refreshBatteryNow() {
+	a.wakeBatteryLoop()
 }
 
 func (a *app) setDisplayConfig(cfg display.Config) {
@@ -2248,6 +2738,11 @@ func handleCLIArgs(args []string) {
 		case "--self-update-now":
 			runSelfUpdateNow()
 			os.Exit(0)
+		case "--smc-daemon":
+			if err := battery.RunSMCDaemon(); err != nil {
+				log.Fatal(err)
+			}
+			os.Exit(0)
 		}
 	}
 }
@@ -2326,6 +2821,7 @@ func main() {
 		a.initGesture()
 		a.buildMenu()
 		go a.loop()
+		go a.batteryLoop()
 
 		go func() {
 			time.Sleep(5 * time.Second)

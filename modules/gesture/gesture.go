@@ -80,6 +80,7 @@ type Service interface {
 	RunningApps() []AppInfo
 	AppIconPNG(bundleID string) []byte
 	SFSymbolBadgePNG(symbol, bgHex string) []byte
+	TrayBatteryPNG(percent int, state string) []byte
 	SetConfig(cfg NativeConfig)
 	Start(onEvent func(Event)) error
 	Stop()
@@ -134,6 +135,16 @@ type Service interface {
 	DisconnectBluetoothDevice(deviceID string) error
 	SetBluetoothAudioOutput(deviceID string) error
 	PreviewBluetoothHUD() error
+
+	BatteryDaemonStatus() string
+	RegisterBatteryDaemon() (string, error)
+	UnregisterBatteryDaemon() error
+	OpenLoginItemsSettings() error
+
+	PowerUISupported() bool
+	PowerUIGetChargeLimit() (int, error)
+	PowerUISetChargeLimit(limit int) error
+	PowerUITemporarilyFullCharge() error
 }
 
 type BluetoothDeviceBattery struct {
@@ -295,4 +306,18 @@ type ControlCenterState struct {
 	BluetoothDevices       []BluetoothDeviceBattery
 	ScreenCleanActive      bool
 	KeyboardLockActive     bool
+	BatteryPresent         bool
+	BatteryControlEnabled  bool
+	BatteryHelperInstalled bool
+	BatteryPercent         int
+	BatteryChargeLimit     int
+	BatteryIsCharging      bool
+	BatteryExternalConnected bool
+	BatteryTopUp           bool
+	BatteryCalibrationPhase string
+	BatteryWatts           float64
+	BatterySystemWatts     float64
+	BatteryHealthPercent   int
+	BatteryCycleCount      int
+	BatteryTemperatureC    float64
 }

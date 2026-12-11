@@ -83,7 +83,30 @@ fi
 check >/dev/null || { check; exit 1; }
 
 say "打包并签名（${IDENTITY}）…"
-go tool mygo build -sign "$IDENTITY"
+go tool mygo build
+
+APP="build/darwin-arm64/Tack.app"
+PLIST_SRC="scripts/dev.sgaxun.tack.smc.plist"
+PLIST_DST="$APP/Contents/Library/LaunchDaemons/dev.sgaxun.tack.smc.plist"
+
+mkdir -p "$(dirname "$PLIST_DST")"
+cp "$PLIST_SRC" "$PLIST_DST"
+
+if [ -d "$APP/Contents/Frameworks" ]; then
+	find "$APP/Contents/Frameworks" -maxdepth 2 \( -name "*.dylib" -o -name "*.framework" \) -print0 | \
+		xargs -0 -I{} codesign --force --options runtime --timestamp --sign "$IDENTITY" "{}"
+fi
+
+codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
+codesign --verify --deep --strict "$APP"
+
+rm -f build/darwin-arm64/*.dmg
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+ditto "$APP" "$STAGE/Tack.app"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create -volname "Tack ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 
 say "提交公证（${NOTARY_PROFILE}）…"
 out="$(xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" 2>&1)"

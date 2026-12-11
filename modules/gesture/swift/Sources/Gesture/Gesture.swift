@@ -3,6 +3,7 @@ import ApplicationServices
 import Carbon.HIToolbox
 import Foundation
 import IOKit.hid
+import ServiceManagement
 
 private let kTackSyntheticTag: Int64 = 0x5441434B // "TACK"
 
@@ -103,6 +104,7 @@ final class MacGestureService: Service, @unchecked Sendable {
     private let btDevicesController = BluetoothDevicesController()
     private let keepAwakeController = KeepAwakeController()
     private let cleanLockController = CleanLockController()
+    private let powerUIController = PowerUIBatteryController()
     private let displayManager = DisplayManager()
     @MainActor
     private lazy var controlCenter = ControlCenterController()
@@ -380,6 +382,122 @@ final class MacGestureService: Service, @unchecked Sendable {
             )
             tinted.draw(in: NSRect(origin: drawOrigin, size: drawSize), from: .zero, operation: .sourceOver, fraction: 1.0)
         }
+
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:]) ?? Data()
+    }
+
+    func trayBatteryPNG(percent: Int, state: String) -> Data {
+        let pxW = 66
+        let pxH = 36
+        let ptSize = NSSize(width: 33, height: 18)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pxW,
+            pixelsHigh: pxH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return Data()
+        }
+        rep.size = ptSize
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+
+        let pct = max(0, min(100, percent))
+        let bodyRect = NSRect(x: 1.0, y: 2.5, width: 28.5, height: 13.0)
+        let bodyPath = NSBezierPath(roundedRect: bodyRect, xRadius: 3.8, yRadius: 3.8)
+
+        // Translucent track background
+        NSColor.black.withAlphaComponent(0.36).setFill()
+        bodyPath.fill()
+
+        // Proportional solid fill clipped to rounded pill
+        if pct > 0 {
+            NSGraphicsContext.saveGraphicsState()
+            bodyPath.addClip()
+            let fillW = bodyRect.width * CGFloat(pct) / 100.0
+            let fillRect = NSRect(x: bodyRect.minX, y: bodyRect.minY, width: fillW, height: bodyRect.height)
+            NSColor.black.withAlphaComponent(0.96).setFill()
+            fillRect.fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        // Terminal nub on right
+        let nubRect = NSRect(x: 30.3, y: 6.75, width: 1.7, height: 4.5)
+        let nubPath = NSBezierPath(roundedRect: nubRect, xRadius: 0.85, yRadius: 0.85)
+        NSColor.black.withAlphaComponent(pct >= 99 ? 0.85 : 0.55).setFill()
+        nubPath.fill()
+
+        // Determine status symbol
+        let symbolName: String?
+        switch state {
+        case "paused":
+            symbolName = "powerplug.fill"
+        case "charging":
+            symbolName = "bolt.fill"
+        case "discharging":
+            symbolName = "arrow.down"
+        default:
+            symbolName = nil
+        }
+
+        let hasSym = (symbolName != nil)
+        let isThreeDigit = (pct >= 100)
+        let fontSize: CGFloat
+        if hasSym {
+            fontSize = isThreeDigit ? 8.0 : 9.5
+        } else {
+            fontSize = isThreeDigit ? 8.8 : 10.0
+        }
+
+        let textStr = "\(pct)" as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold),
+            .foregroundColor: NSColor.black,
+        ]
+        let textSize = textStr.size(withAttributes: attrs)
+
+        var symImg: NSImage?
+        var symSize = NSSize.zero
+        if let symbolName, let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
+            let symPt: CGFloat = isThreeDigit ? 7.2 : 8.0
+            let cfg = NSImage.SymbolConfiguration(pointSize: symPt, weight: .bold)
+            let sym = base.withSymbolConfiguration(cfg) ?? base
+            symSize = sym.size
+            let tinted = NSImage(size: symSize)
+            tinted.lockFocus()
+            NSColor.black.set()
+            let r = NSRect(origin: .zero, size: symSize)
+            sym.draw(in: r, from: .zero, operation: .sourceOver, fraction: 1.0)
+            r.fill(using: .sourceIn)
+            tinted.unlockFocus()
+            symImg = tinted
+        }
+
+        let gap: CGFloat = symImg != nil ? 1.0 : 0.0
+        let totalW = textSize.width + gap + symSize.width
+        let startX = bodyRect.midX - totalW * 0.5
+        let textY = bodyRect.midY - textSize.height * 0.5
+
+        // Render number + symbol into an offscreen mask and punch out of the pill
+        let maskImg = NSImage(size: bodyRect.size)
+        maskImg.lockFocus()
+        let localTextOrigin = NSPoint(x: startX - bodyRect.minX, y: textY - bodyRect.minY)
+        textStr.draw(at: localTextOrigin, withAttributes: attrs)
+        if let symImg {
+            let symX = (startX - bodyRect.minX) + textSize.width + gap
+            let symY = (bodyRect.height - symSize.height) * 0.5
+            symImg.draw(in: NSRect(origin: NSPoint(x: symX, y: symY), size: symSize), from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+        maskImg.unlockFocus()
+
+        maskImg.draw(in: bodyRect, from: .zero, operation: .destinationOut, fraction: 1.0)
 
         NSGraphicsContext.restoreGraphicsState()
         return rep.representation(using: .png, properties: [:]) ?? Data()
@@ -931,6 +1049,78 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     func displayWallpaperPNG(displayID: UInt32) -> Data {
         displayManager.displayWallpaperPNG(displayID: displayID)
+    }
+
+    private static let batteryDaemonPlist = "dev.sgaxun.tack.smc.plist"
+
+    private static func mapSMStatus(_ status: SMAppService.Status) -> String {
+        switch status {
+        case .enabled:
+            return "enabled"
+        case .requiresApproval:
+            return "requires_approval"
+        case .notRegistered:
+            return "not_registered"
+        case .notFound:
+            return "not_found"
+        @unknown default:
+            return "not_registered"
+        }
+    }
+
+    func batteryDaemonStatus() -> String {
+        Self.mapSMStatus(SMAppService.daemon(plistName: Self.batteryDaemonPlist).status)
+    }
+
+    func registerBatteryDaemon() throws -> String {
+        let svc = SMAppService.daemon(plistName: Self.batteryDaemonPlist)
+        var regErr: Error?
+        do {
+            try svc.register()
+        } catch {
+            regErr = error
+        }
+        let st = svc.status
+        if st == .requiresApproval {
+            DispatchQueue.main.async {
+                SMAppService.openSystemSettingsLoginItems()
+            }
+            return "requires_approval"
+        }
+        if st == .enabled {
+            return "enabled"
+        }
+        if let regErr {
+            throw regErr
+        }
+        return Self.mapSMStatus(st)
+    }
+
+    func unregisterBatteryDaemon() throws {
+        let svc = SMAppService.daemon(plistName: Self.batteryDaemonPlist)
+        try svc.unregister()
+    }
+
+    func openLoginItemsSettings() throws {
+        DispatchQueue.main.async {
+            SMAppService.openSystemSettingsLoginItems()
+        }
+    }
+
+    func powerUISupported() -> Bool {
+        powerUIController.isSupported()
+    }
+
+    func powerUIGetChargeLimit() throws -> Int {
+        try powerUIController.getChargeLimit()
+    }
+
+    func powerUISetChargeLimit(limit: Int) throws {
+        try powerUIController.setChargeLimit(limit)
+    }
+
+    func powerUITemporarilyFullCharge() throws {
+        try powerUIController.temporarilyFullCharge()
     }
 
     func isControlCenterVisible() -> Bool {

@@ -38,7 +38,21 @@ final class ControlCenterController: NSObject {
         showBluetoothDevices: false,
         bluetoothDevices: [],
         screenCleanActive: false,
-        keyboardLockActive: false
+        keyboardLockActive: false,
+        batteryPresent: false,
+        batteryControlEnabled: false,
+        batteryHelperInstalled: false,
+        batteryPercent: 0,
+        batteryChargeLimit: 80,
+        batteryIsCharging: false,
+        batteryExternalConnected: false,
+        batteryTopUp: false,
+        batteryCalibrationPhase: "idle",
+        batteryWatts: 0,
+        batterySystemWatts: 0,
+        batteryHealthPercent: 0,
+        batteryCycleCount: 0,
+        batteryTemperatureC: 0
     )
 
     var onAction: ((String, String) -> Void)?
@@ -65,6 +79,14 @@ final class ControlCenterController: NSObject {
     private var btDisconnectedExpanded: Bool = false
     private var lastBTDevicesKey: String = ""
     private var connectingDeviceIDs = Set<String>()
+
+    private var batteryCard: NSView?
+    private var batteryIconBg: NSView?
+    private var batteryIconView: NSImageView?
+    private var batteryTitleLabel: NSTextField?
+    private var batteryBadgeLabel: NSTextField?
+    private var batterySubtitleLabel: NSTextField?
+    private var batteryActionButton: NSButton?
 
     private var bleIconBg: NSView?
     private var bleIconView: NSImageView?
@@ -224,6 +246,73 @@ final class ControlCenterController: NSObject {
         btCard.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
         btDevicesCard = btCard
         btDevicesStack = btStack
+
+        // 0.8 Battery Charge Control Card
+        let batCard = makeCardView()
+        let batHeader = NSStackView()
+        batHeader.orientation = .horizontal
+        batHeader.alignment = .centerY
+        batHeader.spacing = 10
+        batHeader.translatesAutoresizingMaskIntoConstraints = false
+        batCard.addSubview(batHeader)
+        NSLayoutConstraint.activate([
+            batHeader.topAnchor.constraint(equalTo: batCard.topAnchor, constant: 10),
+            batHeader.leadingAnchor.constraint(equalTo: batCard.leadingAnchor, constant: 10),
+            batHeader.trailingAnchor.constraint(equalTo: batCard.trailingAnchor, constant: -10),
+            batHeader.bottomAnchor.constraint(equalTo: batCard.bottomAnchor, constant: -10),
+        ])
+
+        let (batIconBg, batIconView) = makeCircleIconView(symbolName: "battery.75percent")
+        batteryIconBg = batIconBg
+        batteryIconView = batIconView
+
+        let batTextStack = NSStackView()
+        batTextStack.orientation = .vertical
+        batTextStack.alignment = .leading
+        batTextStack.spacing = 2
+
+        let batTitleRow = NSStackView()
+        batTitleRow.orientation = .horizontal
+        batTitleRow.alignment = .firstBaseline
+        batTitleRow.spacing = 6
+
+        let batTitle = NSTextField(labelWithString: "电池 80%")
+        batTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        batTitle.textColor = .labelColor
+        batteryTitleLabel = batTitle
+
+        let batBadge = NSTextField(labelWithString: "")
+        batBadge.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        batBadge.textColor = .secondaryLabelColor
+        batteryBadgeLabel = batBadge
+
+        batTitleRow.addArrangedSubview(batTitle)
+        batTitleRow.addArrangedSubview(batBadge)
+
+        let batSub = NSTextField(labelWithString: "")
+        batSub.font = .systemFont(ofSize: 11)
+        batSub.textColor = .secondaryLabelColor
+        batSub.lineBreakMode = .byTruncatingTail
+        batterySubtitleLabel = batSub
+
+        batTextStack.addArrangedSubview(batTitleRow)
+        batTextStack.addArrangedSubview(batSub)
+
+        let batSpacer = NSView()
+        batSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let batBtn = NSButton(title: "充满", target: self, action: #selector(onBatteryActionClicked))
+        batBtn.bezelStyle = .rounded
+        batBtn.controlSize = .small
+        batBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+        batteryActionButton = batBtn
+
+        batHeader.addArrangedSubview(batIconBg)
+        batHeader.addArrangedSubview(batTextStack)
+        batHeader.addArrangedSubview(batSpacer)
+        batHeader.addArrangedSubview(batBtn)
+        batCard.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        batteryCard = batCard
 
         // 1. BLE Card
         let bleCard = makeCardView()
@@ -444,6 +533,7 @@ final class ControlCenterController: NSObject {
 
         root.addArrangedSubview(displaysCard)
         root.addArrangedSubview(btCard)
+        root.addArrangedSubview(batCard)
         root.addArrangedSubview(bleCard)
         root.addArrangedSubview(tilesRow)
         root.addArrangedSubview(keepAwakeTileView)
@@ -463,6 +553,7 @@ final class ControlCenterController: NSObject {
         let s = currentState
         refreshDisplaysCard(state: s)
         refreshBluetoothDevicesCard(state: s)
+        refreshBatteryCard(state: s)
         bleSwitch?.state = s.bleEnabled ? .on : .off
 
         if s.bleEnabled {
@@ -536,6 +627,93 @@ final class ControlCenterController: NSObject {
             updateLabel?.stringValue = s.appVersion.isEmpty ? "检查更新…" : "检查更新 (\(s.appVersion))…"
             updateBadgeView?.isHidden = true
         }
+    }
+
+    private func refreshBatteryCard(state s: ControlCenterState) {
+        guard let card = batteryCard else { return }
+        let shouldShow = s.batteryPresent && (s.batteryControlEnabled || s.batteryHelperInstalled)
+        if card.isHidden != !shouldShow {
+            card.isHidden = !shouldShow
+            resizePanelToFit()
+        }
+        guard shouldShow else { return }
+
+        let calActive = !s.batteryCalibrationPhase.isEmpty && s.batteryCalibrationPhase != "idle"
+        batteryTitleLabel?.stringValue = "电池 \(s.batteryPercent)%"
+
+        var symbol = "battery.75percent"
+        var iconBgColor = CCTheme.iconInactiveBg
+        var iconTint: NSColor = .secondaryLabelColor
+        var badge = ""
+
+        if calActive {
+            symbol = "slider.horizontal.3"
+            iconBgColor = NSColor.systemOrange.cgColor
+            iconTint = .white
+            badge = "校准中"
+            batteryActionButton?.title = "停止校准"
+            batteryActionButton?.isHidden = false
+        } else if s.batteryTopUp {
+            symbol = "bolt.fill"
+            iconBgColor = NSColor.systemBlue.cgColor
+            iconTint = .white
+            badge = "充满中"
+            batteryActionButton?.title = "恢复限充"
+            batteryActionButton?.isHidden = false
+        } else if s.batteryControlEnabled {
+            symbol = s.batteryIsCharging ? "bolt.fill" : "pause.fill"
+            iconBgColor = NSColor.systemGreen.cgColor
+            iconTint = .white
+            badge = "限充 \(s.batteryChargeLimit)%"
+            batteryActionButton?.title = "充满"
+            batteryActionButton?.isHidden = !s.batteryExternalConnected || s.batteryPercent >= 100
+        } else {
+            if s.batteryIsCharging {
+                symbol = "bolt.fill"
+                iconBgColor = NSColor.systemGreen.cgColor
+                iconTint = .white
+                badge = "充电中"
+            }
+            batteryActionButton?.isHidden = true
+        }
+
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+            batteryIconView?.image = img.withSymbolConfiguration(cfg)
+        }
+        batteryIconBg?.layer?.backgroundColor = iconBgColor
+        batteryIconView?.contentTintColor = iconTint
+        batteryBadgeLabel?.stringValue = badge
+
+        if calActive {
+            let phaseText: String
+            switch s.batteryCalibrationPhase {
+            case "charge_full_1": phaseText = "第 1/4 步：充至 100%"
+            case "discharge_low": phaseText = "第 2/4 步：放电至低电量"
+            case "charge_full_2": phaseText = "第 3/4 步：再次充至 100%"
+            case "hold_full": phaseText = "第 3/4 步：满电静置校准中"
+            case "discharge_limit": phaseText = "第 4/4 步：放回上限 \(s.batteryChargeLimit)%"
+            default: phaseText = "校准中"
+            }
+            batterySubtitleLabel?.stringValue = phaseText
+        } else {
+            var parts: [String] = []
+            if s.batterySystemWatts > 0 {
+                parts.append(String(format: "%.1fW", s.batterySystemWatts))
+            }
+            if s.batteryHealthPercent > 0 {
+                parts.append("健康 \(s.batteryHealthPercent)%")
+            }
+            if s.batteryTemperatureC > 0 {
+                parts.append(String(format: "%.1f°C", s.batteryTemperatureC))
+            }
+            batterySubtitleLabel?.stringValue = parts.isEmpty ? "已就绪" : parts.joined(separator: " · ")
+        }
+    }
+
+    @objc private func onBatteryActionClicked() {
+        let calActive = !currentState.batteryCalibrationPhase.isEmpty && currentState.batteryCalibrationPhase != "idle"
+        emit(calActive ? "cc_battery_calibration_stop" : "cc_battery_topup_toggle")
     }
 
     private func refreshBluetoothDevicesCard(state s: ControlCenterState) {
