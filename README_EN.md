@@ -2,9 +2,9 @@
 
 [中文](README.md) | **English**
 
-**A lightweight, all-in-one macOS menu bar utility** — combining a **Control Center popover, Bluetooth proximity auto-lock & unlock, input method pinning, global mouse & wheel gestures, external mouse button & scroll customization, and an app & window switcher** in a single pin icon.
+**A lightweight, all-in-one macOS menu bar utility** — combining a **Control Center popover, multi-display & brightness management, battery charge limit & calibration, Bluetooth device battery & proximity auto-unlock, input method pinning, global mouse & wheel gestures, external mouse button & scroll customization, app & window switcher, and Screen Clean / Keyboard Lock** in a single pin icon.
 
-Built with Go and Swift ([MyGo](https://mygo.run) `v1.0.0-beta.9`) — zero cgo, zero WebView, zero Electron.
+Built with Go and Swift ([MyGo](https://mygo.run) `v1.0.0-beta.9`) — zero cgo, zero WebView, zero Electron (optionally switching the menu bar pin to a compact inside-pill battery indicator).
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black.svg)](#system-requirements)
@@ -21,42 +21,55 @@ Built with Go and Swift ([MyGo](https://mygo.run) `v1.0.0-beta.9`) — zero cgo,
 ## Features
 
 ### 1. Control Center-Style Menu Bar Popover
-- **Left-click frosted-glass popover**: Displays live **Bluetooth Auto-Unlock** status (bound device, real-time RSSI, quick toggle), an **Input Method Lock** tile (click to toggle lock, click `▾` to switch input sources), a **Right-Click Gestures** toggle, plus quick links to Settings, Check for Updates, and Quit.
+- **Left-click frosted-glass popover**: Displays **display brightness/volume & visual toggles** (Dark Mode, Night Shift, True Tone, Auto-Brightness, Keyboard Backlight), **Bluetooth device batteries & one-click connect**, **battery status & Top-Up**, **Bluetooth Auto-Unlock**, **Input Method Lock** (click `▾` to switch sources), **Right-Click Gestures**, **Keep Awake** (with duration & mode presets), and **Screen Clean & Keyboard Lock**, plus Settings, Check for Updates, and Quit.
 - **Right-click classic menu**: Keeps the full native menu as a quick fallback.
 
-### 2. Bluetooth Proximity Auto-Lock & Auto-Unlock (BLE Unlock)
-- **CoreBluetooth powered**: Modeled after `ts1/BLEUnlock`, allowing you to bind a nearby phone or watch (e.g., iPhone, Apple Watch) as a proximity beacon. Bluetooth permissions are requested lazily only when enabled or scanning.
-- **Active + Passive modes**: Uses active connection `readRSSI()` polling (and reads Device Information manufacturer/model) with automatic fallback to passive scanning or battery-saving passive mode.
-- **Walk away to lock, return to unlock**:
-  - Configurable Lock RSSI, Unlock RSSI, Minimum Valid RSSI, Lock Delay, and No-Signal Timeout.
-  - Optionally pauses playing media (`MediaRemote`), locks via screensaver, or turns off the display on lock.
-  - Wakes the display on approach and, once the login prompt is ready, rapidly enters your macOS password from Keychain using 20-char batched `CGEvent` keystrokes.
+### 2. Display Management & Visual Controls
+- **Arrangement, main display & presets**: Reorder displays, toggle main/enabled displays, save and apply multi-monitor scene presets, and auto-disconnect the built-in display when an external monitor is active.
+- **Native / DDC / software brightness & volume**: Adjust brightness and volume across built-in and external monitors (DDC/CI with software fallback), and sync external brightness with the built-in display.
+- **Resolution, refresh rate & quick toggles**: Switch HiDPI resolutions/refresh rates, toggle Dark Mode, Night Shift, True Tone, Auto-Brightness, and bind a global hotkey to toggle Mac keyboard backlighting.
 
-### 3. Input Method Pinning
+### 3. Battery Charge Limit, Calibration & Menu Bar Battery Icon
+- **Native charge limit (off by default)**: On macOS 26.4+/27+, enforces `80% / 85% / 90% / 95% / 100%` charge limits via `PowerUI`, with one-click **Top Up to 100%**, **Sailing Mode** (e.g., resume below 75%), and **Auto Discharge**.
+- **4-step battery calibration**: Automates `Charge to 100% -> Discharge to 10%/15%/20% -> Charge to 100% & hold 30 min -> Discharge to limit`, automatically engaging Keep Awake and recording the last calibration date.
+- **Native background helper (Touch ID approval)**: Registers an `SMAppService.daemon` (`CHIE`) helper through macOS Login Items & Extensions (Touch ID / Apple Watch supported, no AppleScript warning, auto-cleaned on app removal).
+- **Compact inside-pill menu bar icon**: Choose between `App Icon Only`, `Battery Icon + Percentage`, or `App Icon + Percentage`; renders `80⚡` (charging), `80🔌` (paused at limit), `80↓` (discharging), and `80` (on battery) inside a compact template pill.
+
+### 4. Bluetooth Device Batteries & Proximity Auto-Unlock (BLE Unlock)
+- **Device battery monitor & audio switch**: View connected device batteries (including AirPods L/R/Case), connect/disconnect or switch audio output in one click, with animated connect HUDs and low-battery alerts.
+- **CoreBluetooth proximity lock/unlock**: Bind a nearby iPhone or Apple Watch as a proximity beacon (permissions requested lazily only when enabled or scanning).
+- **Active + Passive modes & fast unlock**: Polls `readRSSI()` with passive fallback, configurable RSSI thresholds/timeouts, optional media pause/screensaver/display-off on lock, and 20-char batched `CGEvent` Keychain unlock.
+
+### 5. Input Method Pinning
 - **Zero-intrusion pinning**: Calls Carbon TIS APIs directly via `purego` (`TISCreateInputSourceList`, `TISGetInputSourceProperty`, `TISSelectInputSource`) without modifying `com.apple.HIToolbox` or system preferences.
 - **Smart backoff & auto-refresh**: Applies exponential backoff (starting at 300 ms up to 4.8 s) for apps that aggressively reclaim their own input source, automatically detects newly installed input sources, and includes a dedicated settings tab.
 
-### 4. Global Right-Click & Wheel Gestures
+### 6. Global Right-Click & Wheel Gestures
 - **8-direction trails + wheel combos**: Supports 1–4 segment 8-direction gestures (`↑ ↓ ← → ↖ ↗ ↙ ↘`) and right-button + scroll wheel (`⇅↑` / `⇅↓`). Normal right-click context menus remain untouched below the drag threshold.
 - **Translucent trail & bottom HUD**: Draws smooth translucent trails across multiple displays and fullscreen apps with a bottom-center action preview HUD, plus an animated direction preview and trail recorder in Settings.
 - **Rich actions**:
   - **Keyboard shortcuts**: Built-in shortcut recorder for any key combination.
-  - **Native system actions**: Quit App (bypasses "Hold ⌘Q to Quit"), Hide App / Hide Others, Minimize / Maximize / Toggle Fullscreen, Previous App, Mission Control, Lock Screen, Switch Space Left/Right, Media Play/Pause, Mute, Open Window Switcher, and more.
+  - **Native system actions**: Quit App (bypasses "Hold ⌘Q to Quit"), Hide App / Hide Others, Minimize / Maximize / Toggle Fullscreen, Previous App, Mission Control, Lock Screen, Switch Space Left/Right, Media Play/Pause, Mute, Open Window Switcher, **Screen Clean**, **Lock Keyboard**, and more.
   - **Open App / URL / Shell Command**.
 - **Per-app overrides & blacklist**: Override global gestures for specific apps or disable gestures in any app from Settings or the menu.
 
-### 5. Mouse Button Mapping & Logitech HID++ 2.0
+### 7. Mouse Button Mapping & Logitech HID++ 2.0
 - **Standard mouse buttons**: Customize Middle Click, Back, and Forward buttons to trigger shortcuts, system actions, or apps/commands.
 - **Logitech HID++ 2.0 takeover**: Automatically detects supported Logitech mice (e.g., MX Anywhere 3S) and diverts the top **Mode Shift** button for custom actions—no bulky vendor suite required.
 - **Independent mouse scroll direction & speed**: Reverses scroll direction and adjusts speed (`0.5×`, `1.0×`, `1.5×`, `2.0×`, `3.0×`) **for external mice only**, leaving trackpad Natural Scrolling untouched.
 
-### 6. App & Window Switcher
-- **Flexible triggers**: Open or dismiss via mouse button, gesture, or global keyboard shortcut.
+### 8. App & Window Switcher
+- **Flexible triggers & styles**: Open or dismiss via mouse button, gesture, or global keyboard shortcut, with both a **Fixed Grid Panel** and a **Compact Horizontal MRU Bar**.
 - **Pinned apps & drag reordering**: Pin favorite apps, drag cards to reorder, and launch unrunning pinned apps on click. The first 9 pinned apps map directly to keys `1–9`.
 - **Multi-window thumbnails & per-window close**: Hovering a multi-window app expands live ScreenCaptureKit window previews with a hover `×` button to close individual windows directly, while filtering out invisible helper overlay windows.
 
-### 7. Unified Settings & Online Auto-Update
-- **Sidebar settings**: Clean sidebar covering Input Method, Gestures, Mouse & Scroll, Window Switcher, Bluetooth Unlock, and General (with full-config JSON export/import).
+### 9. Screen Clean, Keyboard Lock & Keep Awake
+- **Screen Clean mode**: Covers all displays with a pure-black overlay, hides the cursor, and blocks all keyboard and mouse input for safe wiping; exit via custom shortcut, **long-press `Esc` (1.5s)**, or **`Control + Option + Esc`**.
+- **Keyboard Lock mode**: Blocks keyboard and media/brightness/volume keys while keeping mouse input active so you can click **Unlock** on the top floating pill (or exit via shortcut / long-press `Esc` 1.5s).
+- **Keep Awake**: One-click prevent system/display sleep from Control Center with preset durations (`Indefinite / 1h / 2h / 4h`).
+
+### 10. Unified Settings & Online Auto-Update
+- **Sidebar settings**: Clean sidebar covering Input Method, Gestures, Mouse & Scroll, Window Switcher, Bluetooth, Displays, Battery, and General (with full-config JSON export/import).
 - **Online updates**: Built-in **GitHub Releases** updater with Developer ID signature and Apple notarization verification.
 
 ---
@@ -109,10 +122,11 @@ Tack requests system permissions on demand—if you don't use a feature, you don
 
 | Permission | Purpose | Requirement |
 | --- | --- | --- |
-| **Accessibility** | Global gesture recognition, mouse button mapping, scroll customization, window switcher control, and typing the login password on BLE unlock. **Not required if you only use Input Method pinning.** | Required for gestures, mouse, window switcher, or BLE unlock |
-| **Bluetooth** | Scanning nearby BLE devices and monitoring bound device RSSI for proximity auto-lock & unlock. | Required only for Bluetooth Unlock |
+| **Accessibility** | Global gesture recognition, mouse button mapping, scroll customization, window switcher control, Screen Clean / Keyboard Lock, and typing the login password on BLE unlock. **Not required if you only use Input Method pinning.** | Required for gestures, mouse, window switcher, clean/lock, or BLE unlock |
+| **Bluetooth** | Scanning nearby BLE devices and monitoring device batteries and RSSI for proximity auto-unlock. | Required only for Bluetooth Unlock or battery monitor |
 | **Input Monitoring** | Listening to and diverting the Logitech **Mode Shift** button via HID++ 2.0. | Required only for Logitech Mode Shift mapping |
 | **Screen Recording** | Rendering live window thumbnail previews via ScreenCaptureKit when hovering multi-window cards. | Optional (app & window switching still works without it) |
+| **Background Daemon (`SMAppService`)** | Writing `CHIE` to `AppleSMC` for battery auto-discharge and 4-step calibration, approved in System Settings → Login Items & Extensions (Touch ID supported). | Required only for battery auto-discharge & calibration |
 
 ---
 
@@ -149,17 +163,19 @@ Runtime environment variables: `TACK_CONFIG` overrides the config file path; `TA
 ### Project Structure
 
 ```text
-main.go                         Entry point, menu bar state, TIS polling, updater & event dispatch
-settings.go                     MyGo native Settings window
+main.go                         Entry point, menu bar state, TIS polling, battery loop, updater & event dispatch
+settings.go                     MyGo native Settings window (Input, Gestures, Mouse, Switcher, Bluetooth, Displays, Battery, General)
 internal/tis/                   purego bindings for Carbon TIS APIs
 internal/gesture/               8-direction gesture recognizer, rule matching & config types
 internal/ble/                   BLE auto-lock/unlock config & threshold normalization
+internal/display/               Display arrangement, presets & config normalization
+internal/battery/               Battery telemetry, SMC daemon, 4-step calibration & tray icon renderer
 internal/updater/               GitHub Releases update checker & installer
-modules/gesture/                MyGo Swift native module (CGEventTap, HUD, HID++, WindowSwitcher, BLEUnlock, ControlCenter)
+modules/gesture/                MyGo Swift native module (CGEventTap, HUD, HID++, WindowSwitcher, BLEUnlock, DisplayManager, BluetoothDevices, KeepAwake, CleanLock, PowerUIBattery, ControlCenter)
 cmd/icon/                       Icon generator CLI
 cmd/tisctl/                     Input source inspection & switching CLI
 resources/                      App & menu bar icon assets
-scripts/                        Signing, notarization & release scripts
+scripts/                        Signing, notarization, local install & release scripts
 docs/screenshots/               Screenshots for README
 ```
 
