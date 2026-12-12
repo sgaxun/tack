@@ -659,7 +659,9 @@ final class MacGestureService: Service, @unchecked Sendable {
         downClickState = 1
         idleWorkItem = nil
         swallowedOtherButtons.removeAll()
+        switcherHoldModMask = []
         lock.unlock()
+        switcher.resetKeys()
         work?.cancel()
         controller?.stop()
 
@@ -1322,6 +1324,13 @@ final class MacGestureService: Service, @unchecked Sendable {
         }
         if leftMouse { return Unmanaged.passUnretained(event) }
 
+        // Keep the compact switcher's held-modifier navigation (including
+        // arrow repeats) on its existing path. Pair releases in both modes.
+        let holdNavigation = type == .keyDown && !holdModMask.isEmpty &&
+            [53, 123, 124, 36, 76].contains(event.getIntegerValueField(.keyboardEventKeycode))
+        if !holdNavigation, type == .keyDown || type == .keyUp,
+           switcher.interceptKey(type, event: event) { return nil }
+
         if cfg.missionControlPro, type == .keyDown || type == .keyUp,
            missionControl.handleKey(type: type, event: event) { return nil }
 
@@ -1341,6 +1350,7 @@ final class MacGestureService: Service, @unchecked Sendable {
             let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
             switch keyCode {
             case 53: // Esc
+                switcher.captureShortcut(keyCode)
                 lock.lock()
                 switcherHoldModMask = []
                 lock.unlock()
@@ -1349,16 +1359,19 @@ final class MacGestureService: Service, @unchecked Sendable {
                 }
                 return nil
             case 123: // Left
+                switcher.captureShortcut(keyCode)
                 Task { @MainActor [weak self] in
                     self?.switcher.stepHoldSelection(backward: true)
                 }
                 return nil
             case 124: // Right
+                switcher.captureShortcut(keyCode)
                 Task { @MainActor [weak self] in
                     self?.switcher.stepHoldSelection(backward: false)
                 }
                 return nil
             case 36, 76: // Return / Keypad Enter
+                switcher.captureShortcut(keyCode)
                 lock.lock()
                 switcherHoldModMask = []
                 lock.unlock()
@@ -1398,6 +1411,7 @@ final class MacGestureService: Service, @unchecked Sendable {
                     if cfg.switcherShortcutMode == "compact" && !baseFlags.isEmpty {
                         let backwardMatch = (!holdModMask.isEmpty || switcher.isVisible) && masked == baseFlags.union(.maskShift)
                         if masked == wantFlags || backwardMatch {
+                            switcher.captureShortcut(wantCode)
                             lock.lock()
                             switcherHoldModMask = baseFlags
                             lock.unlock()
@@ -1415,6 +1429,7 @@ final class MacGestureService: Service, @unchecked Sendable {
                             return nil
                         }
                     } else if masked == wantFlags {
+                        switcher.captureShortcut(wantCode)
                         callback?(Event(kind: "switcher_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
                         return nil
                     }

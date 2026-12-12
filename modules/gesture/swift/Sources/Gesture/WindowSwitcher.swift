@@ -3,6 +3,56 @@ import ApplicationServices
 import Foundation
 import ScreenCaptureKit
 
+// The switcher stays non-activating. Decide ownership on key-down, before
+// delivery to the frontmost app, and keep it through the paired release.
+struct SwitcherKeys {
+    enum Decision: Equatable {
+        case pass, consume, navigate
+    }
+
+    private var captured = Set<CGKeyCode>()
+    private var repeating = Set<CGKeyCode>()
+    private static let digits: [CGKeyCode: Int] = [
+        18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9,
+        83: 1, 84: 2, 85: 3, 86: 4, 87: 5, 88: 6, 89: 7, 91: 8, 92: 9
+    ]
+
+    static func digit(_ code: CGKeyCode) -> Int? { digits[code] }
+
+    mutating func captureShortcut(_ code: CGKeyCode) {
+        captured.insert(code)
+        repeating.remove(code)
+    }
+
+    mutating func panelClosed() {
+        // Releases still belong to us, but repeats must not enter a new session.
+        repeating.removeAll()
+    }
+
+    mutating func route(_ code: CGKeyCode, up: Bool, repeated: Bool, flags: CGEventFlags,
+                        visible: Bool, compact: Bool) -> Decision {
+        if up {
+            repeating.remove(code)
+            return captured.remove(code) != nil ? .consume : .pass
+        }
+        let direction = (123...126).contains(code)
+        let canRepeat = direction || code == 48
+        let modifiers = flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand])
+        let valid = visible && (modifiers.isEmpty || (code == 48 && modifiers == .maskShift)) &&
+            (canRepeat || code == 53 || code == 36 || code == 76 || (!compact && Self.digit(code) != nil))
+        if repeated {
+            guard captured.contains(code) else { return .pass }
+            return valid && repeating.contains(code) ? .navigate : .consume
+        }
+        captured.remove(code)
+        repeating.remove(code)
+        guard valid else { return .pass }
+        captured.insert(code)
+        if canRepeat { repeating.insert(code) }
+        return .navigate
+    }
+}
+
 final class WindowSwitcherController: @unchecked Sendable {
     private struct WindowEntry {
         let title: String
@@ -44,7 +94,9 @@ final class WindowSwitcherController: @unchecked Sendable {
     private var visibleSubFrameCocoa: NSRect?
     private var cachedPrimaryHeight: CGFloat = 900
 
-    @MainActor private var keyMonitor: Any?
+    private var keys = SwitcherKeys()
+    private var compactKeys = false
+    private var keySession: UInt64 = 0
     @MainActor private var localKeyMonitor: Any?
     @MainActor private var globalClickMonitor: Any?
     @MainActor private var localClickMonitor: Any?
@@ -270,6 +322,8 @@ final class WindowSwitcherController: @unchecked Sendable {
         subPanelGen &+= 1
         frameLock.lock()
         visibleFrameCocoa = nil
+        keySession &+= 1
+        keys.panelClosed()
         visibleSubFrameCocoa = nil
         frameLock.unlock()
         removeMonitors()
@@ -293,6 +347,31 @@ final class WindowSwitcherController: @unchecked Sendable {
         let v = (visibleFrameCocoa != nil)
         frameLock.unlock()
         return v
+    }
+
+    func captureShortcut(_ code: CGKeyCode) {
+        frameLock.withLock { keys.captureShortcut(code) }
+    }
+
+    func resetKeys() {
+        frameLock.withLock { keys = SwitcherKeys() }
+    }
+
+    func interceptKey(_ type: CGEventType, event: CGEvent) -> Bool {
+        let code = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+        let repeated = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let flags = event.flags
+        let (decision, session) = frameLock.withLock {
+            (keys.route(code, up: type == .keyUp, repeated: repeated, flags: flags,
+                        visible: visibleFrameCocoa != nil, compact: compactKeys), keySession)
+        }
+        if decision == .navigate {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.frameLock.withLock({ self.keySession == session }) else { return }
+                _ = self.handleKeyEvent(code, backward: flags.contains(.maskShift))
+            }
+        }
+        return decision != .pass
     }
 
     func containsCGPoint(_ cgPoint: CGPoint) -> Bool {
@@ -1813,14 +1892,12 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor
     private func installMonitors() {
         removeMonitors()
-
-        keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] ev in
-            Task { @MainActor [weak self] in
-                _ = self?.handleKeyEvent(ev)
-            }
-        }
+        frameLock.withLock { compactKeys = isCompactMRUMode }
+        // Fallback for the settings preview when the shared tap is stopped.
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
-            if self?.handleKeyEvent(ev) == true {
+            let mods = ev.modifierFlags.intersection([.command, .control, .option, .shift])
+            if (mods.isEmpty || (ev.keyCode == 48 && mods == .shift)),
+               self?.handleKeyEvent(ev.keyCode, backward: mods.contains(.shift)) == true {
                 return nil
             }
             return ev
@@ -1850,7 +1927,6 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor
     private func removeMonitors() {
-        if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
         if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
         if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
         if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
@@ -1872,9 +1948,9 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
-    private func handleKeyEvent(_ ev: NSEvent) -> Bool {
+    private func handleKeyEvent(_ code: CGKeyCode, backward: Bool) -> Bool {
         guard let panel, panel.isVisible else { return false }
-        switch ev.keyCode {
+        switch code {
         case 53: // Esc
             hide()
             return true
@@ -1885,10 +1961,10 @@ final class WindowSwitcherController: @unchecked Sendable {
             }
             return false
         case 48: // Tab
-            return stepSelection(backward: ev.modifierFlags.contains(.shift))
+            return stepSelection(backward: backward)
         case 123, 124, 125, 126: // Left, Right, Down, Up
             if isCompactMRUMode {
-                switch ev.keyCode {
+                switch code {
                 case 123: // Left
                     return stepSelection(backward: true)
                 case 124: // Right
@@ -1901,7 +1977,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             let cur = selectedCardView.flatMap { sel in orderedCardViews.firstIndex(where: { $0 === sel }) }
             let next: Int
             if let cur {
-                switch ev.keyCode {
+                switch code {
                 case 123: // Left
                     next = max(0, cur - 1)
                 case 124: // Right
@@ -1920,8 +1996,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             break
         }
         if !isCompactMRUMode,
-           let chars = ev.charactersIgnoringModifiers, chars.count == 1,
-           let num = Int(chars), num >= 1 && num <= 9 {
+           let num = SwitcherKeys.digit(code) {
             if let entry = currentEntries.first(where: { $0.shortcutIndex == num }) {
                 activateApp(entry)
                 return true
