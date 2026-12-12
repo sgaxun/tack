@@ -126,6 +126,7 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor private var iconCache: [String: NSImage] = [:]
     @MainActor private var windowCacheByPID: [pid_t: [WindowEntry]] = [:]
+    @MainActor private var windowSelection: Task<Void, Never>?
     @MainActor private var badgeCacheByBundle: [String: String] = [:]
     @MainActor private var cardViewsByBundle: [String: SwitcherCardView] = [:]
     @MainActor private var badgeViewsByBundle: [String: any SwitcherItemView] = [:]
@@ -308,6 +309,7 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor
     func hide() {
+        windowSelection?.cancel()
         dockTask?.cancel()
         dockAnchor = nil
         pendingHoldShowWork?.cancel()
@@ -392,6 +394,7 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor
     private func showCompactMRU(initialBackward: Bool) {
+        windowSelection?.cancel()
         panelShownAt = CFAbsoluteTimeGetCurrent()
         ensurePanel()
         rebuildCompactMRUContent()
@@ -414,6 +417,7 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor
     private func show() {
+        windowSelection?.cancel()
         panelShownAt = CFAbsoluteTimeGetCurrent()
         isCompactMRUMode = false
         ensurePanel()
@@ -1371,30 +1375,78 @@ final class WindowSwitcherController: @unchecked Sendable {
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        guard let axWin = window.axElement else { return }
-        if let app = entry.runningApp {
-            if app.isHidden {
-                app.unhide()
-            }
-            app.activate(options: [.activateIgnoringOtherApps])
-        }
-        if window.minimized {
-            AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-        }
-        AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
-        AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
-        if let app = entry.runningApp, !app.isActive,
-           let url = app.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.bundleID) {
-            let cfg = NSWorkspace.OpenConfiguration()
-            cfg.activates = true
-            nonisolated(unsafe) let targetWin = axWin
-            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in
-                DispatchQueue.main.async {
-                    AXUIElementSetAttributeValue(targetWin, kAXMainAttribute as CFString, kCFBooleanTrue)
-                    AXUIElementPerformAction(targetWin, kAXRaiseAction as CFString)
+        guard let app = entry.runningApp, !app.isTerminated else { return }
+        let pid = app.processIdentifier
+        let id = window.cgWindowID
+        windowSelection = Task { @MainActor in
+            let started = ProcessInfo.processInfo.systemUptime
+            var target = window.axElement
+            // Some apps expose an AX window but no WindowServer number. Keep
+            // that element if it is still valid, never substitute a sibling.
+            if let cached = target {
+                var role: CFTypeRef?
+                if AXUIElementCopyAttributeValue(cached, kAXRoleAttribute as CFString, &role) == .invalidUIElement {
+                    target = nil
+                } else if let id, let actual = AXWindowNumber.read(cached), actual != id {
+                    target = nil
                 }
             }
+            if let id, target == nil {
+                // A preview can be clicked before the asynchronous AX refresh finishes.
+                let result = await Task.detached(priority: .userInitiated) {
+                    Self.resolveWindow(pid: pid, id: id)
+                }.value
+                target = result?.element
+            }
+            guard !Task.isCancelled, !app.isTerminated, let target, !Self.superseded(started) else { return }
+            AXUIElementSetMessagingTimeout(target, 0.05)
+            if app.isHidden { app.unhide() }
+            if window.minimized {
+                AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+            app.activate()
+            let owner = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(owner, 0.05)
+            // Activation can restore the previous main window after the first raise.
+            for delay in [0, 75, 150] {
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+                    guard !Task.isCancelled, !app.isTerminated, !Self.superseded(started) else { return }
+                    guard app.isActive else { continue }
+                    if let id, Self.frontWindowID(pid: pid) == id { continue }
+                }
+                AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue)
+                AXUIElementSetAttributeValue(owner, kAXFocusedWindowAttribute as CFString, target)
+                AXUIElementPerformAction(target, kAXRaiseAction as CFString)
+            }
         }
+    }
+
+    private struct ResolvedWindow: @unchecked Sendable {
+        let element: AXUIElement
+    }
+
+    private static func resolveWindow(pid: pid_t, id: CGWindowID) -> ResolvedWindow? {
+        let owner = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(owner, 0.08)
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(owner, kAXWindowsAttribute as CFString, &raw) == .success,
+              let windows = raw as? [AXUIElement],
+              let target = windows.first(where: { AXWindowNumber.read($0) == id }) else { return nil }
+        return ResolvedWindow(element: target)
+    }
+
+    private static func superseded(_ started: TimeInterval) -> Bool {
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        return elapsed > 0.6 || [CGEventType.leftMouseDown, .rightMouseDown, .keyDown].contains {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < elapsed
+        }
+    }
+
+    private static func frontWindowID(pid: pid_t) -> CGWindowID? {
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [[String: Any]]
+        let first = rows?.first { $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0 }
+        return first?[kCGWindowNumber as String] as? CGWindowID
     }
 
     @MainActor
@@ -1673,10 +1725,20 @@ final class WindowSwitcherController: @unchecked Sendable {
         return result
     }
 
-    private struct CGWinInfo: Sendable {
+    struct CGWinInfo: Sendable {
         let id: CGWindowID
         let frame: CGRect
         let name: String
+    }
+
+    static func previewMatch(id: CGWindowID?, frame: CGRect, candidates: [CGWinInfo]) -> CGWinInfo? {
+        if let id { return candidates.first { $0.id == id } }
+        // Without a window number overlapping frames are ambiguous.
+        let matches = candidates.filter {
+            abs($0.frame.minX - frame.minX) + abs($0.frame.minY - frame.minY)
+                + abs($0.frame.width - frame.width) + abs($0.frame.height - frame.height) < 8
+        }
+        return matches.count == 1 ? matches.first : nil
     }
 
     private static func collectCGWindowsByPID() -> [pid_t: [CGWinInfo]] {
@@ -1766,20 +1828,9 @@ final class WindowSwitcherController: @unchecked Sendable {
                 continue
             }
 
-            // Match closest CGWindowID for ScreenCaptureKit thumbnail
-            var matchedCG: CGWinInfo?
-            var bestScore = CGFloat.greatestFiniteMagnitude
-            for cg in cgList where !usedCGIDs.contains(cg.id) {
-                let score = abs(cg.frame.minX - frame.minX) + abs(cg.frame.minY - frame.minY)
-                    + abs(cg.frame.width - frame.width) + abs(cg.frame.height - frame.height)
-                if score < bestScore && score < 80 {
-                    bestScore = score
-                    matchedCG = cg
-                }
-            }
-            if let matchedCG {
-                usedCGIDs.insert(matchedCG.id)
-            }
+            let number = AXWindowNumber.read(win)
+            let matchedCG = previewMatch(id: number, frame: frame, candidates: cgList)
+            if let matchedCG, !usedCGIDs.insert(matchedCG.id).inserted { continue }
 
             var titleVal: CFTypeRef?
             _ = AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleVal)
@@ -1795,16 +1846,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                     title = URL(fileURLWithPath: docStr).lastPathComponent
                 }
             }
-            if title.isEmpty {
-                var descVal: CFTypeRef?
-                if AXUIElementCopyAttributeValue(win, kAXDescriptionAttribute as CFString, &descVal) == .success,
-                   let descStr = descVal as? String {
-                    title = descStr.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-            }
-            if title.isEmpty {
-                title = extractTopChildText(win, winTopY: pos.y)
-            }
+            // Child labels and accessibility descriptions may be hidden error states.
             if title.isEmpty {
                 if !minimized && matchedCG == nil {
                     var closeVal: CFTypeRef?
@@ -1835,58 +1877,10 @@ final class WindowSwitcherController: @unchecked Sendable {
                 nsWindow: nil,
                 minimized: minimized,
                 frame: frame,
-                cgWindowID: matchedCG?.id
+                cgWindowID: number ?? matchedCG?.id
             ))
         }
         return out
-    }
-
-    private static func extractTopChildText(_ root: AXUIElement, winTopY: CGFloat) -> String {
-        var queue: [(AXUIElement, Int)] = [(root, 0)]
-        var visited = 0
-        while !queue.isEmpty && visited < 35 {
-            let (el, depth) = queue.removeFirst()
-            visited += 1
-            if depth > 0 {
-                var roleVal: CFTypeRef?
-                _ = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleVal)
-                let role = roleVal as? String ?? ""
-
-                var isTopBar = true
-                var posVal: CFTypeRef?
-                if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,
-                   let pAX = posVal {
-                    var p = CGPoint.zero
-                    AXValueGetValue(pAX as! AXValue, .cgPoint, &p)
-                    if p.y - winTopY > 85 {
-                        isTopBar = false
-                    }
-                }
-
-                if isTopBar && (role == (kAXStaticTextRole as String) || role == (kAXRadioButtonRole as String)) {
-                    for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
-                        var v: CFTypeRef?
-                        if AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success,
-                           let s = v as? String {
-                            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if t.count >= 2 && t.count <= 40 {
-                                return t
-                            }
-                        }
-                    }
-                }
-            }
-            if depth < 4 {
-                var childrenVal: CFTypeRef?
-                if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenVal) == .success,
-                   let children = childrenVal as? [AXUIElement] {
-                    for c in children.prefix(15) {
-                        queue.append((c, depth + 1))
-                    }
-                }
-            }
-        }
-        return ""
     }
 
     @MainActor

@@ -35,7 +35,6 @@ final class HoldComboEngine: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var paused: Bool = false
     private var thresholdNs: UInt64 = 200_000_000
     private var excludedBundleIDs: Set<String> = []
     private var rulesByTrigger: [CGKeyCode: [CompiledRule]] = [:]
@@ -85,12 +84,9 @@ final class HoldComboEngine: @unchecked Sendable {
         }
     }
 
-    func setPaused(_ paused: Bool) {
+    func cancelPending() {
         lock.lock()
-        self.paused = paused
-        if paused {
-            state = .idle
-        }
+        state = .idle
         lock.unlock()
     }
 
@@ -137,7 +133,7 @@ final class HoldComboEngine: @unchecked Sendable {
         let nowNs = DispatchTime.now().uptimeNanoseconds
 
         lock.lock()
-        if paused || rulesByTrigger.isEmpty {
+        if rulesByTrigger.isEmpty {
             lock.unlock()
             return (false, Unmanaged.passUnretained(event))
         }

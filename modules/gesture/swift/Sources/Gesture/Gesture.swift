@@ -7,6 +7,14 @@ import ServiceManagement
 
 private let kTackSyntheticTag: Int64 = 0x5441434B // "TACK"
 
+@MainActor
+func tackDocumentWindow(_ window: NSWindow?) -> NSWindow? {
+    guard let window, !(window is NSPanel), window.level == .normal,
+          window.isVisible, window.styleMask.contains(.titled),
+          window.sheetParent == nil, window.attachedSheet == nil else { return nil }
+    return window
+}
+
 func makeService() -> any Service {
     MacGestureService()
 }
@@ -28,9 +36,24 @@ private enum GestureServiceError: LocalizedError {
     }
 }
 
+struct RecorderProtection {
+    var shortcut = false
+    var overPad = false
+
+    func bypass(_ type: CGEventType, local: Bool, tracking: Bool) -> Bool {
+        guard local else { return false }
+        switch type {
+        case .keyDown, .keyUp: return shortcut
+        case .rightMouseDown: return overPad && !tracking
+        default: return false
+        }
+    }
+}
+
 final class MacGestureService: Service, @unchecked Sendable {
     private let lock = NSLock()
     private var config = NativeConfig(
+        gesturesEnabled: false,
         layoutIsland: false, layoutEdges: false, dockMinimize: false,
         layoutShake: false, dockPreview: false, missionControlPro: false,
         layoutGap: 0, layoutExcluded: [],
@@ -110,6 +133,7 @@ final class MacGestureService: Service, @unchecked Sendable {
     private let keepAwakeController = KeepAwakeController()
     private let cleanLockController = CleanLockController()
     private let holdCombo = HoldComboEngine()
+    private var recorder = RecorderProtection()
     private let powerUIController = PowerUIBatteryController()
     private let displayManager = DisplayManager()
     @MainActor
@@ -151,8 +175,7 @@ final class MacGestureService: Service, @unchecked Sendable {
             self.lock.unlock()
             callback?(Event(kind: "displays_changed", x: 0, y: 0, bundleID: "", extra: ""))
         }
-        let selfID = Bundle.main.bundleIdentifier
-        if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, frontID != selfID {
+        if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
             currentActiveBundleID = frontID
         }
         appObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -163,9 +186,6 @@ final class MacGestureService: Service, @unchecked Sendable {
             guard let self else { return }
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             guard app.activationPolicy == .regular, let bid = app.bundleIdentifier, !bid.isEmpty else { return }
-            if let selfID = Bundle.main.bundleIdentifier, bid == selfID {
-                return
-            }
             self.lock.lock()
             if let cur = self.currentActiveBundleID, cur != bid {
                 self.previousActiveBundleID = cur
@@ -703,12 +723,30 @@ final class MacGestureService: Service, @unchecked Sendable {
     }
 
     func setHoldComboPaused(paused: Bool) {
-        holdCombo.setPaused(paused)
+        lock.withLock { recorder.shortcut = paused }
+        if paused { holdCombo.cancelPending() }
+    }
+
+    func setGesturePadHovered(hovered: Bool) {
+        lock.withLock { recorder.overPad = hovered }
     }
 
     func sendShortcut(key: String, cmd: Bool, opt: Bool, ctrl: Bool, shift: Bool) throws {
         guard let keyCode = Self.virtualKeyCode(for: key) else {
             throw GestureServiceError.unknownKey(key)
+        }
+        if cmd && !opt && !ctrl && !shift,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
+           [kVK_ANSI_W, kVK_ANSI_Q, kVK_ANSI_H, kVK_ANSI_M].contains(Int(keyCode)) {
+            DispatchQueue.main.async {
+                guard NSApp.isActive, let window = tackDocumentWindow(NSApp.keyWindow) else { return }
+                switch Int(keyCode) {
+                case kVK_ANSI_H: NSApp.hide(nil)
+                case kVK_ANSI_M: window.performMiniaturize(nil)
+                default: window.performClose(nil)
+                }
+            }
+            return
         }
 
         var flags: CGEventFlags = []
@@ -749,42 +787,59 @@ final class MacGestureService: Service, @unchecked Sendable {
     func performSystemAction(action: String) throws {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            let local = frontApp?.processIdentifier == getpid()
             switch action {
             case "quit_app":
-                guard let front = self.frontmostNonSelfApp() else { return }
+                guard let front = frontApp else { return }
+                if local {
+                    tackDocumentWindow(NSApp.keyWindow)?.performClose(nil)
+                    return
+                }
                 if front.bundleIdentifier == "com.apple.finder" {
                     return
                 }
                 front.terminate()
 
             case "hide_app":
-                guard let front = self.frontmostNonSelfApp() else { return }
-                front.hide()
+                if local { NSApp.hide(nil) } else { frontApp?.hide() }
 
             case "hide_others":
-                guard let front = self.frontmostNonSelfApp() else { return }
+                guard let front = frontApp else { return }
                 let frontPID = front.processIdentifier
-                let selfID = Bundle.main.bundleIdentifier
                 for app in NSWorkspace.shared.runningApplications {
                     guard app.activationPolicy == .regular else { continue }
                     guard app.processIdentifier != frontPID else { continue }
-                    if let selfID, app.bundleIdentifier == selfID { continue }
                     app.hide()
                 }
 
             case "minimize_window":
-                guard let front = self.frontmostNonSelfApp(),
+                if local {
+                    tackDocumentWindow(NSApp.keyWindow)?.performMiniaturize(nil)
+                    return
+                }
+                guard let front = frontApp,
                       let win = Self.focusedAXWindow(for: front.processIdentifier) else { return }
                 AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
 
             case let action where action == "maximize_window" || action.hasPrefix("layout_"):
-                guard let front = self.frontmostNonSelfApp(),
-                      let win = Self.focusedAXWindow(for: front.processIdentifier) else { return }
                 let name = action == "maximize_window" ? "maximize" : String(action.dropFirst("layout_".count))
+                if local {
+                    if let window = tackDocumentWindow(NSApp.keyWindow) {
+                        self.windowLayout.performLocal(name, on: window)
+                    }
+                    return
+                }
+                guard let front = frontApp,
+                      let win = Self.focusedAXWindow(for: front.processIdentifier) else { return }
                 self.windowLayout.perform(name, on: win, app: front)
 
             case "toggle_fullscreen":
-                guard let front = self.frontmostNonSelfApp(),
+                if local {
+                    tackDocumentWindow(NSApp.keyWindow)?.toggleFullScreen(nil)
+                    return
+                }
+                guard let front = frontApp,
                       let win = Self.focusedAXWindow(for: front.processIdentifier) else { return }
                 Self.toggleFullscreenAXWindow(win)
 
@@ -1172,14 +1227,6 @@ final class MacGestureService: Service, @unchecked Sendable {
         }
     }
 
-    private func frontmostNonSelfApp() -> NSRunningApplication? {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
-        if let selfID = Bundle.main.bundleIdentifier, front.bundleIdentifier == selfID {
-            return nil
-        }
-        return front
-    }
-
     private func switchToPreviousApp() {
         let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let selfID = Bundle.main.bundleIdentifier
@@ -1188,8 +1235,9 @@ final class MacGestureService: Service, @unchecked Sendable {
         let prevID = previousActiveBundleID
         lock.unlock()
 
-        if let prevID, prevID != frontID, prevID != selfID,
-           let target = NSRunningApplication.runningApplications(withBundleIdentifier: prevID).first {
+        if let prevID, prevID != frontID,
+           let target = NSRunningApplication.runningApplications(withBundleIdentifier: prevID).first,
+           target.activationPolicy == .regular {
             target.activate()
             return
         }
@@ -1312,6 +1360,7 @@ final class MacGestureService: Service, @unchecked Sendable {
         let savedClickState = downClickState
         let bundleID = activeBundleID
         let holdModMask = switcherHoldModMask
+        let protection = recorder
         lock.unlock()
 
         let leftMouse = type == .leftMouseDown || type == .leftMouseDragged || type == .leftMouseUp
@@ -1384,7 +1433,11 @@ final class MacGestureService: Service, @unchecked Sendable {
             }
         }
 
-        let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        let front = NSWorkspace.shared.frontmostApplication
+        let frontBundleID = front?.bundleIdentifier ?? ""
+        if protection.bypass(type, local: front?.processIdentifier == getpid(), tracking: tracking) {
+            return Unmanaged.passUnretained(event)
+        }
 
         if (type == .keyDown || type == .keyUp) && !tracking && !cleanLockController.getStatus().keyboardLockActive {
             let res = holdCombo.handleEvent(type: type, event: event, frontBundleID: frontBundleID, service: self)
@@ -1394,125 +1447,105 @@ final class MacGestureService: Service, @unchecked Sendable {
         }
 
         if type == .keyDown && !tracking && !cfg.switcherHotkeyKey.isEmpty {
-            let isSelfFront = (Bundle.main.bundleIdentifier != nil && frontBundleID == Bundle.main.bundleIdentifier)
-            let isCmdTab = cfg.switcherHotkeyCmd && !cfg.switcherHotkeyOpt && !cfg.switcherHotkeyCtrl && !cfg.switcherHotkeyShift && cfg.switcherHotkeyKey.lowercased() == "tab"
-            if !isSelfFront || switcher.isVisible || isCmdTab || !holdModMask.isEmpty {
-                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-                   let wantCode = Self.virtualKeyCode(for: cfg.switcherHotkeyKey),
-                   CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
-                    let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
-                    var baseFlags: CGEventFlags = []
-                    if cfg.switcherHotkeyCmd { baseFlags.insert(.maskCommand) }
-                    if cfg.switcherHotkeyOpt { baseFlags.insert(.maskAlternate) }
-                    if cfg.switcherHotkeyCtrl { baseFlags.insert(.maskControl) }
-                    var wantFlags = baseFlags
-                    if cfg.switcherHotkeyShift { wantFlags.insert(.maskShift) }
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+               let wantCode = Self.virtualKeyCode(for: cfg.switcherHotkeyKey),
+               CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
+                let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
+                var baseFlags: CGEventFlags = []
+                if cfg.switcherHotkeyCmd { baseFlags.insert(.maskCommand) }
+                if cfg.switcherHotkeyOpt { baseFlags.insert(.maskAlternate) }
+                if cfg.switcherHotkeyCtrl { baseFlags.insert(.maskControl) }
+                var wantFlags = baseFlags
+                if cfg.switcherHotkeyShift { wantFlags.insert(.maskShift) }
 
-                    if cfg.switcherShortcutMode == "compact" && !baseFlags.isEmpty {
-                        let backwardMatch = (!holdModMask.isEmpty || switcher.isVisible) && masked == baseFlags.union(.maskShift)
-                        if masked == wantFlags || backwardMatch {
-                            switcher.captureShortcut(wantCode)
-                            lock.lock()
-                            switcherHoldModMask = baseFlags
-                            lock.unlock()
-                            let backward = masked.contains(.maskShift) && !cfg.switcherHotkeyShift
-                            Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                self.switcher.beginOrStepHoldSession(
-                                    pinnedApps: cfg.pinnedApps,
-                                    runningAppOrder: cfg.runningAppOrder,
-                                    backward: backward
-                                ) { kind, bid, extra in
-                                    callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: extra))
-                                }
-                            }
-                            return nil
-                        }
-                    } else if masked == wantFlags {
+                if cfg.switcherShortcutMode == "compact" && !baseFlags.isEmpty {
+                    let backwardMatch = (!holdModMask.isEmpty || switcher.isVisible) && masked == baseFlags.union(.maskShift)
+                    if masked == wantFlags || backwardMatch {
                         switcher.captureShortcut(wantCode)
-                        callback?(Event(kind: "switcher_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
+                        lock.lock()
+                        switcherHoldModMask = baseFlags
+                        lock.unlock()
+                        let backward = masked.contains(.maskShift) && !cfg.switcherHotkeyShift
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.switcher.beginOrStepHoldSession(
+                                pinnedApps: cfg.pinnedApps,
+                                runningAppOrder: cfg.runningAppOrder,
+                                backward: backward
+                            ) { kind, bid, extra in
+                                callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: extra))
+                            }
+                        }
                         return nil
                     }
+                } else if masked == wantFlags {
+                    switcher.captureShortcut(wantCode)
+                    callback?(Event(kind: "switcher_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
+                    return nil
                 }
             }
         }
 
         if type == .keyDown && !tracking && !cfg.keyboardBacklightHotkeyKey.isEmpty {
-            let isSelfFront = (Bundle.main.bundleIdentifier != nil && frontBundleID == Bundle.main.bundleIdentifier)
-            if !isSelfFront {
-                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-                   let wantCode = Self.virtualKeyCode(for: cfg.keyboardBacklightHotkeyKey),
-                   CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
-                    let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
-                    var wantFlags: CGEventFlags = []
-                    if cfg.keyboardBacklightHotkeyCmd { wantFlags.insert(.maskCommand) }
-                    if cfg.keyboardBacklightHotkeyOpt { wantFlags.insert(.maskAlternate) }
-                    if cfg.keyboardBacklightHotkeyCtrl { wantFlags.insert(.maskControl) }
-                    if cfg.keyboardBacklightHotkeyShift { wantFlags.insert(.maskShift) }
-                    if masked == wantFlags {
-                        callback?(Event(kind: "keyboard_backlight_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
-                        return nil
-                    }
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+               let wantCode = Self.virtualKeyCode(for: cfg.keyboardBacklightHotkeyKey),
+               CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
+                let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
+                var wantFlags: CGEventFlags = []
+                if cfg.keyboardBacklightHotkeyCmd { wantFlags.insert(.maskCommand) }
+                if cfg.keyboardBacklightHotkeyOpt { wantFlags.insert(.maskAlternate) }
+                if cfg.keyboardBacklightHotkeyCtrl { wantFlags.insert(.maskControl) }
+                if cfg.keyboardBacklightHotkeyShift { wantFlags.insert(.maskShift) }
+                if masked == wantFlags {
+                    callback?(Event(kind: "keyboard_backlight_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
+                    return nil
                 }
             }
         }
 
         if type == .keyDown && !tracking && !cfg.screenCleanHotkeyKey.isEmpty {
-            let isSelfFront = (Bundle.main.bundleIdentifier != nil && frontBundleID == Bundle.main.bundleIdentifier)
-            if !isSelfFront {
-                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-                   let wantCode = Self.virtualKeyCode(for: cfg.screenCleanHotkeyKey),
-                   CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
-                    let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
-                    var wantFlags: CGEventFlags = []
-                    if cfg.screenCleanHotkeyCmd { wantFlags.insert(.maskCommand) }
-                    if cfg.screenCleanHotkeyOpt { wantFlags.insert(.maskAlternate) }
-                    if cfg.screenCleanHotkeyCtrl { wantFlags.insert(.maskControl) }
-                    if cfg.screenCleanHotkeyShift { wantFlags.insert(.maskShift) }
-                    if masked == wantFlags {
-                        callback?(Event(kind: "screen_clean_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
-                        return nil
-                    }
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+               let wantCode = Self.virtualKeyCode(for: cfg.screenCleanHotkeyKey),
+               CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
+                let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
+                var wantFlags: CGEventFlags = []
+                if cfg.screenCleanHotkeyCmd { wantFlags.insert(.maskCommand) }
+                if cfg.screenCleanHotkeyOpt { wantFlags.insert(.maskAlternate) }
+                if cfg.screenCleanHotkeyCtrl { wantFlags.insert(.maskControl) }
+                if cfg.screenCleanHotkeyShift { wantFlags.insert(.maskShift) }
+                if masked == wantFlags {
+                    callback?(Event(kind: "screen_clean_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
+                    return nil
                 }
             }
         }
 
         if type == .keyDown && !tracking && !cfg.keyboardLockHotkeyKey.isEmpty {
-            let isSelfFront = (Bundle.main.bundleIdentifier != nil && frontBundleID == Bundle.main.bundleIdentifier)
-            if !isSelfFront {
-                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-                   let wantCode = Self.virtualKeyCode(for: cfg.keyboardLockHotkeyKey),
-                   CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
-                    let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
-                    var wantFlags: CGEventFlags = []
-                    if cfg.keyboardLockHotkeyCmd { wantFlags.insert(.maskCommand) }
-                    if cfg.keyboardLockHotkeyOpt { wantFlags.insert(.maskAlternate) }
-                    if cfg.keyboardLockHotkeyCtrl { wantFlags.insert(.maskControl) }
-                    if cfg.keyboardLockHotkeyShift { wantFlags.insert(.maskShift) }
-                    if masked == wantFlags {
-                        callback?(Event(kind: "keyboard_lock_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
-                        return nil
-                    }
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+               let wantCode = Self.virtualKeyCode(for: cfg.keyboardLockHotkeyKey),
+               CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
+                let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
+                var wantFlags: CGEventFlags = []
+                if cfg.keyboardLockHotkeyCmd { wantFlags.insert(.maskCommand) }
+                if cfg.keyboardLockHotkeyOpt { wantFlags.insert(.maskAlternate) }
+                if cfg.keyboardLockHotkeyCtrl { wantFlags.insert(.maskControl) }
+                if cfg.keyboardLockHotkeyShift { wantFlags.insert(.maskShift) }
+                if masked == wantFlags {
+                    callback?(Event(kind: "keyboard_lock_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
+                    return nil
                 }
             }
         }
 
-        let isOtherMouse = (type == .otherMouseDown || type == .otherMouseUp)
-        if !tracking && type != .scrollWheel {
-            if isOtherMouse {
-                if !frontBundleID.isEmpty && cfg.excludedBundleIDs.contains(frontBundleID) {
-                    return Unmanaged.passUnretained(event)
-                }
-            } else if isBundleExcluded(frontBundleID, excluded: cfg.excludedBundleIDs) {
-                return Unmanaged.passUnretained(event)
-            }
+        if !tracking && type != .scrollWheel && !frontBundleID.isEmpty && cfg.excludedBundleIDs.contains(frontBundleID) {
+            return Unmanaged.passUnretained(event)
         }
 
         let loc = event.location
 
         switch type {
         case .rightMouseDown:
-            if switcher.containsCGPoint(loc) {
+            if !cfg.gesturesEnabled || switcher.containsCGPoint(loc) {
                 return Unmanaged.passUnretained(event)
             }
             lock.lock()
@@ -1772,16 +1805,6 @@ final class MacGestureService: Service, @unchecked Sendable {
             return
         }
         callback?(Event(kind: "button_logi_mode_shift", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
-    }
-
-    private func isBundleExcluded(_ frontID: String, excluded: [String]) -> Bool {
-        if frontID.isEmpty {
-            return false
-        }
-        if let selfID = Bundle.main.bundleIdentifier, frontID == selfID {
-            return true
-        }
-        return excluded.contains(frontID)
     }
 
     private func replayRightClick(downAt: CGPoint, upAt: CGPoint, flags: CGEventFlags, clickState: Int64) {

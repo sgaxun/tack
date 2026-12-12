@@ -856,6 +856,7 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 		}
 	}
 	return gesturemod.NativeConfig{
+		GesturesEnabled:              cfg.Enabled,
 		LayoutIsland:                 cfg.Layout.Island,
 		LayoutEdges:                  cfg.Layout.Edges,
 		DockMinimize:                 cfg.Layout.DockMinimize,
@@ -922,7 +923,7 @@ func (a *app) initGesture() {
 	a.inputTrusted = svc.IsInputMonitoringTrusted()
 	a.logiStatus = svc.LogiDeviceStatus()
 	front := svc.FrontmostApp()
-	if front.BundleID != "" && front.BundleID != "dev.sgaxun.tack" {
+	if front.BundleID != "" {
 		a.lastFrontApp = front
 	}
 	a.mu.Unlock()
@@ -1060,7 +1061,7 @@ func (a *app) pollGestureState() {
 	prevLogiStatus := a.logiStatus
 	a.logiStatus = logiStatus
 	prevFront := a.lastFrontApp
-	if front.BundleID != "" && front.BundleID != "dev.sgaxun.tack" {
+	if front.BundleID != "" {
 		a.lastFrontApp = front
 	}
 	curFront := a.lastFrontApp

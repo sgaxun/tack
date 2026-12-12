@@ -76,6 +76,31 @@ func buttonActionSummary(r gesture.ButtonRule) string {
 	})
 }
 
+func gesturePreviewArea(content func()) {
+	// Keep the hint, recording area and optional conflict message together.
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.NoShrink(true), s.Gap(6)).Children(content)
+}
+
+func gestureRuleEditor(content func()) {
+	const border = 1
+	editor := ui.ScrollView().Style(
+		s.Width(0), s.Grow(1), s.Height(s.Fill), s.MinHeight(0),
+		s.Background(s.Palette.Surface), s.BorderWidth(border), s.BorderColor(s.Palette.Border), s.Radius(10),
+	)
+	size := editor.Size()
+	// Ease the spacing back to normal as the editor grows from 330 to 410 pt.
+	space := func() float32 { return min(1, max(0, (size.Get().Height-330)/80)) }
+	editor.Children(func() {
+		// Scroll views measure content at its natural height. Give the pad
+		// the spare space, but let the form scroll once it reaches its minimum.
+		ui.Column().Style(
+			s.Width(s.Fill), s.MinHeight(func() float32 { return max(0, size.Get().Height-2*border) }),
+			s.Padding(func() s.Edges { return s.Pad(10+6*space(), 16) }),
+			s.Gap(func() float32 { return 6 + 4*space() }),
+		).Children(content)
+	})
+}
+
 func ruleActionSummary(r gesture.Rule) string {
 	switch r.Action {
 	case gesture.ActionSystem:
@@ -149,7 +174,7 @@ func drawPatternAnimated(p *ui.Painter, r ui.Rect, pattern []gesture.Dir, progre
 	if len(pts) < 2 {
 		return
 	}
-	const pad float32 = 26
+	pad := min(float32(26), max(r.H/6, strokeW*2.2))
 	w := r.W - 2*pad
 	h := r.H - 2*pad
 	if w <= 2 || h <= 2 {
@@ -372,27 +397,21 @@ func resetHoldComboPause() {
 	}
 }
 
-func shortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
+func shortcutRecordingState() *ui.Signal[bool] {
 	recording := ui.NewSignal(false)
-	var field ui.Element
-
-	wasRecording := false
 	ui.Effect(func() {
-		rec := recording.Get()
-		if rec != wasRecording {
-			wasRecording = rec
-			if rec {
-				acquireHoldComboPause()
-			} else {
-				releaseHoldComboPause()
-			}
-		}
-		if !field.Focused() && recording.Peek() {
-			recording.Set(false)
+		if recording.Get() {
+			acquireHoldComboPause()
+			ui.OnCleanup(releaseHoldComboPause)
 		}
 	})
+	return recording
+}
 
-	return ui.Row().Ref(&field).Focusable().Style(
+func shortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
+	recording := shortcutRecordingState()
+	var field ui.Element
+	return ui.Row().Ref(&field).Focusable().OnFocusLeave(func() { recording.Set(false) }).Style(
 		s.Grow(1),
 		s.Height(32),
 		s.Padding(0, 10),
@@ -521,26 +540,9 @@ func formatComboShortcutFromKeyEvent(ev ui.KeyEvent) (string, bool) {
 }
 
 func comboShortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
-	recording := ui.NewSignal(false)
+	recording := shortcutRecordingState()
 	var field ui.Element
-
-	wasRecording := false
-	ui.Effect(func() {
-		rec := recording.Get()
-		if rec != wasRecording {
-			wasRecording = rec
-			if rec {
-				acquireHoldComboPause()
-			} else {
-				releaseHoldComboPause()
-			}
-		}
-		if !field.Focused() && recording.Peek() {
-			recording.Set(false)
-		}
-	})
-
-	return ui.Row().Ref(&field).Focusable().Style(
+	return ui.Row().Ref(&field).Focusable().OnFocusLeave(func() { recording.Set(false) }).Style(
 		s.Width(s.Fill),
 		s.Height(30),
 		s.Padding(0, 10),
@@ -628,26 +630,9 @@ func formatSingleKeyDisplay(key string) string {
 }
 
 func singleKeyRecorderField(keySig *ui.Signal[string], placeholder string) ui.Element {
-	recording := ui.NewSignal(false)
+	recording := shortcutRecordingState()
 	var field ui.Element
-
-	wasRecording := false
-	ui.Effect(func() {
-		rec := recording.Get()
-		if rec != wasRecording {
-			wasRecording = rec
-			if rec {
-				acquireHoldComboPause()
-			} else {
-				releaseHoldComboPause()
-			}
-		}
-		if !field.Focused() && recording.Peek() {
-			recording.Set(false)
-		}
-	})
-
-	return ui.Row().Ref(&field).Focusable().Style(
+	return ui.Row().Ref(&field).Focusable().OnFocusLeave(func() { recording.Set(false) }).Style(
 		s.Width(s.Fill),
 		s.Height(30),
 		s.Padding(0, 10),
@@ -3271,18 +3256,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							})
 
 							// Right column: rule editor
-							ui.Column().Style(
-								s.Width(0),
-								s.Grow(1),
-								s.Height(s.Fill),
-								s.MinHeight(0),
-								s.Background(s.Palette.Surface),
-								s.BorderWidth(1),
-								s.BorderColor(s.Palette.Border),
-								s.Radius(10),
-								s.Padding(16),
-								s.Gap(10),
-							).Children(func() {
+							gestureRuleEditor(func() {
 								ui.Show(func() bool { return selectedID.Get() != "" },
 									func() {
 										ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
@@ -3301,7 +3275,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 
 										// Animated gesture recording pad or wheel info card
-										ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(6)).Children(func() {
+										gesturePreviewArea(func() {
 											ui.Show(func() bool { return ruleTriggerIdxSig.Get() == 0 },
 												func() {
 													ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
@@ -3319,11 +3293,17 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													})
 
 													var stroke []gesture.Point
+													setPadHovered := func(hovered bool) {
+														if a.gestureSvc != nil {
+															a.gestureSvc.SetGesturePadHovered(hovered)
+														}
+													}
+													ui.OnCleanup(func() { setPadHovered(false) })
 
-													ui.Box().Ref(&padEl).Style(
+													ui.Box().Ref(&padEl).OnHover(setPadHovered).Style(
 														s.Width(s.Fill),
 														s.Grow(1),
-														s.MinHeight(120),
+														s.MinHeight(80),
 														s.Radius(8),
 														s.Background(s.Palette.Background),
 														s.BorderWidth(1),
@@ -3430,7 +3410,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													ui.Column().Style(
 														s.Width(s.Fill),
 														s.Grow(1),
-														s.MinHeight(120),
+														s.MinHeight(80),
 														s.Radius(8),
 														s.Background(s.Palette.Background),
 														s.BorderWidth(1),
@@ -6201,6 +6181,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		stopAnimOnce.Do(func() { close(stopAnim) })
 		resetHoldComboPause()
 		setHoldComboPausedHook = nil
+		if a.gestureSvc != nil {
+			a.gestureSvc.SetGesturePadHovered(false)
+		}
 		if bleScanningSig.Peek() && a.gestureSvc != nil {
 			_ = a.gestureSvc.StopBLEScan()
 		}

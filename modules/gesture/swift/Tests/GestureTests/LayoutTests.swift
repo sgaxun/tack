@@ -3,6 +3,24 @@ import AppKit
 @testable import Gesture
 
 final class LayoutTests: XCTestCase {
+    @MainActor func testLocalWindowRestoresOriginalFrameAfterMultipleLayouts() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.screens.first)
+        let area = screen.visibleFrame
+        let window = NSWindow(contentRect: area.insetBy(dx: area.width / 4, dy: area.height / 4),
+                              styleMask: [.titled, .resizable, .closable], backing: .buffered, defer: false)
+        let original = window.frame
+        let layout = WindowLayout()
+        layout.performLocal("maximize", on: window)
+        XCTAssertEqual(window.frame, area)
+        layout.performLocal("left", on: window)
+        XCTAssertEqual(window.frame.width, area.width / 2, accuracy: 1)
+        layout.performLocal("restore", on: window)
+        XCTAssertEqual(window.frame, original)
+        XCTAssertFalse(window.isVisible)
+        XCTAssertNil(tackDocumentWindow(window))
+    }
+
     func testOnlySameWindowTranslationTriggersLayout() {
         func snapshot(_ x: CGFloat, _ width: CGFloat = 800, _ id: CGWindowID = 3) -> LayoutSnapshot {
             LayoutSnapshot(id: id, pid: 42, bundle: "test", frame: CGRect(x: x, y: 0, width: width, height: 500))

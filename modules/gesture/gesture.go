@@ -10,6 +10,7 @@ type AppInfo struct {
 
 // NativeConfig configures gesture capture and overlay rendering in Swift.
 type NativeConfig struct {
+	GesturesEnabled   bool
 	LayoutIsland      bool
 	LayoutEdges       bool
 	DockMinimize      bool
@@ -156,6 +157,7 @@ type Service interface {
 
 	SetHoldComboConfig(cfg HoldComboConfigNative)
 	SetHoldComboPaused(paused bool)
+	SetGesturePadHovered(hovered bool)
 }
 
 // HoldComboRuleNative describes a single hold-key combo rule bridged to Swift.

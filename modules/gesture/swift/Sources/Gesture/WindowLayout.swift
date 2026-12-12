@@ -185,32 +185,53 @@ final class WindowLayout {
         let window = LayoutWindow(element: element, pid: app.processIdentifier, bundle: bundle)
         guard window.valid(), let ax = window.readableFrame() else { return }
         let original = LayoutGeometry.flip(ax, primaryTop: primaryTop)
+        let restore = savedIndex(window).map { saved[$0].frame }
+        if let destination = destination(action, original: original, restore: restore) {
+            commit(action, window: window, original: original, destination: destination)
+        }
+    }
+
+    func performLocal(_ action: String, on window: NSWindow) {
+        guard !excluded.contains(Bundle.main.bundleIdentifier ?? ""),
+              let frame = destination(action, original: window.frame,
+                                      restore: localFrames.object(forKey: window)?.rectValue) else { return }
+        commitLocal(action, window: window, original: window.frame, destination: frame)
+    }
+
+    private func commitLocal(_ action: String, window: NSWindow, original: CGRect, destination: CGRect) {
+        guard window.styleMask.contains(.titled), !window.styleMask.contains(.fullScreen),
+              window.styleMask.contains(.resizable) || window.frame.size == destination.size else { return }
+        if action == "restore" {
+            localFrames.removeObject(forKey: window)
+        } else if localFrames.object(forKey: window) == nil {
+            localFrames.setObject(NSValue(rect: original), forKey: window)
+        }
+        window.setFrame(destination, display: true)
+    }
+
+    private func destination(_ action: String, original: CGRect, restore: CGRect?) -> CGRect? {
         let screens = NSScreen.screens.sorted {
             if $0.frame.minX != $1.frame.minX { return $0.frame.minX < $1.frame.minX }
             return $0.frame.maxY > $1.frame.maxY
         }
-        guard !screens.isEmpty else { return }
+        guard !screens.isEmpty else { return nil }
         let i = LayoutGeometry.screenIndex(for: original, in: screens.map { $0.frame }) ?? 0
-        let destination: CGRect?
         if action == "next" || action == "previous" {
-            guard screens.count > 1 else { return }
+            guard screens.count > 1 else { return nil }
             let offset = action == "next" ? 1 : screens.count - 1
-            destination = LayoutGeometry.transfer(original, from: screens[i].visibleFrame,
-                                                   to: screens[(i + offset) % screens.count].visibleFrame)
-        } else {
-            destination = target(action, window: window, original: original, screen: screens[i])
+            return LayoutGeometry.transfer(original, from: screens[i].visibleFrame,
+                                           to: screens[(i + offset) % screens.count].visibleFrame)
         }
-        if let destination { commit(action, window: window, original: original, destination: destination) }
+        return target(action, restore: restore, original: original, screen: screens[i])
     }
 
     private func savedIndex(_ window: LayoutWindow) -> Int? {
         saved.firstIndex { $0.window.pid == window.pid && CFEqual($0.window.element, window.element) }
     }
 
-    private func target(_ action: String, window: LayoutWindow, original: CGRect, screen: NSScreen) -> CGRect? {
+    private func target(_ action: String, restore: CGRect?, original: CGRect, screen: NSScreen) -> CGRect? {
         if action == "restore" {
-            guard let index = savedIndex(window) else { return nil }
-            let rect = saved[index].frame
+            guard let rect = restore else { return nil }
             if NSScreen.screens.contains(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) {
                 return rect
             }
@@ -274,15 +295,8 @@ final class WindowLayout {
                 // Accessory apps can have ordinary windows too. For Tack's own
                 // settings window use AppKit directly instead of AX calls to self.
                 if live.pid == getpid() {
-                    guard let window = NSApp.window(withWindowNumber: Int(live.id)),
-                          window.styleMask.contains(.titled), !window.styleMask.contains(.fullScreen),
-                          window.styleMask.contains(.resizable) || window.frame.size == frame.size else { return }
-                    if action == "restore" {
-                        self.localFrames.removeObject(forKey: window)
-                    } else if self.localFrames.object(forKey: window) == nil {
-                        self.localFrames.setObject(NSValue(rect: original), forKey: window)
-                    }
-                    window.setFrame(frame, display: true)
+                    guard let window = NSApp.window(withWindowNumber: Int(live.id)) else { return }
+                    self.commitLocal(action, window: window, original: original, destination: frame)
                     return
                 }
                 guard let window = LayoutWindow.resolve(live) else {
@@ -337,12 +351,14 @@ final class WindowLayout {
         }
         guard let action = overlay.choose(point: cocoa, screen: screen, island: island, edges: edges, show: show) else { return nil }
         if action == "restore" {
-            if initial.pid == getpid(), let window = NSApp.window(withWindowNumber: Int(initial.id)),
-               let frame = localFrames.object(forKey: window) {
+            if initial.pid == getpid() {
+                guard let window = NSApp.window(withWindowNumber: Int(initial.id)),
+                      let frame = localFrames.object(forKey: window) else { return nil }
                 return (action, frame.rectValue)
             }
             guard let live = initial.updated(), let window = LayoutWindow.resolve(live),
-                  let rect = target(action, window: window, original: initial.frame, screen: screen) else { return nil }
+                  let index = savedIndex(window),
+                  let rect = target(action, restore: saved[index].frame, original: initial.frame, screen: screen) else { return nil }
             return (action, rect)
         }
         guard let rect = LayoutGeometry.tile(action, in: screen.visibleFrame, size: initial.frame.size, gap: gap)

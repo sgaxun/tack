@@ -43,6 +43,18 @@ struct MissionTile: Equatable {
     }
 }
 
+enum AXWindowNumber {
+    private typealias GetID = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private static let getID = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
+        .map { unsafeBitCast($0, to: GetID.self) }
+
+    static func read(_ window: AXUIElement) -> CGWindowID? {
+        var id: CGWindowID = 0
+        guard let getID, getID(window, &id) == .success, id != 0 else { return nil }
+        return id
+    }
+}
+
 private enum MissionAX {
     static func read(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
         AXUIElementSetMessagingTimeout(element, 0.035)
@@ -110,25 +122,32 @@ private enum MissionAX {
 
     // Resolve the WindowServer id on the actual AX window. No positional guess,
     // frontmost-window fallback, synthetic keys, or force termination.
-    typealias GetID = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
-    static let getID: GetID? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
-        .map { unsafeBitCast($0, to: GetID.self) }
-
     struct Target {
         let tile: MissionTile
         let id: CGWindowID
         let app: NSRunningApplication
-        let window: AXUIElement
+        let window: AXUIElement?
         let button: AXUIElement?
 
+        var local: Bool { app.processIdentifier == getpid() }
+
+        @MainActor func localWindow() -> NSWindow? {
+            guard local, let win = tackDocumentWindow(NSApp.window(withWindowNumber: Int(id))),
+                  win.styleMask.contains(.closable), win.standardWindowButton(.closeButton)?.isEnabled == true,
+                  tile.number != nil || tile.title == win.title else { return nil }
+            return win
+        }
+
         func matches(_ other: Self) -> Bool {
-            tile == other.tile && id == other.id && app.isEqual(other.app) && CFEqual(window, other.window)
+            guard tile == other.tile, id == other.id, app.isEqual(other.app) else { return false }
+            if local { return other.local }
+            guard let window, let next = other.window else { return false }
+            return CFEqual(window, next)
         }
     }
 
     static func resolve(_ tile: MissionTile, excluded: Set<String>) -> Target? {
-        guard let getID,
-              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [[String: Any]] else { return nil }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [[String: Any]] else { return nil }
         let matches = list.filter { row in
             guard row[kCGWindowLayer as String] as? Int == 0 else { return false }
             if let id = tile.number { return row[kCGWindowNumber as String] as? CGWindowID == id }
@@ -136,15 +155,15 @@ private enum MissionAX {
         }
         guard matches.count == 1, let row = matches.first,
               let id = row[kCGWindowNumber as String] as? CGWindowID,
-              let pid = row[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
+              let pid = row[kCGWindowOwnerPID as String] as? pid_t,
               let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
               let bundle = app.bundleIdentifier,
-              tile.accepts(id: id, owner: bundle, name: row[kCGWindowName as String] as? String, excluded: excluded),
-              let windows = read(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement] else { return nil }
-        let candidates = windows.filter { win in
-            var number: CGWindowID = 0
-            return getID(win, &number) == .success && number == id
+              tile.accepts(id: id, owner: bundle, name: row[kCGWindowName as String] as? String, excluded: excluded) else { return nil }
+        if pid == getpid() {
+            return Target(tile: tile, id: id, app: app, window: nil, button: nil)
         }
+        guard let windows = read(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement] else { return nil }
+        let candidates = windows.filter { AXWindowNumber.read($0) == id }
         guard candidates.count == 1, let win = candidates.first,
               read(win, kAXRoleAttribute) as? String == "AXWindow",
               tile.number != nil || read(win, kAXTitleAttribute) as? String == tile.title else { return nil }
@@ -281,7 +300,12 @@ final class MissionControlPro: @unchecked Sendable {
                   MissionAX.hover(at: point, displays: finalGroups) == tile,
                   let latest = CGEvent(source: nil)?.location, tile.frame.contains(latest),
                   self.lock.withLock({ self.enabled && self.generation == epoch }) else { return }
-            if quit {
+            if fresh.local {
+                await MainActor.run {
+                    guard self.lock.withLock({ self.enabled && self.generation == epoch }) else { return }
+                    fresh.localWindow()?.performClose(nil)
+                }
+            } else if quit {
                 _ = fresh.app.terminate()
             } else if let button = fresh.button {
                 AXUIElementPerformAction(button, kAXPressAction as CFString)
@@ -325,7 +349,7 @@ final class MissionControlPro: @unchecked Sendable {
         lock.withLock { overviewVisible = true }
         current = target
         let frame = target.tile.frame
-        guard target.button != nil, tap != nil, frame.width >= 32, frame.height >= 32,
+        guard target.button != nil || target.localWindow() != nil, tap != nil, frame.width >= 32, frame.height >= 32,
               let top = NSScreen.screens.first?.frame.maxY else {
             panel?.orderOut(nil)
             hit = nil

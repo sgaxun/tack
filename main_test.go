@@ -11,6 +11,16 @@ import (
 	gesturemod "tack/modules/gesture"
 )
 
+func TestGestureSwitchIndependentFromOtherListeners(t *testing.T) {
+	a := &app{}
+	for _, enabled := range []bool{false, true} {
+		cfg := a.toNativeGestureConfig(gesture.Config{Enabled: enabled, ButtonsEnabled: true})
+		if cfg.GesturesEnabled != enabled || !cfg.ButtonsEnabled {
+			t.Fatalf("gestures=%v buttons=%v", cfg.GesturesEnabled, cfg.ButtonsEnabled)
+		}
+	}
+}
+
 func TestTrayIcon(t *testing.T) {
 	data := trayPNG
 	img, err := png.Decode(bytes.NewReader(data))

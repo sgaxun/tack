@@ -89,7 +89,7 @@ final class ShakeFocus {
         })
         for app in NSWorkspace.shared.runningApplications {
             guard app.activationPolicy == .regular, !app.isHidden, !app.isTerminated,
-                  app.processIdentifier != pid, app.processIdentifier != getpid(),
+                  app.processIdentifier != pid,
                   visible.contains(app.processIdentifier),
                   let bundle = app.bundleIdentifier, !excluding.contains(bundle) else { continue }
             session.hide(app)
