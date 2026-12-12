@@ -935,7 +935,7 @@ func (a *app) syncGestureTap() {
 	a.mu.Lock()
 	svc := a.gestureSvc
 	cfg := a.cfg.Gesture
-	enabled := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(a.cfg.Display.KeyboardBacklightShortcut) != "" || strings.TrimSpace(a.cfg.ScreenCleanShortcut) != "" || strings.TrimSpace(a.cfg.KeyboardLockShortcut) != ""
+	enabled := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(a.cfg.Display.KeyboardBacklightShortcut) != "" || strings.TrimSpace(a.cfg.ScreenCleanShortcut) != "" || strings.TrimSpace(a.cfg.KeyboardLockShortcut) != "" || a.cfg.Keymap.HasEnabledHoldCombo()
 	trusted := a.trusted
 	running := a.tapRunning
 	a.mu.Unlock()
@@ -2231,12 +2231,51 @@ func (a *app) refreshBatteryNow() {
 	a.wakeBatteryLoop()
 }
 
+func (a *app) pushHoldComboConfig(cfg keymap.Config) {
+	if a.gestureSvc == nil {
+		return
+	}
+	cfg = keymap.NormalizeConfig(cfg)
+	excluded := make([]string, 0, len(cfg.ExcludedApps))
+	for _, ex := range cfg.ExcludedApps {
+		if ex.BundleID != "" {
+			excluded = append(excluded, ex.BundleID)
+		}
+	}
+	var rules []gesturemod.HoldComboRuleNative
+	for _, d := range cfg.Devices {
+		if !d.Enabled {
+			continue
+		}
+		for _, c := range d.Combos {
+			if !c.Enabled {
+				continue
+			}
+			rules = append(rules, gesturemod.HoldComboRuleNative{
+				DeviceProduct: d.Product,
+				TriggerKey:    c.TriggerKey,
+				ComboKey:      c.ComboKey,
+				ActionType:    c.ActionType,
+				Action:        c.Action,
+				Repeat:        c.Repeat,
+			})
+		}
+	}
+	a.gestureSvc.SetHoldComboConfig(gesturemod.HoldComboConfigNative{
+		ThresholdMs:       cfg.HoldThresholdMs,
+		ExcludedBundleIDs: excluded,
+		Rules:             rules,
+	})
+}
+
 func (a *app) setKeymapConfig(cfg keymap.Config) {
 	cfg = keymap.NormalizeConfig(cfg)
 	a.mu.Lock()
 	a.cfg.Keymap = cfg
 	a.mu.Unlock()
 	a.save()
+	a.pushHoldComboConfig(cfg)
+	a.syncGestureTap()
 	go func() {
 		if err := keymap.ApplyAll(cfg); err != nil && a.debug {
 			log.Println("keymap apply:", err)
@@ -2246,6 +2285,8 @@ func (a *app) setKeymapConfig(cfg keymap.Config) {
 
 func (a *app) keymapLoop() {
 	cfg := a.state().cfg.Keymap
+	a.pushHoldComboConfig(cfg)
+	a.syncGestureTap()
 	if cfg.HasEnabledDevice() {
 		if err := keymap.ApplyAll(cfg); err != nil && a.debug {
 			log.Println("keymap init apply:", err)

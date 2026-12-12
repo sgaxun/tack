@@ -104,6 +104,7 @@ final class MacGestureService: Service, @unchecked Sendable {
     private let btDevicesController = BluetoothDevicesController()
     private let keepAwakeController = KeepAwakeController()
     private let cleanLockController = CleanLockController()
+    private let holdCombo = HoldComboEngine()
     private let powerUIController = PowerUIBatteryController()
     private let displayManager = DisplayManager()
     @MainActor
@@ -174,6 +175,7 @@ final class MacGestureService: Service, @unchecked Sendable {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
         cleanLockController.stop()
+        holdCombo.stop()
         stop()
     }
 
@@ -552,6 +554,7 @@ final class MacGestureService: Service, @unchecked Sendable {
             (1 << CGEventType.otherMouseUp.rawValue) |
             (1 << CGEventType.scrollWheel.rawValue) |
             (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.keyUp.rawValue) |
             (1 << CGEventType.flagsChanged.rawValue)
 
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
@@ -678,6 +681,14 @@ final class MacGestureService: Service, @unchecked Sendable {
         Task { @MainActor [weak self] in
             self?.overlay.flashHUD(label: label, detail: detail, matched: matched, nearCocoaPoint: mouseLoc, config: cfg)
         }
+    }
+
+    func setHoldComboConfig(cfg: HoldComboConfigNative) {
+        holdCombo.updateConfig(cfg)
+    }
+
+    func setHoldComboPaused(paused: Bool) {
+        holdCombo.setPaused(paused)
     }
 
     func sendShortcut(key: String, cmd: Bool, opt: Bool, ctrl: Bool, shift: Bool) throws {
@@ -1365,6 +1376,13 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
 
+        if (type == .keyDown || type == .keyUp) && !tracking && !cleanLockController.getStatus().keyboardLockActive {
+            let res = holdCombo.handleEvent(type: type, event: event, frontBundleID: frontBundleID, service: self)
+            if res.handled {
+                return res.passEvent
+            }
+        }
+
         if type == .keyDown && !tracking && !cfg.switcherHotkeyKey.isEmpty {
             let isSelfFront = (Bundle.main.bundleIdentifier != nil && frontBundleID == Bundle.main.bundleIdentifier)
             let isCmdTab = cfg.switcherHotkeyCmd && !cfg.switcherHotkeyOpt && !cfg.switcherHotkeyCtrl && !cfg.switcherHotkeyShift && cfg.switcherHotkeyKey.lowercased() == "tab"
@@ -1773,7 +1791,7 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     // MARK: - Virtual Key Code Map
 
-    private static func virtualKeyCode(for rawKey: String) -> CGKeyCode? {
+    internal static func virtualKeyCode(for rawKey: String) -> CGKeyCode? {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return keyMap[key]
     }
@@ -1838,6 +1856,7 @@ final class MacGestureService: Service, @unchecked Sendable {
         "enter": CGKeyCode(kVK_Return),
         "return": CGKeyCode(kVK_Return),
         "tab": CGKeyCode(kVK_Tab),
+        "capslock": CGKeyCode(kVK_CapsLock),
         "backspace": CGKeyCode(kVK_Delete),
         "delete": CGKeyCode(kVK_ForwardDelete),
         "escape": CGKeyCode(kVK_Escape),

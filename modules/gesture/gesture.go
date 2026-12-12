@@ -145,6 +145,26 @@ type Service interface {
 	PowerUIGetChargeLimit() (int, error)
 	PowerUISetChargeLimit(limit int) error
 	PowerUITemporarilyFullCharge() error
+
+	SetHoldComboConfig(cfg HoldComboConfigNative)
+	SetHoldComboPaused(paused bool)
+}
+
+// HoldComboRuleNative describes a single hold-key combo rule bridged to Swift.
+type HoldComboRuleNative struct {
+	DeviceProduct string
+	TriggerKey    string
+	ComboKey      string
+	ActionType    string // "media" | "shortcut" | "system"
+	Action        string
+	Repeat        bool
+}
+
+// HoldComboConfigNative configures the native hold-key combo engine.
+type HoldComboConfigNative struct {
+	ThresholdMs       int
+	ExcludedBundleIDs []string
+	Rules             []HoldComboRuleNative
 }
 
 type BluetoothDeviceBattery struct {

@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -338,11 +339,54 @@ func switcherHotkeyWarning(accel string) string {
 	}
 }
 
+var (
+	setHoldComboPausedHook func(bool)
+	holdComboPauseCount    atomic.Int32
+)
+
+func acquireHoldComboPause() {
+	if holdComboPauseCount.Add(1) == 1 && setHoldComboPausedHook != nil {
+		setHoldComboPausedHook(true)
+	}
+}
+
+func releaseHoldComboPause() {
+	for {
+		cur := holdComboPauseCount.Load()
+		if cur <= 0 {
+			return
+		}
+		if holdComboPauseCount.CompareAndSwap(cur, cur-1) {
+			if cur-1 == 0 && setHoldComboPausedHook != nil {
+				setHoldComboPausedHook(false)
+			}
+			return
+		}
+	}
+}
+
+func resetHoldComboPause() {
+	holdComboPauseCount.Store(0)
+	if setHoldComboPausedHook != nil {
+		setHoldComboPausedHook(false)
+	}
+}
+
 func shortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
 	recording := ui.NewSignal(false)
 	var field ui.Element
 
+	wasRecording := false
 	ui.Effect(func() {
+		rec := recording.Get()
+		if rec != wasRecording {
+			wasRecording = rec
+			if rec {
+				acquireHoldComboPause()
+			} else {
+				releaseHoldComboPause()
+			}
+		}
 		if !field.Focused() && recording.Peek() {
 			recording.Set(false)
 		}
@@ -431,6 +475,256 @@ func shortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
 	})
 }
 
+func singleKeyName(k ui.Key) string {
+	if name := acceleratorKeyName(k); name != "" {
+		return name
+	}
+	return ""
+}
+
+func comboKeyName(k ui.Key) string {
+	if name := acceleratorKeyName(k); name != "" {
+		return name
+	}
+	switch k {
+	case ui.KeyBackspace:
+		return "Backspace"
+	case ui.KeyDelete:
+		return "Delete"
+	case ui.KeyEscape:
+		return "Escape"
+	default:
+		return ""
+	}
+}
+
+func formatComboShortcutFromKeyEvent(ev ui.KeyEvent) (string, bool) {
+	key := comboKeyName(ev.Key)
+	if key == "" {
+		return "", false
+	}
+	var parts []string
+	if ev.Mods&ui.Super != 0 {
+		parts = append(parts, "Super")
+	}
+	if ev.Mods&ui.Ctrl != 0 {
+		parts = append(parts, "Control")
+	}
+	if ev.Mods&ui.Alt != 0 {
+		parts = append(parts, "Alt")
+	}
+	if ev.Mods&ui.Shift != 0 {
+		parts = append(parts, "Shift")
+	}
+	parts = append(parts, key)
+	return strings.Join(parts, "+"), true
+}
+
+func comboShortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
+	recording := ui.NewSignal(false)
+	var field ui.Element
+
+	wasRecording := false
+	ui.Effect(func() {
+		rec := recording.Get()
+		if rec != wasRecording {
+			wasRecording = rec
+			if rec {
+				acquireHoldComboPause()
+			} else {
+				releaseHoldComboPause()
+			}
+		}
+		if !field.Focused() && recording.Peek() {
+			recording.Set(false)
+		}
+	})
+
+	return ui.Row().Ref(&field).Focusable().Style(
+		s.Width(s.Fill),
+		s.Height(30),
+		s.Padding(0, 10),
+		s.Radius(6),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(6),
+		s.Background(s.Palette.Background),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.BorderStrong),
+		s.Cursor(s.CursorPointer),
+		s.When(func() bool { return recording.Get() },
+			s.BorderColor(s.Palette.Accent),
+		),
+	).OnClick(func() {
+		recording.Set(true)
+		field.Focus()
+	}).OnKey(func(ev ui.KeyEvent) bool {
+		if !recording.Peek() {
+			if ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace {
+				recording.Set(true)
+				return true
+			}
+			return false
+		}
+		if accel, ok := formatComboShortcutFromKeyEvent(ev); ok {
+			accelSig.Set(accel)
+			recording.Set(false)
+			return true
+		}
+		return true
+	}).Children(func() {
+		ui.Text(func() string {
+			if recording.Get() {
+				return "请按下按键或快捷键…"
+			}
+			cur := strings.TrimSpace(accelSig.Get())
+			if cur == "" {
+				return "点击录制任意按键或快捷键"
+			}
+			return gesture.FormatShortcut(cur)
+		}).Style(
+			s.Width(0),
+			s.Grow(1),
+			s.FontSize(12.5),
+			s.MaxLines(1),
+			s.TextColor(s.Palette.Text),
+			s.When(func() bool { return recording.Get() }, s.TextColor(s.Palette.Accent)),
+			s.When(func() bool { return !recording.Get() && strings.TrimSpace(accelSig.Get()) == "" }, s.TextColor(s.Palette.TextMuted)),
+		)
+
+		ui.Show(func() bool { return strings.TrimSpace(accelSig.Get()) != "" || recording.Get() }, func() {
+			ui.Box().Style(
+				s.Width(18),
+				s.Height(18),
+				s.Radius(9),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(s.Palette.SurfaceHover)),
+			).OnClick(func() {
+				if recording.Peek() {
+					recording.Set(false)
+					return
+				}
+				accelSig.Set("")
+			}).Children(func() {
+				ui.Text("×").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			})
+		})
+	})
+}
+
+func formatSingleKeyDisplay(key string) string {
+	switch key {
+	case "Space":
+		return "Space (空格)"
+	case "Return":
+		return "Return (回车)"
+	case "CapsLock":
+		return "Caps Lock"
+	default:
+		return key
+	}
+}
+
+func singleKeyRecorderField(keySig *ui.Signal[string], placeholder string) ui.Element {
+	recording := ui.NewSignal(false)
+	var field ui.Element
+
+	wasRecording := false
+	ui.Effect(func() {
+		rec := recording.Get()
+		if rec != wasRecording {
+			wasRecording = rec
+			if rec {
+				acquireHoldComboPause()
+			} else {
+				releaseHoldComboPause()
+			}
+		}
+		if !field.Focused() && recording.Peek() {
+			recording.Set(false)
+		}
+	})
+
+	return ui.Row().Ref(&field).Focusable().Style(
+		s.Width(s.Fill),
+		s.Height(30),
+		s.Padding(0, 10),
+		s.Radius(6),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(6),
+		s.Background(s.Palette.Background),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.BorderStrong),
+		s.Cursor(s.CursorPointer),
+		s.When(func() bool { return recording.Get() },
+			s.BorderColor(s.Palette.Accent),
+		),
+	).OnClick(func() {
+		recording.Set(true)
+		field.Focus()
+	}).OnKey(func(ev ui.KeyEvent) bool {
+		if !recording.Peek() {
+			if ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace {
+				recording.Set(true)
+				return true
+			}
+			return false
+		}
+		if ev.Key == ui.KeyEscape {
+			recording.Set(false)
+			return true
+		}
+		if name := singleKeyName(ev.Key); name != "" {
+			keySig.Set(name)
+			recording.Set(false)
+			return true
+		}
+		return true
+	}).Children(func() {
+		ui.Text(func() string {
+			if recording.Get() {
+				return "请按下按键…"
+			}
+			cur := strings.TrimSpace(keySig.Get())
+			if cur == "" {
+				return placeholder
+			}
+			return formatSingleKeyDisplay(cur)
+		}).Style(
+			s.Width(0),
+			s.Grow(1),
+			s.FontSize(12.5),
+			s.MaxLines(1),
+			s.TextColor(s.Palette.Text),
+			s.When(func() bool { return recording.Get() }, s.TextColor(s.Palette.Accent)),
+			s.When(func() bool { return !recording.Get() && strings.TrimSpace(keySig.Get()) == "" }, s.TextColor(s.Palette.TextMuted)),
+		)
+
+		ui.Show(func() bool { return strings.TrimSpace(keySig.Get()) != "" || recording.Get() }, func() {
+			ui.Box().Style(
+				s.Width(18),
+				s.Height(18),
+				s.Radius(9),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(s.Palette.SurfaceHover)),
+			).OnClick(func() {
+				if recording.Peek() {
+					recording.Set(false)
+					return
+				}
+				keySig.Set("")
+			}).Children(func() {
+				ui.Text("×").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			})
+		})
+	})
+}
+
 func buildScopeOptions(rules []gesture.Rule, extraApps []scopeOption) []scopeOption {
 	opts := []scopeOption{{BundleID: "", Name: "全局手势", Label: "全局手势"}}
 	seen := map[string]bool{"": true}
@@ -475,7 +769,7 @@ func (a *app) openSettings() {
 }
 
 func (a *app) openSettingsForUpdate() {
-	a.openSettingsTab(6, true)
+	a.openSettingsTab(8, true)
 }
 
 func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
@@ -501,6 +795,13 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	st := a.state()
 	cfg := st.cfg.Gesture
 	gesture.NormalizeConfig(&cfg)
+
+	setHoldComboPausedHook = func(p bool) {
+		if a.gestureSvc != nil {
+			a.gestureSvc.SetHoldComboPaused(p)
+		}
+	}
+	resetHoldComboPause()
 
 	trustedInitial := false
 	inputTrustedInitial := false
@@ -1150,11 +1451,36 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		initialSelectedKB = merged[0].Product
 	}
 	kmSelectedDevSig := ui.NewSignal(initialSelectedKB)
+	kmThresholdSig := ui.NewSignal(kmCfg.HoldThresholdMs)
+	kmThresholdIdxSig := ui.NewSignal(func() int {
+		switch kmCfg.HoldThresholdMs {
+		case 150:
+			return 0
+		case 250:
+			return 2
+		default:
+			return 1
+		}
+	}())
+	kmExcludedSig := ui.NewSignalFunc(append([]keymap.ExcludedApp(nil), kmCfg.ExcludedApps...), deepEqual)
+	kmShowPrefsSig := ui.NewSignal(false)
+	kmShowExcludePickerSig := ui.NewSignal(false)
+	kmShowComposerSig := ui.NewSignal(false)
+	kmComposerKindSig := ui.NewSignal(0) // 0: 单键映射, 1: 长按组合键
+
 	const kmSrcPlaceholder = "选择原按键"
 	const kmDstPlaceholder = "选择目标按键"
 	kmNewSrcSig := ui.NewSignal(kmSrcPlaceholder)
 	kmNewDstSig := ui.NewSignal(kmDstPlaceholder)
 	kmNewSwapSig := ui.NewSignal(true)
+	kmNewSwapIdxSig := ui.NewSignal(0)
+
+	const kmComboActionPlaceholder = "选择执行动作"
+	kmComboTriggerSig := ui.NewSignal("")
+	kmComboKeySig := ui.NewSignal("")
+	kmComboActionTypeSig := ui.NewSignal(0) // 0: 媒体控制, 1: 快捷键, 2: 系统动作
+	kmComboActionLabelSig := ui.NewSignal(kmComboActionPlaceholder)
+	kmComboShortcutSig := ui.NewSignal("")
 
 	kmMergedDevsMemo := ui.NewMemoFunc(func() []keymap.DeviceProfile {
 		return mergeKeymapDevices(kmLiveDevsSig.Get(), kmDevicesSig.Get())
@@ -1162,7 +1488,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 	persistKeymap := func(devs []keymap.DeviceProfile) {
 		norm := keymap.NormalizeConfig(keymap.Config{
-			Devices: devs,
+			HoldThresholdMs: kmThresholdSig.Peek(),
+			ExcludedApps:    kmExcludedSig.Peek(),
+			Devices:         devs,
 		})
 		norm.Enabled = norm.HasEnabledDevice()
 		kmDevicesSig.Set(append([]keymap.DeviceProfile(nil), norm.Devices...))
@@ -1178,14 +1506,14 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 				fn(&d)
 				found = true
 			}
-			if d.Enabled || len(d.Rules) > 0 {
+			if d.Enabled || len(d.Rules) > 0 || len(d.Combos) > 0 {
 				next = append(next, d)
 			}
 		}
 		if !found && product != "" {
 			dp := keymap.DeviceProfile{Product: product}
 			fn(&dp)
-			if dp.Enabled || len(dp.Rules) > 0 {
+			if dp.Enabled || len(dp.Rules) > 0 || len(dp.Combos) > 0 {
 				next = append(next, dp)
 			}
 		}
@@ -1587,19 +1915,20 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 					{
 						Title: "功能",
 						Items: []sidebarNavItem{
-							{Index: 0, Label: "键盘与输入法", Symbol: "keyboard.fill", Color: "#5856D6"},
-							{Index: 1, Label: "右键手势", Symbol: "hand.draw.fill", Color: "#0EA5E9"},
-							{Index: 2, Label: "鼠标与滚轮", Symbol: "computermouse.fill", Color: "#F97316"},
-							{Index: 3, Label: "窗口切换", Symbol: "macwindow.on.rectangle", Color: "#14B8A6"},
-							{Index: 4, Label: "蓝牙", Symbol: "dot.radiowaves.left.and.right", Color: "#3B82F6"},
-							{Index: 5, Label: "显示器", Symbol: "display", Color: "#06B6D4"},
-							{Index: 6, Label: "电池", Symbol: "battery.75percent", Color: "#22C55E"},
+							{Index: 0, Label: "输入法", Symbol: "character.bubble.fill", Color: "#5856D6"},
+							{Index: 1, Label: "键盘", Symbol: "keyboard.fill", Color: "#0284C7"},
+							{Index: 2, Label: "右键手势", Symbol: "hand.draw.fill", Color: "#0EA5E9"},
+							{Index: 3, Label: "鼠标与滚轮", Symbol: "computermouse.fill", Color: "#F97316"},
+							{Index: 4, Label: "窗口切换", Symbol: "macwindow.on.rectangle", Color: "#14B8A6"},
+							{Index: 5, Label: "蓝牙", Symbol: "dot.radiowaves.left.and.right", Color: "#3B82F6"},
+							{Index: 6, Label: "显示器", Symbol: "display", Color: "#06B6D4"},
+							{Index: 7, Label: "电池", Symbol: "battery.75percent", Color: "#22C55E"},
 						},
 					},
 					{
 						Title: "系统",
 						Items: []sidebarNavItem{
-							{Index: 7, Label: "通用", Symbol: "gearshape.fill", Color: "#6B7280"},
+							{Index: 8, Label: "通用", Symbol: "gearshape.fill", Color: "#6B7280"},
 						},
 					},
 				}
@@ -1743,12 +2072,11 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 					// Tab panels (5 sidebar sections)
 					ui.TabPanels(tabSig,
-						// Tab 0: Keyboard & Input Method
+						// Tab 0: Input Method (standalone)
 						func() {
-							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(12)).Children(func() {
-								pageHeader("键盘与输入法", "锁定首选输入法，以及按物理键盘独立配置原生 HID 改键")
+							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(14)).Children(func() {
+								pageHeader("输入法", "零侵入锁定首选输入法，切换应用时自动恢复")
 
-								// Section 1: Compact Input Method Strip
 								ui.Column().Style(
 									s.Width(s.Fill),
 									s.NoShrink(true),
@@ -1756,13 +2084,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.BorderWidth(1),
 									s.BorderColor(s.Palette.Border),
 									s.Radius(10),
-									s.Padding(10, 14),
-									s.Gap(8),
+									s.Padding(12, 16),
+									s.Gap(10),
 								).Children(func() {
-									// Header row
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(0), s.Grow(1)).Children(func() {
-											ui.Text("锁定输入法").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.NoShrink(true))
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
+											ui.Text("锁定输入法").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 											ui.Text(func() string {
 												cur := inputCurrentSig.Get()
 												curName := cur
@@ -1775,10 +2102,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												if curName == "" {
 													curName = "未知"
 												}
-												return "当前：" + curName
+												return "当前系统输入法：" + curName
 											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
 										})
-										ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 											ui.Button("刷新").OnClick(func() {
 												mygo.RunOnMain(a.reload)
 											})
@@ -1788,8 +2115,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 									})
 
-									// Horizontal pill selector row
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+									hairline()
+
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 										ui.For(inputSourcesSig, func(src tis.Source) string { return src.ID }, func(src tis.Source) {
 											sid := src.ID
 											sname := src.Name
@@ -1853,8 +2181,156 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 									})
 								})
+							})
+						},
 
-								// Section 2: Per-device native HID keyboard remapping (Master-Detail Split)
+						// Tab 1: Keyboard (Per-device single-key remapping + hold-key combos)
+						func() {
+							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(12)).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
+									ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
+										ui.Text("键盘").Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+										ui.Text("按物理键盘独立配置单键映射与长按组合快捷键").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+									})
+									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+										prefsBtn := ui.Button("长按偏好").OnClick(func() {
+											kmShowPrefsSig.Set(!kmShowPrefsSig.Peek())
+											if !kmShowPrefsSig.Peek() {
+												kmShowExcludePickerSig.Set(false)
+											}
+										})
+										ui.Popover(prefsBtn, kmShowPrefsSig, func(panel ui.Element) {
+											panel.Style(s.Width(320), s.Padding(14, 16), s.Gap(12), s.Radius(10))
+											ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+												ui.Text("防误触延迟阈值").Style(s.FontSize(12), s.FontWeight(s.Semibold))
+												ui.Row().Style(s.Align(s.Center)).Children(func() {
+													ui.Segmented(kmThresholdIdxSig, "150ms", "200ms", "250ms").Label("防误触阈值").OnChange(func() {
+														ms := 200
+														switch kmThresholdIdxSig.Peek() {
+														case 0:
+															ms = 150
+														case 2:
+															ms = 250
+														}
+														kmThresholdSig.Set(ms)
+														persistKeymap(kmDevicesSig.Peek())
+													})
+												})
+												ui.Text("快速打字重叠在该时间内时自动放行原按键").Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+											})
+
+											hairline()
+
+											ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+													ui.Text("长按排除应用").Style(s.FontSize(12), s.FontWeight(s.Semibold))
+													ui.Button("+ 添加").OnClick(func() {
+														if a.gestureSvc != nil {
+															runningSig.Set(a.gestureSvc.RunningApps())
+														}
+														kmShowExcludePickerSig.Update(func(v bool) bool { return !v })
+													})
+												})
+
+												ui.Show(func() bool { return len(kmExcludedSig.Get()) == 0 }, func() {
+													ui.Text("暂无排除应用").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+												})
+
+												ui.Show(func() bool { return len(kmExcludedSig.Get()) > 0 }, func() {
+													ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+														ui.For(kmExcludedSig, func(ex keymap.ExcludedApp) string { return ex.BundleID }, func(ex keymap.ExcludedApp) {
+															bid := ex.BundleID
+															name := ex.Name
+															if name == "" {
+																name = bid
+															}
+															ui.Row().Style(
+																s.Padding(3, 8),
+																s.Radius(6),
+																s.Background(s.Palette.Background),
+																s.BorderWidth(1),
+																s.BorderColor(s.Palette.Border),
+																s.Align(s.Center),
+																s.Gap(5),
+															).Children(func() {
+																ui.Text(name).Style(s.FontSize(11.5), s.MaxLines(1))
+																ui.Text("×").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Cursor(s.CursorPointer)).OnClick(func() {
+																	cur := kmExcludedSig.Peek()
+																	next := make([]keymap.ExcludedApp, 0, len(cur))
+																	for _, item := range cur {
+																		if item.BundleID != bid {
+																			next = append(next, item)
+																		}
+																	}
+																	kmExcludedSig.Set(next)
+																	persistKeymap(kmDevicesSig.Peek())
+																})
+															})
+														})
+													})
+												})
+
+												ui.Show(func() bool { return kmShowExcludePickerSig.Get() }, func() {
+													ui.ScrollView().Style(
+														s.Width(s.Fill),
+														s.MaxHeight(120),
+														s.Background(s.Palette.Background),
+														s.BorderWidth(1),
+														s.BorderColor(s.Palette.BorderStrong),
+														s.Radius(8),
+														s.Padding(6),
+													).Children(func() {
+														ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+															ui.For(runningSig, func(appInfo gesturemod.AppInfo) string { return appInfo.BundleID }, func(appInfo gesturemod.AppInfo) {
+																bid := appInfo.BundleID
+																name := appInfo.Name
+																if name == "" {
+																	name = bid
+																}
+																bmp := getAppIcon(bid)
+																ui.Row().Style(
+																	s.Width(s.Fill),
+																	s.Align(s.Center),
+																	s.Gap(8),
+																	s.Padding(4, 6),
+																	s.Radius(5),
+																	s.Cursor(s.CursorPointer),
+																	s.Hover(s.Background(s.Palette.SurfaceHover)),
+																).OnClick(func() {
+																	cur := append([]keymap.ExcludedApp(nil), kmExcludedSig.Peek()...)
+																	cur = append(cur, keymap.ExcludedApp{BundleID: bid, Name: name})
+																	kmExcludedSig.Set(cur)
+																	kmShowExcludePickerSig.Set(false)
+																	persistKeymap(kmDevicesSig.Peek())
+																}).Children(func() {
+																	if bmp != nil {
+																		ui.Image(bmp).Style(s.Width(16), s.Height(16), s.NoShrink(true), s.Radius(3))
+																	}
+																	ui.Text(name).Style(s.FontSize(12), s.MaxLines(1))
+																})
+															})
+														})
+													})
+												})
+											})
+										})
+										ui.Button("扫描键盘").OnClick(func() {
+											go func() {
+												devs, _ := keymap.ListKeyboards()
+												if w := a.settingsWin; w != nil {
+													w.Update(func() {
+														kmLiveDevsSig.Set(devs)
+														if kmSelectedDevSig.Peek() == "" && len(devs) > 0 {
+															kmSelectedDevSig.Set(devs[0].Product)
+														}
+													})
+												}
+											}()
+										})
+									})
+								})
+
+								// Master-Detail Surface (Full Height)
 								ui.Column().Style(
 									s.Width(s.Fill),
 									s.Height(0),
@@ -1865,43 +2341,17 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.BorderColor(s.Palette.Border),
 									s.Radius(10),
 								).Children(func() {
-									// Top bar
-									ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(10, 14), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(0), s.Grow(1)).Children(func() {
-											ui.Text("键盘映射").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.NoShrink(true))
-											ui.Text("按物理键盘独立开关，第三方自带改键键盘保持关闭即可").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
-										})
-										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-											ui.Button("扫描键盘").OnClick(func() {
-												go func() {
-													devs, _ := keymap.ListKeyboards()
-													if w := a.settingsWin; w != nil {
-														w.Update(func() {
-															kmLiveDevsSig.Set(devs)
-															if kmSelectedDevSig.Peek() == "" && len(devs) > 0 {
-																kmSelectedDevSig.Set(devs[0].Product)
-															}
-														})
-													}
-												}()
-											})
-										})
-									})
-
-									hairline()
-
-									// Master-Detail Row
 									ui.Row().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch)).Children(func() {
-										// Left Pane: Keyboard Device List
+										// Left Pane: Physical Keyboards
 										ui.Column().Style(
-											s.Width(236),
+											s.Width(216),
 											s.Height(s.Fill),
 											s.MinHeight(0),
 											s.NoShrink(true),
-											s.Padding(8),
+											s.Padding(10, 8),
 										).Children(func() {
 											ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
-												ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+												ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
 													ui.For(kmMergedDevsMemo, func(d keymap.DeviceProfile) string { return d.Product }, func(d keymap.DeviceProfile) {
 														prod := d.Product
 														devEnabledSig := ui.NewSignal(d.Enabled)
@@ -1927,7 +2377,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														ui.Row().Style(
 															s.Width(s.Fill),
 															s.Padding(8, 10),
-															s.Radius(7),
+															s.Radius(8),
 															s.Align(s.Center),
 															s.Justify(s.SpaceBetween),
 															s.Gap(8),
@@ -1949,15 +2399,14 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																	cnt := 0
 																	for _, cur := range kmMergedDevsMemo.Get() {
 																		if cur.Product == prod {
-																			cnt = len(cur.Rules)
+																			cnt = len(cur.Rules) + len(cur.Combos)
 																			break
 																		}
 																	}
-																	ruleCountText := "无规则"
-																	if cnt > 0 {
-																		ruleCountText = fmt.Sprintf("%d 条规则", cnt)
+																	if cnt == 0 {
+																		return badgeText + " · 无规则"
 																	}
-																	return badgeText + " · " + ruleCountText
+																	return fmt.Sprintf("%s · %d 条规则", badgeText, cnt)
 																}).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
 															})
 															ui.Switch(devEnabledSig, "").Label(prod).OnChange(func() {
@@ -1976,20 +2425,18 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										// Vertical Hairline
 										ui.Box().Style(s.Width(1), s.Height(s.Fill), s.NoShrink(true), s.Background(s.Palette.Border))
 
-										// Right Pane: Selected Keyboard Rules Detail
+										// Right Pane: Selected Keyboard Rules & Hold-Key Combos
 										ui.Column().Style(
 											s.Width(0),
 											s.Grow(1),
 											s.Height(s.Fill),
 											s.MinHeight(0),
-											s.Padding(12, 14),
-											s.Gap(10),
 										).Children(func() {
 											ui.Show(func() bool { return kmSelectedDevSig.Get() == "" }, func() {
 												ui.Text("请在左侧选择一块物理键盘").Style(
 													s.FontSize(12),
 													s.TextColor(s.Palette.TextMuted),
-													s.Padding(12, 2),
+													s.Padding(20, 16),
 												)
 											})
 
@@ -2004,202 +2451,526 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													return nil
 												}, deepEqual)
 
+												selectedCombosMemo := ui.NewMemoFunc(func() []keymap.HoldComboRule {
+													sel := kmSelectedDevSig.Get()
+													for _, d := range kmMergedDevsMemo.Get() {
+														if d.Product == sel {
+															return append([]keymap.HoldComboRule(nil), d.Combos...)
+														}
+													}
+													return nil
+												}, deepEqual)
+
 												// Header Row
-												ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+												ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(12, 16), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 													ui.Text(func() string {
 														return kmSelectedDevSig.Get()
-													}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.MaxLines(1), s.Width(0), s.Grow(1))
-													ui.Show(func() bool { return len(selectedRulesMemo.Get()) > 0 }, func() {
-														ui.Button("清空").OnClick(func() {
-															if sel := kmSelectedDevSig.Peek(); sel != "" {
-																mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
-																	dp.Rules = nil
-																})
-															}
+													}).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.MaxLines(1), s.Width(0), s.Grow(1))
+													ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+														ui.Show(func() bool { return len(selectedRulesMemo.Get())+len(selectedCombosMemo.Get()) > 0 }, func() {
+															ui.Button("清空").OnClick(func() {
+																if sel := kmSelectedDevSig.Peek(); sel != "" {
+																	mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+																		dp.Rules = nil
+																		dp.Combos = nil
+																	})
+																}
+															})
+														})
+														ui.PrimaryButton("+ 新建规则").OnClick(func() {
+															kmShowComposerSig.Update(func(v bool) bool {
+																next := !v
+																if next {
+																	kmComboShortcutSig.Set("")
+																}
+																return next
+															})
 														})
 													})
 												})
 
 												hairline()
 
-												// Rules List
-												ui.ScrollView().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0)).Children(func() {
-													ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-														ui.Show(func() bool { return len(selectedRulesMemo.Get()) == 0 }, func() {
-															ui.Text("暂无改键规则，可在下方选择按键添加。").Style(
+												// Centered Modal Composer ("+ 新建规则")
+												ui.Dialog(kmShowComposerSig, func(panel ui.Element) {
+													panel.Style(s.Width(440), s.Padding(18, 20), s.Gap(14), s.Radius(12))
+
+													// Dialog Header
+													ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+														ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
+															ui.Text("新建规则").Style(s.FontSize(15), s.FontWeight(s.Semibold))
+															ui.Text(func() string {
+																return kmSelectedDevSig.Get()
+															}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+														})
+														ui.Text("×").Style(
+															s.FontSize(15),
+															s.TextColor(s.Palette.TextMuted),
+															s.Padding(2, 6),
+															s.Radius(5),
+															s.Cursor(s.CursorPointer),
+															s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+														).OnClick(func() {
+															kmShowComposerSig.Set(false)
+														})
+													})
+
+													ui.Row().Style(s.Align(s.Center)).Children(func() {
+														ui.Segmented(kmComposerKindSig, "单键映射", "长按组合键").Label("规则类型")
+													})
+
+													// Fixed-height form body so switching modes never jumps the dialog height
+													ui.Column().Style(s.Width(s.Fill), s.Height(196), s.Gap(12)).Children(func() {
+														// Mode 0: Single-key Remap
+														ui.Show(func() bool { return kmComposerKindSig.Get() == 0 }, func() {
+															ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+																ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+																	ui.Column().Style(s.Width(0), s.Grow(1), s.Gap(5)).Children(func() {
+																		ui.Text("原按键").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+																		ui.Select(kmNewSrcSig, keymap.KeyLabels()).Label("原按键").Style(s.Width(s.Fill))
+																	})
+																	ui.Column().Style(s.Width(0), s.Grow(1), s.Gap(5)).Children(func() {
+																		ui.Text("目标按键").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+																		ui.Select(kmNewDstSig, keymap.KeyLabels()).Label("目标按键").Style(s.Width(s.Fill))
+																	})
+																})
+
+																ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+																	ui.Text("映射方式").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+																	ui.Row().Style(s.Align(s.Center)).Children(func() {
+																		ui.Segmented(kmNewSwapIdxSig, "↔ 双向互换", "→ 单向映射").Label("映射方式").OnChange(func() {
+																			kmNewSwapSig.Set(kmNewSwapIdxSig.Peek() == 0)
+																		})
+																	})
+																})
+															})
+														})
+
+														// Mode 1: Hold-Key Combo
+														ui.Show(func() bool { return kmComposerKindSig.Get() == 1 }, func() {
+															comboActionOptsMemo := ui.NewMemoFunc(func() []string {
+																switch kmComboActionTypeSig.Get() {
+																case 1:
+																	return nil
+																case 2:
+																	playPauseLbl := gesture.FormatSystemAction(gesture.SystemMediaPlayPause)
+																	muteLbl := gesture.FormatSystemAction(gesture.SystemMediaMute)
+																	all := gesture.SystemActionLabels()
+																	filtered := make([]string, 0, len(all))
+																	for _, lbl := range all {
+																		if lbl == playPauseLbl || lbl == muteLbl {
+																			continue
+																		}
+																		filtered = append(filtered, lbl)
+																	}
+																	return filtered
+																default:
+																	return keymap.MediaActionLabels()
+																}
+															}, deepEqual)
+
+															ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+																ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+																	ui.Column().Style(s.Width(0), s.Grow(1), s.Gap(5)).Children(func() {
+																		ui.Text("长按触发键").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+																		singleKeyRecorderField(kmComboTriggerSig, "点击录制触发键")
+																	})
+																	ui.Column().Style(s.Width(0), s.Grow(1), s.Gap(5)).Children(func() {
+																		ui.Text("组合按键").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+																		singleKeyRecorderField(kmComboKeySig, "点击录制组合键")
+																	})
+																})
+
+																ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+																	ui.Text("动作类型").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+																	ui.Row().Style(s.Align(s.Center)).Children(func() {
+																		ui.Segmented(kmComboActionTypeSig, "媒体控制", "快捷键", "系统动作").Label("动作类型").OnChange(func() {
+																			kmComboActionLabelSig.Set(kmComboActionPlaceholder)
+																			kmComboShortcutSig.Set("")
+																		})
+																	})
+																})
+
+																ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+																	ui.Text("执行动作").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+																	ui.Show(func() bool { return kmComboActionTypeSig.Get() == 1 }, func() {
+																		comboShortcutRecorderField(kmComboShortcutSig)
+																	})
+																	ui.Show(func() bool { return kmComboActionTypeSig.Get() != 1 }, func() {
+																		ui.Select(kmComboActionLabelSig, comboActionOptsMemo).Label("执行动作").Style(s.Width(s.Fill))
+																	})
+																})
+															})
+														})
+													})
+
+													hairline()
+
+													// Shared Dialog Footer
+													ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+														ui.Text(func() string {
+															if kmComposerKindSig.Get() == 0 {
+																src := kmNewSrcSig.Get()
+																dst := kmNewDstSig.Get()
+																sc := keymap.ParseKeyLabel(src)
+																dc := keymap.ParseKeyLabel(dst)
+																if sc != 0 && dc != 0 {
+																	if sc == dc {
+																		return "两个按键不能相同"
+																	}
+																	if kmNewSwapSig.Get() {
+																		return fmt.Sprintf("%s ↔ %s", src, dst)
+																	}
+																	return fmt.Sprintf("%s → %s", src, dst)
+																}
+																return ""
+															}
+															tID := strings.TrimSpace(kmComboTriggerSig.Get())
+															k := strings.TrimSpace(kmComboKeySig.Get())
+															if tID != "" && k != "" && strings.EqualFold(tID, k) {
+																return "触发键与组合键不能相同"
+															}
+															if kmComboActionTypeSig.Get() == 1 {
+																sc := strings.TrimSpace(kmComboShortcutSig.Get())
+																if tID != "" && k != "" && sc != "" {
+																	return fmt.Sprintf("长按 %s + %s → %s", formatSingleKeyDisplay(tID), formatSingleKeyDisplay(k), gesture.FormatShortcut(sc))
+																}
+																return ""
+															}
+															aLbl := kmComboActionLabelSig.Get()
+															if tID != "" && k != "" && aLbl != kmComboActionPlaceholder {
+																return fmt.Sprintf("长按 %s + %s → %s", formatSingleKeyDisplay(tID), formatSingleKeyDisplay(k), aLbl)
+															}
+															return ""
+														}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1), s.Width(0), s.Grow(1))
+
+														ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+															ui.Button("取消").OnClick(func() {
+																kmShowComposerSig.Set(false)
+															})
+															ui.PrimaryButton("添加规则").Disabled(func() bool {
+																if kmComposerKindSig.Get() == 0 {
+																	sc := keymap.ParseKeyLabel(kmNewSrcSig.Get())
+																	dc := keymap.ParseKeyLabel(kmNewDstSig.Get())
+																	return sc == 0 || dc == 0 || sc == dc
+																}
+																tID := strings.TrimSpace(kmComboTriggerSig.Get())
+																k := strings.TrimSpace(kmComboKeySig.Get())
+																if tID == "" || k == "" || strings.EqualFold(tID, k) {
+																	return true
+																}
+																if kmComboActionTypeSig.Get() == 1 {
+																	return strings.TrimSpace(kmComboShortcutSig.Get()) == ""
+																}
+																aLbl := kmComboActionLabelSig.Get()
+																return aLbl == kmComboActionPlaceholder
+															}).OnClick(func() {
+																sel := kmSelectedDevSig.Peek()
+																if sel == "" {
+																	return
+																}
+																if kmComposerKindSig.Peek() == 0 {
+																	srcCode := keymap.ParseKeyLabel(kmNewSrcSig.Peek())
+																	dstCode := keymap.ParseKeyLabel(kmNewDstSig.Peek())
+																	if srcCode == 0 || dstCode == 0 || srcCode == dstCode {
+																		return
+																	}
+																	swap := kmNewSwapSig.Peek()
+																	mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+																		dp.Enabled = true
+																		dp.Rules = append(dp.Rules, keymap.Rule{
+																			ID:      fmt.Sprintf("rule-%d-%x-%x", time.Now().UnixNano(), srcCode&0xff, dstCode&0xff),
+																			Enabled: true,
+																			Src:     srcCode,
+																			Dst:     dstCode,
+																			Swap:    swap,
+																		})
+																	})
+																	kmNewSrcSig.Set(kmSrcPlaceholder)
+																	kmNewDstSig.Set(kmDstPlaceholder)
+																	kmShowComposerSig.Set(false)
+																	return
+																}
+																tID := strings.TrimSpace(kmComboTriggerSig.Peek())
+																k := strings.TrimSpace(kmComboKeySig.Peek())
+																if tID == "" || k == "" || strings.EqualFold(tID, k) {
+																	return
+																}
+																actType := "media"
+																actID := ""
+																switch kmComboActionTypeSig.Peek() {
+																case 1:
+																	actType = "shortcut"
+																	actID = strings.TrimSpace(kmComboShortcutSig.Peek())
+																case 2:
+																	aLbl := kmComboActionLabelSig.Peek()
+																	if aLbl == kmComboActionPlaceholder {
+																		return
+																	}
+																	actType = "system"
+																	actID = gesture.ParseSystemActionLabel(aLbl)
+																default:
+																	aLbl := kmComboActionLabelSig.Peek()
+																	if aLbl == kmComboActionPlaceholder {
+																		return
+																	}
+																	actType = "media"
+																	actID = keymap.ParseMediaActionLabel(aLbl)
+																}
+																if actID == "" {
+																	return
+																}
+																rep := keymap.DefaultRepeatForAction(actType, actID)
+																mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+																	dp.Enabled = true
+																	out := make([]keymap.HoldComboRule, 0, len(dp.Combos)+1)
+																	for _, existing := range dp.Combos {
+																		if !(existing.TriggerKey == tID && existing.ComboKey == k) {
+																			out = append(out, existing)
+																		}
+																	}
+																	out = append(out, keymap.HoldComboRule{
+																		ID:         fmt.Sprintf("combo-%d-%s-%s", time.Now().UnixNano(), tID, k),
+																		Enabled:    true,
+																		TriggerKey: tID,
+																		ComboKey:   k,
+																		ActionType: actType,
+																		Action:     actID,
+																		Repeat:     rep,
+																	})
+																	dp.Combos = out
+																})
+																kmComboTriggerSig.Set("")
+																kmComboKeySig.Set("")
+																kmComboActionLabelSig.Set(kmComboActionPlaceholder)
+																kmComboShortcutSig.Set("")
+																kmShowComposerSig.Set(false)
+															})
+														})
+													})
+												})
+
+												// Unified Rule List (Single-Key Remaps + Hold-Key Combos)
+												ui.ScrollView().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0), s.Padding(12, 16)).Children(func() {
+													ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+														ui.Show(func() bool { return len(selectedRulesMemo.Get()) == 0 && len(selectedCombosMemo.Get()) == 0 }, func() {
+															ui.Text("该键盘暂无改键或组合快捷键规则，点击右上角「+ 新建规则」添加。").Style(
 																s.FontSize(12),
 																s.TextColor(s.Palette.TextMuted),
-																s.Padding(12, 2),
+																s.Padding(20, 4),
 															)
 														})
 
-														ui.For(selectedRulesMemo, func(r keymap.Rule) string { return r.ID }, func(r keymap.Rule) {
-															rid := r.ID
-															isSwap := r.Swap
-															srcLabel := keymap.KeyLabel(r.Src)
-															dstLabel := keymap.KeyLabel(r.Dst)
-															ruleEnSig := ui.NewSignal(r.Enabled)
-															ui.Row().Style(
-																s.Width(s.Fill),
-																s.Padding(7, 10),
-																s.Radius(7),
-																s.Background(s.RGBA(255, 255, 255, 0.03)),
-																s.Align(s.Center),
-																s.Justify(s.SpaceBetween),
-																s.Gap(8),
-															).Children(func() {
-																ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(0), s.Grow(1)).Children(func() {
-																	ui.Text(srcLabel).Style(
-																		s.FontSize(12),
-																		s.FontWeight(s.Medium),
-																		s.Padding(3, 8),
-																		s.Radius(5),
-																		s.Background(s.Palette.Background),
-																		s.BorderWidth(1),
-																		s.BorderColor(s.Palette.Border),
-																		s.MaxLines(1),
-																	)
-																	if isSwap {
-																		ui.Text("↔ 互换").Style(
-																			s.FontSize(11),
-																			s.FontWeight(s.Semibold),
-																			s.Padding(2, 8),
-																			s.Radius(5),
-																			s.Background(s.RGBA(56, 189, 248, 0.14)),
-																			s.TextColor(s.Palette.Accent),
-																			s.NoShrink(true),
-																		)
-																	} else {
-																		ui.Text("→ 映射").Style(
-																			s.FontSize(11),
-																			s.FontWeight(s.Medium),
-																			s.Padding(2, 8),
-																			s.Radius(5),
-																			s.Background(s.RGBA(255, 255, 255, 0.08)),
-																			s.TextColor(s.Palette.TextMuted),
-																			s.NoShrink(true),
-																		)
+														// Section A: Single-key remapping
+														ui.Show(func() bool { return len(selectedRulesMemo.Get()) > 0 }, func() {
+															ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+																ui.Text(func() string {
+																	return fmt.Sprintf("单键映射 (%d)", len(selectedRulesMemo.Get()))
+																}).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+
+																ui.For(selectedRulesMemo, func(r keymap.Rule) string { return r.ID }, func(r keymap.Rule) {
+																	rid := r.ID
+																	isSwap := r.Swap
+																	srcLabel := keymap.KeyLabel(r.Src)
+																	dstLabel := keymap.KeyLabel(r.Dst)
+																	ruleEnSig := ui.NewSignal(r.Enabled)
+																	ui.Row().Style(
+																		s.Width(s.Fill),
+																		s.Padding(8, 11),
+																		s.Radius(8),
+																		s.Background(s.RGBA(255, 255, 255, 0.03)),
+																		s.Align(s.Center),
+																		s.Justify(s.SpaceBetween),
+																		s.Gap(8),
+																	).Children(func() {
+																		ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Width(0), s.Grow(1)).Children(func() {
+																			ui.Text(srcLabel).Style(
+																				s.FontSize(12),
+																				s.FontWeight(s.Medium),
+																				s.Padding(3, 8),
+																				s.Radius(6),
+																				s.Background(s.Palette.Background),
+																				s.BorderWidth(1),
+																				s.BorderColor(s.Palette.Border),
+																				s.MaxLines(1),
+																			)
+																			if isSwap {
+																				ui.Text("↔ 互换").Style(
+																					s.FontSize(10.5),
+																					s.FontWeight(s.Semibold),
+																					s.Padding(2, 7),
+																					s.Radius(5),
+																					s.Background(s.RGBA(56, 189, 248, 0.14)),
+																					s.TextColor(s.Palette.Accent),
+																					s.NoShrink(true),
+																				)
+																			} else {
+																				ui.Text("→ 映射").Style(
+																					s.FontSize(10.5),
+																					s.FontWeight(s.Medium),
+																					s.Padding(2, 7),
+																					s.Radius(5),
+																					s.Background(s.RGBA(255, 255, 255, 0.08)),
+																					s.TextColor(s.Palette.TextMuted),
+																					s.NoShrink(true),
+																				)
+																			}
+																			ui.Text(dstLabel).Style(
+																				s.FontSize(12),
+																				s.FontWeight(s.Medium),
+																				s.Padding(3, 8),
+																				s.Radius(6),
+																				s.Background(s.Palette.Background),
+																				s.BorderWidth(1),
+																				s.BorderColor(s.Palette.Border),
+																				s.MaxLines(1),
+																			)
+																		})
+																		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+																			ui.Switch(ruleEnSig, "").Label("启用规则").OnChange(func() {
+																				if sel := kmSelectedDevSig.Peek(); sel != "" {
+																					en := ruleEnSig.Peek()
+																					mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+																						for i := range dp.Rules {
+																							if dp.Rules[i].ID == rid {
+																								dp.Rules[i].Enabled = en
+																							}
+																						}
+																					})
+																				}
+																			})
+																			ui.Text("×").Style(
+																				s.FontSize(14),
+																				s.TextColor(s.Palette.TextMuted),
+																				s.Padding(2, 5),
+																				s.Radius(5),
+																				s.Cursor(s.CursorPointer),
+																				s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+																			).OnClick(func() {
+																				if sel := kmSelectedDevSig.Peek(); sel != "" {
+																					mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+																						out := make([]keymap.Rule, 0, len(dp.Rules))
+																						for _, er := range dp.Rules {
+																							if er.ID != rid {
+																								out = append(out, er)
+																							}
+																						}
+																						dp.Rules = out
+																					})
+																				}
+																			})
+																		})
+																	})
+																})
+															})
+														})
+
+														// Section B: Hold-Key Combos
+														ui.Show(func() bool { return len(selectedCombosMemo.Get()) > 0 }, func() {
+															ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+																ui.Text(func() string {
+																	return fmt.Sprintf("长按组合键 (%d)", len(selectedCombosMemo.Get()))
+																}).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+
+																ui.For(selectedCombosMemo, func(c keymap.HoldComboRule) string { return c.ID }, func(c keymap.HoldComboRule) {
+																	cid := c.ID
+																	comboEnSig := ui.NewSignal(c.Enabled)
+																	typeBadge := "→ 媒体"
+																	actDisplay := keymap.MediaActionLabel(c.Action)
+																	if c.ActionType == "shortcut" {
+																		typeBadge = "→ 快捷键"
+																		actDisplay = gesture.FormatShortcut(c.Action)
+																	} else if c.ActionType == "system" {
+																		typeBadge = "→ 系统"
+																		actDisplay = gesture.FormatSystemAction(c.Action)
 																	}
-																	ui.Text(dstLabel).Style(
-																		s.FontSize(12),
-																		s.FontWeight(s.Medium),
-																		s.Padding(3, 8),
-																		s.Radius(5),
-																		s.Background(s.Palette.Background),
-																		s.BorderWidth(1),
-																		s.BorderColor(s.Palette.Border),
-																		s.MaxLines(1),
-																	)
-																})
-																ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-																	ui.Switch(ruleEnSig, "").Label("启用规则").OnChange(func() {
-																		if sel := kmSelectedDevSig.Peek(); sel != "" {
-																			en := ruleEnSig.Peek()
-																			mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
-																				for i := range dp.Rules {
-																					if dp.Rules[i].ID == rid {
-																						dp.Rules[i].Enabled = en
-																					}
+
+																	ui.Row().Style(
+																		s.Width(s.Fill),
+																		s.Padding(8, 11),
+																		s.Radius(8),
+																		s.Background(s.RGBA(255, 255, 255, 0.03)),
+																		s.Align(s.Center),
+																		s.Justify(s.SpaceBetween),
+																		s.Gap(8),
+																	).Children(func() {
+																		ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Width(0), s.Grow(1)).Children(func() {
+																			ui.Text("长按 " + c.TriggerKey).Style(
+																				s.FontSize(12),
+																				s.FontWeight(s.Medium),
+																				s.Padding(3, 8),
+																				s.Radius(6),
+																				s.Background(s.Palette.Background),
+																				s.BorderWidth(1),
+																				s.BorderColor(s.RGBA(56, 189, 248, 0.35)),
+																				s.NoShrink(true),
+																			)
+																			ui.Text("+").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+																			ui.Text(c.ComboKey).Style(
+																				s.FontSize(12),
+																				s.FontWeight(s.Medium),
+																				s.Padding(3, 8),
+																				s.Radius(6),
+																				s.Background(s.Palette.Background),
+																				s.BorderWidth(1),
+																				s.BorderColor(s.Palette.Border),
+																				s.NoShrink(true),
+																			)
+																			ui.Text(typeBadge).Style(
+																				s.FontSize(10.5),
+																				s.FontWeight(s.Semibold),
+																				s.Padding(2, 7),
+																				s.Radius(5),
+																				s.Background(s.RGBA(56, 189, 248, 0.14)),
+																				s.TextColor(s.Palette.Accent),
+																				s.When(func() bool { return c.ActionType != "media" },
+																					s.Background(s.RGBA(255, 255, 255, 0.08)),
+																					s.TextColor(s.Palette.TextMuted),
+																				),
+																				s.NoShrink(true),
+																			)
+																			ui.Text(actDisplay).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1))
+																			if c.Repeat {
+																				ui.Text("连发").Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+																			}
+																		})
+																		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+																			ui.Switch(comboEnSig, "").Label("启用组合键").OnChange(func() {
+																				if sel := kmSelectedDevSig.Peek(); sel != "" {
+																					en := comboEnSig.Peek()
+																					mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+																						for i := range dp.Combos {
+																							if dp.Combos[i].ID == cid {
+																								dp.Combos[i].Enabled = en
+																							}
+																						}
+																					})
 																				}
 																			})
-																		}
-																	})
-																	ui.Button("删除").OnClick(func() {
-																		if sel := kmSelectedDevSig.Peek(); sel != "" {
-																			mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
-																				out := make([]keymap.Rule, 0, len(dp.Rules))
-																				for _, er := range dp.Rules {
-																					if er.ID != rid {
-																						out = append(out, er)
-																					}
+																			ui.Text("×").Style(
+																				s.FontSize(14),
+																				s.TextColor(s.Palette.TextMuted),
+																				s.Padding(2, 5),
+																				s.Radius(5),
+																				s.Cursor(s.CursorPointer),
+																				s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+																			).OnClick(func() {
+																				if sel := kmSelectedDevSig.Peek(); sel != "" {
+																					mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+																						out := make([]keymap.HoldComboRule, 0, len(dp.Combos))
+																						for _, ec := range dp.Combos {
+																							if ec.ID != cid {
+																								out = append(out, ec)
+																							}
+																						}
+																						dp.Combos = out
+																					})
 																				}
-																				dp.Rules = out
 																			})
-																		}
+																		})
 																	})
 																})
 															})
-														})
-													})
-												})
-
-												hairline()
-
-												// Custom Add Rule Row
-												ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(6)).Children(func() {
-													ui.Text(func() string {
-														src := kmNewSrcSig.Get()
-														dst := kmNewDstSig.Get()
-														swap := kmNewSwapSig.Get()
-														srcCode := keymap.ParseKeyLabel(src)
-														dstCode := keymap.ParseKeyLabel(dst)
-														if srcCode == 0 || dstCode == 0 {
-															return "添加规则：请先选择原按键与目标按键"
-														}
-														if srcCode == dstCode {
-															return "请选择两个不同的按键"
-														}
-														if swap {
-															return fmt.Sprintf("添加规则：将 %s 与 %s 双向互换", src, dst)
-														}
-														return fmt.Sprintf("添加规则：按下 %s 时映射为 %s", src, dst)
-													}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
-
-													ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-														ui.Select(kmNewSrcSig, keymap.KeyLabels()).Label("原按键").Style(s.Width(0), s.Grow(1))
-														ui.Row().Style(
-															s.Padding(6, 10),
-															s.Radius(6),
-															s.Background(s.Palette.Background),
-															s.BorderWidth(1),
-															s.BorderColor(s.Palette.BorderStrong),
-															s.Align(s.Center),
-															s.NoShrink(true),
-															s.Cursor(s.CursorPointer),
-															s.Hover(s.Background(s.Palette.SurfaceHover)),
-															s.When(func() bool { return kmNewSwapSig.Get() },
-																s.Background(s.RGBA(56, 189, 248, 0.14)),
-																s.BorderColor(s.Palette.Accent),
-															),
-														).OnClick(func() {
-															kmNewSwapSig.Update(func(v bool) bool { return !v })
-														}).Children(func() {
-															ui.Text(func() string {
-																if kmNewSwapSig.Get() {
-																	return "↔ 互换"
-																}
-																return "→ 映射"
-															}).Style(
-																s.FontSize(12),
-																s.FontWeight(s.Medium),
-																s.When(func() bool { return kmNewSwapSig.Get() }, s.TextColor(s.Palette.Accent)),
-															)
-														})
-														ui.Select(kmNewDstSig, keymap.KeyLabels()).Label("目标按键").Style(s.Width(0), s.Grow(1))
-														ui.PrimaryButton("添加").Disabled(func() bool {
-															sc := keymap.ParseKeyLabel(kmNewSrcSig.Get())
-															dc := keymap.ParseKeyLabel(kmNewDstSig.Get())
-															return sc == 0 || dc == 0 || sc == dc
-														}).OnClick(func() {
-															sel := kmSelectedDevSig.Peek()
-															srcCode := keymap.ParseKeyLabel(kmNewSrcSig.Peek())
-															dstCode := keymap.ParseKeyLabel(kmNewDstSig.Peek())
-															if sel == "" || srcCode == 0 || dstCode == 0 || srcCode == dstCode {
-																return
-															}
-															swap := kmNewSwapSig.Peek()
-															mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
-																dp.Enabled = true
-																dp.Rules = append(dp.Rules, keymap.Rule{
-																	ID:      fmt.Sprintf("rule-%d-%x-%x", time.Now().UnixNano(), srcCode&0xff, dstCode&0xff),
-																	Enabled: true,
-																	Src:     srcCode,
-																	Dst:     dstCode,
-																	Swap:    swap,
-																})
-															})
-															kmNewSrcSig.Set(kmSrcPlaceholder)
-															kmNewDstSig.Set(kmDstPlaceholder)
 														})
 													})
 												})
@@ -5018,6 +5789,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										}
 										return fmt.Sprintf("当前状态：%s · 上次校准：%s", status, time.Unix(ts, 0).Format("2006/01/02"))
 									}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									ui.Show(func() bool {
+										p := batCalPhaseSig.Get()
+										return !batHelperOKSig.Get() && (p == "" || p == battery.CalIdle)
+									}, func() {
+										ui.Text("需先在上方安装特权控制助手（SMC）后可用").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									})
 								})
 
 								// Card 4: 菜单栏显示
@@ -5272,6 +6049,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														batMenuBarIdxSig.Set(menuBarStyleToIdx(ib.MenuBarStyle))
 														a.setBatteryConfig(ib)
 														ikm := keymap.NormalizeConfig(imported.Keymap)
+														kmThresholdSig.Set(ikm.HoldThresholdMs)
+														kmExcludedSig.Set(append([]keymap.ExcludedApp(nil), ikm.ExcludedApps...))
 														kmDevicesSig.Set(append([]keymap.DeviceProfile(nil), ikm.Devices...))
 														a.setKeymapConfig(ikm)
 														applyLoadedConfig(imported.Gesture)
@@ -5396,6 +6175,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 	win.OnClose(func(*mygo.CloseEvent) {
 		stopAnimOnce.Do(func() { close(stopAnim) })
+		resetHoldComboPause()
+		setHoldComboPausedHook = nil
 		if bleScanningSig.Peek() && a.gestureSvc != nil {
 			_ = a.gestureSvc.StopBLEScan()
 		}
@@ -5419,7 +6200,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		for {
 			animating := false
 			win.Update(func() {
-				if tabSig.Peek() == 1 && gestureSubTabSig.Peek() == 0 && !padDrawing && ruleTriggerIdxSig.Peek() == 0 && len(rulePatternSig.Peek()) > 0 {
+				if tabSig.Peek() == 2 && gestureSubTabSig.Peek() == 0 && !padDrawing && ruleTriggerIdxSig.Peek() == 0 && len(rulePatternSig.Peek()) > 0 {
 					padEl.Repaint()
 					animating = true
 				}
@@ -5444,7 +6225,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			case <-stopAnim:
 				return
 			case <-ticker.C:
-				if tabSig.Peek() == 4 {
+				if tabSig.Peek() == 5 {
 					win.Update(func() {
 						refreshBLE()
 						refreshBTDevices()

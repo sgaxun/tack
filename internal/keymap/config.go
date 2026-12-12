@@ -98,21 +98,183 @@ type Rule struct {
 	Swap    bool   `json:"swap,omitempty"`
 }
 
-// DeviceProfile stores per-keyboard mapping enablement and rules.
-type DeviceProfile struct {
-	Product   string `json:"product"`
-	VendorID  int    `json:"vendorId,omitempty"`
-	ProductID int    `json:"productId,omitempty"`
-	Transport string `json:"transport,omitempty"`
-	BuiltIn   bool   `json:"builtIn,omitempty"`
-	Enabled   bool   `json:"enabled"`
-	Rules     []Rule `json:"rules,omitempty"`
+// HoldComboRule maps holding TriggerKey + tapping ComboKey to an action.
+type HoldComboRule struct {
+	ID         string `json:"id"`
+	Enabled    bool   `json:"enabled"`
+	TriggerKey string `json:"triggerKey"` // "Space", "Tab", "CapsLock", "Return", ";", "F", "J", ...
+	ComboKey   string `json:"comboKey"`   // "A".."Z", "0".."9", etc.
+	ActionType string `json:"actionType"` // "media" | "shortcut" | "system"
+	Action     string `json:"action"`     // media ID, shortcut accelerator, or system action ID
+	Repeat     bool   `json:"repeat,omitempty"`
 }
 
-// Config holds the global keymap toggle and per-device profiles.
+// ExcludedApp identifies an application where hold-key combo interception is paused.
+type ExcludedApp struct {
+	BundleID string `json:"bundleId"`
+	Name     string `json:"name"`
+}
+
+// NamedOption pairs an internal identifier with a display label.
+type NamedOption struct {
+	ID    string
+	Label string
+}
+
+// TriggerKeyOptions lists keys supported as hold-key combo modifiers.
+var TriggerKeyOptions = []NamedOption{
+	{ID: "Space", Label: "Space (空格)"},
+	{ID: "Tab", Label: "Tab"},
+	{ID: "CapsLock", Label: "Caps Lock"},
+	{ID: "Return", Label: "Return (回车)"},
+	{ID: ";", Label: "; (分号)"},
+	{ID: "F", Label: "F"},
+	{ID: "J", Label: "J"},
+	{ID: "S", Label: "S"},
+	{ID: "D", Label: "D"},
+}
+
+// ComboKeyOptions lists keys supported as the secondary key in a hold-key combo.
+var ComboKeyOptions = []string{
+	"A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+	"N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+	"0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+	"-", "=", "[", "]", ";", "'", ",", ".", "/",
+}
+
+// MediaActionOptions lists built-in macOS media control actions.
+var MediaActionOptions = []NamedOption{
+	{ID: "volume_up", Label: "增大音量"},
+	{ID: "volume_down", Label: "降低音量"},
+	{ID: "mute", Label: "静音"},
+	{ID: "play_pause", Label: "播放 / 暂停"},
+	{ID: "next_track", Label: "下一曲"},
+	{ID: "prev_track", Label: "上一曲"},
+	{ID: "brightness_up", Label: "屏幕亮度增大"},
+	{ID: "brightness_down", Label: "屏幕亮度降低"},
+	{ID: "illumination_up", Label: "键盘背光增大"},
+	{ID: "illumination_down", Label: "键盘背光降低"},
+}
+
+// CommonShortcutOptions lists common shortcut actions for hold-key combos.
+var CommonShortcutOptions = []NamedOption{
+	{ID: "Left", Label: "← 左方向键"},
+	{ID: "Down", Label: "↓ 下方向键"},
+	{ID: "Up", Label: "↑ 上方向键"},
+	{ID: "Right", Label: "→ 右方向键"},
+	{ID: "Super+W", Label: "⌘W 关闭标签页"},
+	{ID: "Super+C", Label: "⌘C 复制"},
+	{ID: "Super+V", Label: "⌘V 粘贴"},
+	{ID: "Escape", Label: "Esc"},
+	{ID: "Tab", Label: "Tab"},
+	{ID: "Return", Label: "Return (回车)"},
+}
+
+func optionLabels(opts []NamedOption) []string {
+	out := make([]string, len(opts))
+	for i, o := range opts {
+		out[i] = o.Label
+	}
+	return out
+}
+
+func optionLabel(opts []NamedOption, id string) string {
+	for _, o := range opts {
+		if o.ID == id {
+			return o.Label
+		}
+	}
+	return id
+}
+
+func parseOptionLabel(opts []NamedOption, label string) string {
+	for _, o := range opts {
+		if o.Label == label {
+			return o.ID
+		}
+	}
+	return ""
+}
+
+// TriggerKeyLabels returns display labels for all supported trigger keys.
+func TriggerKeyLabels() []string { return optionLabels(TriggerKeyOptions) }
+
+// TriggerKeyLabel returns the display label for a trigger key ID.
+func TriggerKeyLabel(id string) string { return optionLabel(TriggerKeyOptions, id) }
+
+// ParseTriggerKeyLabel resolves a trigger key display label to its ID.
+func ParseTriggerKeyLabel(label string) string { return parseOptionLabel(TriggerKeyOptions, label) }
+
+// ComboKeyLabels returns all supported combo key labels.
+func ComboKeyLabels() []string {
+	out := make([]string, len(ComboKeyOptions))
+	copy(out, ComboKeyOptions)
+	return out
+}
+
+// MediaActionLabels returns display labels for all media actions.
+func MediaActionLabels() []string { return optionLabels(MediaActionOptions) }
+
+// MediaActionLabel returns the display label for a media action ID.
+func MediaActionLabel(id string) string { return optionLabel(MediaActionOptions, id) }
+
+// ParseMediaActionLabel resolves a media action display label to its ID.
+func ParseMediaActionLabel(label string) string { return parseOptionLabel(MediaActionOptions, label) }
+
+// CommonShortcutLabels returns display labels for common shortcut actions.
+func CommonShortcutLabels() []string { return optionLabels(CommonShortcutOptions) }
+
+// CommonShortcutLabel returns the display label for a shortcut accelerator.
+func CommonShortcutLabel(id string) string { return optionLabel(CommonShortcutOptions, id) }
+
+// ParseCommonShortcutLabel resolves a shortcut display label to its accelerator ID.
+func ParseCommonShortcutLabel(label string) string {
+	return parseOptionLabel(CommonShortcutOptions, label)
+}
+
+// DefaultRepeatForAction reports whether an action should auto-repeat while held.
+func DefaultRepeatForAction(actionType, action string) bool {
+	switch actionType {
+	case "media":
+		switch action {
+		case "volume_up", "volume_down",
+			"brightness_up", "brightness_down",
+			"illumination_up", "illumination_down":
+			return true
+		default:
+			return false
+		}
+	case "shortcut":
+		switch action {
+		case "Left", "Down", "Up", "Right",
+			"Backspace", "Delete", "PageUp", "PageDown":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+// DeviceProfile stores per-keyboard mapping enablement and rules.
+type DeviceProfile struct {
+	Product   string          `json:"product"`
+	VendorID  int             `json:"vendorId,omitempty"`
+	ProductID int             `json:"productId,omitempty"`
+	Transport string          `json:"transport,omitempty"`
+	BuiltIn   bool            `json:"builtIn,omitempty"`
+	Enabled   bool            `json:"enabled"`
+	Rules     []Rule          `json:"rules,omitempty"`
+	Combos    []HoldComboRule `json:"combos,omitempty"`
+}
+
+// Config holds the global keymap settings and per-device profiles.
 type Config struct {
-	Enabled bool            `json:"enabled"`
-	Devices []DeviceProfile `json:"devices,omitempty"`
+	Enabled         bool            `json:"enabled"`
+	HoldThresholdMs int             `json:"holdThresholdMs,omitempty"`
+	ExcludedApps    []ExcludedApp   `json:"excludedApps,omitempty"`
+	Devices         []DeviceProfile `json:"devices,omitempty"`
 }
 
 // HasEnabledDevice reports whether any configured keyboard has remapping enabled.
@@ -125,13 +287,58 @@ func (c Config) HasEnabledDevice() bool {
 	return false
 }
 
-// DefaultConfig returns the default disabled keymap configuration.
-func DefaultConfig() Config {
-	return Config{Enabled: false}
+// HasEnabledHoldCombo reports whether any enabled keyboard has at least one enabled hold-key combo.
+func (c Config) HasEnabledHoldCombo() bool {
+	for _, d := range c.Devices {
+		if !d.Enabled {
+			continue
+		}
+		for _, cb := range d.Combos {
+			if cb.Enabled {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-// NormalizeConfig cleans and deduplicates devices and rules in cfg.
+// DefaultConfig returns the default disabled keymap configuration.
+func DefaultConfig() Config {
+	return Config{
+		Enabled:         false,
+		HoldThresholdMs: 200,
+	}
+}
+
+// NormalizeConfig cleans and deduplicates devices, rules, combos, and exclusions in cfg.
 func NormalizeConfig(cfg Config) Config {
+	if cfg.HoldThresholdMs == 0 {
+		cfg.HoldThresholdMs = 200
+	} else if cfg.HoldThresholdMs < 100 {
+		cfg.HoldThresholdMs = 100
+	} else if cfg.HoldThresholdMs > 500 {
+		cfg.HoldThresholdMs = 500
+	}
+
+	seenApps := make(map[string]struct{}, len(cfg.ExcludedApps))
+	cleanApps := make([]ExcludedApp, 0, len(cfg.ExcludedApps))
+	for _, ex := range cfg.ExcludedApps {
+		ex.BundleID = strings.TrimSpace(ex.BundleID)
+		ex.Name = strings.TrimSpace(ex.Name)
+		if ex.BundleID == "" {
+			continue
+		}
+		if _, dup := seenApps[ex.BundleID]; dup {
+			continue
+		}
+		seenApps[ex.BundleID] = struct{}{}
+		if ex.Name == "" {
+			ex.Name = ex.BundleID
+		}
+		cleanApps = append(cleanApps, ex)
+	}
+	cfg.ExcludedApps = cleanApps
+
 	seen := make(map[string]struct{}, len(cfg.Devices))
 	cleanDevs := make([]DeviceProfile, 0, len(cfg.Devices))
 	for _, d := range cfg.Devices {
@@ -155,6 +362,25 @@ func NormalizeConfig(cfg Config) Config {
 			cleanRules = append(cleanRules, r)
 		}
 		d.Rules = cleanRules
+
+		cleanCombos := make([]HoldComboRule, 0, len(d.Combos))
+		for i, c := range d.Combos {
+			c.TriggerKey = strings.TrimSpace(c.TriggerKey)
+			c.ComboKey = strings.TrimSpace(c.ComboKey)
+			c.ActionType = strings.TrimSpace(c.ActionType)
+			c.Action = strings.TrimSpace(c.Action)
+			if c.TriggerKey == "" || c.ComboKey == "" || c.Action == "" || strings.EqualFold(c.TriggerKey, c.ComboKey) {
+				continue
+			}
+			if c.ActionType != "media" && c.ActionType != "shortcut" && c.ActionType != "system" {
+				c.ActionType = "media"
+			}
+			if strings.TrimSpace(c.ID) == "" {
+				c.ID = fmt.Sprintf("combo-%d", i+1)
+			}
+			cleanCombos = append(cleanCombos, c)
+		}
+		d.Combos = cleanCombos
 		cleanDevs = append(cleanDevs, d)
 	}
 	cfg.Devices = cleanDevs

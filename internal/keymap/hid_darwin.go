@@ -78,6 +78,10 @@ func parseHidutilServices(raw string) []KeyboardDevice {
 		}
 		vid, _ := strconv.ParseInt(fields[0], 0, 64)
 		pid, _ := strconv.ParseInt(fields[1], 0, 64)
+		if vid == 0x2717 && pid == 0x32b8 {
+			// Skip Xiaomi Bluetooth Remote 2 Pro (not a physical keyboard)
+			continue
+		}
 		transport := fields[6]
 		if len(line) <= colProduct {
 			continue
