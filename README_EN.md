@@ -63,13 +63,22 @@ Built with Go and Swift ([MyGo](https://mygo.run) `v1.0.0-beta.9`) — zero cgo,
 - **Pinned apps & drag reordering**: Pin favorite apps, drag cards to reorder, and launch unrunning pinned apps on click. The first 9 pinned apps map directly to keys `1–9`.
 - **Multi-window thumbnails & per-window close**: Hovering a multi-window app expands live ScreenCaptureKit window previews with a hover `×` button to close individual windows directly, while filtering out invisible helper overlay windows.
 
-### 9. Screen Clean, Keyboard Lock & Keep Awake
+### 9. Window Layout
+- Features in Settings → Window Layout start disabled and use Accessibility permission. Hover over a switch to see its demo.
+- **Shake** a window horizontally by its title bar to hide other visible apps. Shake again or turn the feature off to restore them. Other windows of the same app stay visible.
+- **Dock preview** shows windows when you hover over a Dock icon. Click a window to switch or × to close. Without Screen Recording permission, the panel lists titles.
+- **Quick close in Mission Control** lets you hover over a window and click × or press ⌘W to close it, or ⌘Q to quit its app normally. It relies on macOS exposing the overview through Accessibility and requires a unique window match.
+- Drag a window onto the palette to preview halves, quarters, thirds, two-thirds, maximize, center or restore. Release to apply or press Esc to cancel snapping. Turn on window spacing to leave a gap between tiles.
+- Drag to a side for half the screen, the top to maximize, the bottom for the lower half, or a corner for a quarter. Clicking the active app’s Dock icon again minimizes its focused window. The layout exclusion list also applies to Dock clicks.
+- Bind layouts, display transfers and restore through system actions in mouse gestures, mouse buttons or hold-key combinations. Displays cycle from left to right and then top to bottom within a column. Restore returns a window to its original frame before the first layout in a sequence. History lasts for the current session.
+
+### 10. Screen Clean, Keyboard Lock & Keep Awake
 - **Screen Clean mode**: Covers all displays with a pure-black overlay, hides the cursor, and blocks all keyboard and mouse input for safe wiping; exit via custom shortcut, **long-press `Esc` (1.5s)**, or **`Control + Option + Esc`**.
 - **Keyboard Lock mode**: Blocks keyboard and media/brightness/volume keys while keeping mouse input active so you can click **Unlock** on the top floating pill (or exit via shortcut / long-press `Esc` 1.5s).
 - **Keep Awake**: One-click prevent system/display sleep from Control Center with preset durations (`Indefinite / 1h / 2h / 4h`).
 
-### 10. Unified Settings & Online Auto-Update
-- **Sidebar settings**: Clean sidebar covering Input Method, Gestures, Mouse & Scroll, Window Switcher, Bluetooth, Displays, Battery, and General (with full-config JSON export/import).
+### 11. Unified Settings & Online Auto-Update
+- The sidebar includes Input Method, Keyboard, Gestures, Mouse & Scroll, Window Switcher, Window Layout, Bluetooth, Displays, Battery, and General (with full-config JSON export/import).
 - **Online updates**: Built-in **GitHub Releases** updater with Developer ID signature and Apple notarization verification.
 
 ---

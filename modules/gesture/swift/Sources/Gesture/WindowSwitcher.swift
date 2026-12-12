@@ -30,6 +30,10 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor private var panel: NSPanel?
     @MainActor private var subPanel: NSPanel?
+    @MainActor private var dockMonitor: Any?
+    @MainActor private var dockTask: Task<Void, Never>?
+    @MainActor private var dockAnchor: CGRect?
+    @MainActor private var dockExcluded = Set<String>()
     @MainActor private var pinnedApps: [AppInfo] = []
     @MainActor private var runningAppOrder: [String] = []
     @MainActor private var currentEntries: [AppEntry] = []
@@ -112,6 +116,8 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     deinit {
+        if let dockMonitor { NSEvent.removeMonitor(dockMonitor) }
+        dockTask?.cancel()
         if let obs = appActivateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
@@ -250,6 +256,8 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor
     func hide() {
+        dockTask?.cancel()
+        dockAnchor = nil
         pendingHoldShowWork?.cancel()
         pendingHoldShowWork = nil
         keyboardSubPanelWork?.cancel()
@@ -937,6 +945,77 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
+    func configureDockPreview(enabled: Bool, excluded: Set<String>) {
+        guard enabled != (dockMonitor != nil) || dockExcluded != excluded else { return }
+        dockTask?.cancel()
+        if dockAnchor != nil { hideSubPanelImmediately() }
+        dockExcluded = excluded
+        if let dockMonitor { NSEvent.removeMonitor(dockMonitor) }
+        dockMonitor = nil
+        guard enabled else { return }
+        dockMonitor = NSEvent.addGlobalMonitorForEvents(matching: [
+            .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown
+        ]) { [weak self] event in
+            self?.dockHover(event)
+        }
+    }
+
+    @MainActor private func dockHover(_ event: NSEvent) {
+        dockTask?.cancel()
+        guard panel?.isVisible != true else { return }
+        let mouse = NSEvent.mouseLocation
+        guard event.type == .mouseMoved, NSEvent.pressedMouseButtons == 0,
+              let primary = NSScreen.screens.first,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) else {
+            if dockAnchor != nil { hideSubPanelImmediately() }
+            return
+        }
+        if let dockAnchor {
+            if dockAnchor.contains(mouse) || subPanel?.frame.contains(mouse) == true {
+                subPanelHideWork?.cancel()
+                subPanelHideWork = nil
+                return
+            }
+            if subPanelHideWork == nil { scheduleSubPanelHide() }
+        }
+        let frame = screen.frame
+        guard min(mouse.x - frame.minX, frame.maxX - mouse.x, mouse.y - frame.minY) <= 220 else { return }
+        let point = CGPoint(x: mouse.x, y: primary.frame.maxY - mouse.y)
+        let width = primary.frame.width
+        let exclusions = dockExcluded
+        dockTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled else { return }
+            let result = await Task.detached(priority: .utility) { () -> (pid_t, CGRect, SendableWindowBox)? in
+                guard AXIsProcessTrusted(), let icon = DockTarget.icon(at: point),
+                      let id = Bundle(url: icon.url)?.bundleIdentifier, !exclusions.contains(id) else { return nil }
+                let apps = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter {
+                    $0.bundleURL?.standardizedFileURL.path == icon.url.standardizedFileURL.path
+                }
+                guard apps.count == 1, let app = apps.first, app.processIdentifier != getpid() else { return nil }
+                let pid = app.processIdentifier
+                let list = Self.collectCGWindowsByPID()[pid] ?? []
+                let wins = Self.axWindows(for: pid, cgList: list, primaryWidth: width)
+                guard !wins.isEmpty else { return nil }
+                return (pid, icon.frame, SendableWindowBox(windows: wins))
+            }.value
+            guard !Task.isCancelled, let self, self.panel?.isVisible != true,
+                  let (pid, rect, box) = result, let app = NSRunningApplication(processIdentifier: pid),
+                  let id = app.bundleIdentifier, !exclusions.contains(id) else { return }
+            let anchor = LayoutGeometry.flip(rect, primaryTop: primary.frame.maxY)
+            guard anchor.contains(NSEvent.mouseLocation) else { return }
+            self.ensurePanel()
+            self.hideSubPanelImmediately()
+            self.dockAnchor = anchor
+            let entry = AppEntry(bundleID: id, name: app.localizedName ?? id,
+                                 icon: self.iconForApp(bundleID: id, runningApp: app),
+                                 isPinned: false, isRunning: true, runningApp: app,
+                                 windows: box.windows, shortcutIndex: nil)
+            self.showSubPanel(for: entry, anchorCard: nil)
+        }
+    }
+
+    @MainActor
     private func scheduleSubPanelHide() {
         subPanelHideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -950,6 +1029,7 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor
     private func hideSubPanelImmediately() {
+        dockAnchor = nil
         subPanelHideWork?.cancel()
         subPanelHideWork = nil
         let wasVisible = (hoveredBundleID != nil)
@@ -977,7 +1057,7 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
-    private func showSubPanel(for entry: AppEntry, anchorCard: NSView) {
+    private func showSubPanel(for entry: AppEntry, anchorCard: NSView?) {
         guard let panel, let subPanel else { return }
         if hoveredBundleID == entry.bundleID && subPanel.isVisible {
             return
@@ -986,9 +1066,8 @@ final class WindowSwitcherController: @unchecked Sendable {
         subPanelGen &+= 1
         let gen = subPanelGen
 
-        let cardRectInWin = anchorCard.convert(anchorCard.bounds, to: nil)
-        let cardScreenRect = panel.convertToScreen(cardRectInWin)
-        let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let cardScreenRect = anchorCard.map { panel.convertToScreen($0.convert($0.bounds, to: nil)) } ?? dockAnchor ?? .zero
+        let screen = NSScreen.screens.first { $0.frame.intersects(cardScreenRect) } ?? panel.screen ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
         let hasScreenPerm = CGPreflightScreenCaptureAccess()
@@ -999,6 +1078,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         let gap: CGFloat = 10
 
         let winCount = entry.windows.count
+        let titleCount = dockAnchor == nil ? min(winCount, 6) : winCount
         let popW: CGFloat
         let popH: CGFloat
         if hasScreenPerm {
@@ -1008,7 +1088,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             popH = pad * 2 + 20 + CGFloat(rows) * thumbH + CGFloat(max(0, rows - 1)) * gap
         } else {
             popW = 264
-            let rowsH = CGFloat(min(winCount, 6)) * 32 + CGFloat(max(0, min(winCount, 6) - 1)) * 4
+            let rowsH = CGFloat(titleCount) * 32 + CGFloat(max(0, titleCount - 1)) * 4
             popH = pad * 2 + 20 + rowsH + 34 // includes Screen Recording prompt footer
         }
 
@@ -1026,7 +1106,11 @@ final class WindowSwitcherController: @unchecked Sendable {
             popY = cardScreenRect.maxY
         }
 
-        let popFrame = NSRect(x: popX, y: popY, width: popW, height: popH)
+        var popFrame = NSRect(x: popX, y: popY, width: popW, height: popH)
+        if let dockAnchor, let screen {
+            popFrame.size.height = min(popH, visible.height * 0.78)
+            popFrame = DockTarget.previewFrame(icon: dockAnchor, screen: screen.frame, visible: visible, size: popFrame.size)
+        }
         subPanel.setFrame(popFrame, display: false)
         frameLock.lock()
         visibleSubFrameCocoa = popFrame
@@ -1087,7 +1171,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             }
         } else {
             var y = popH - pad - 20 - 30
-            for win in entry.windows.prefix(6) {
+            for win in entry.windows.prefix(titleCount) {
                 let rowBtn = WindowRowButton(
                     frame: NSRect(x: pad, y: y, width: popW - pad * 2, height: 30),
                     title: win.title,
@@ -1115,7 +1199,16 @@ final class WindowSwitcherController: @unchecked Sendable {
             hoverWrap.addSubview(permBtn)
         }
 
-        subPanel.contentView = effect
+        if popH > popFrame.height {
+            let scroll = NSScrollView(frame: CGRect(origin: .zero, size: popFrame.size))
+            scroll.hasVerticalScroller = true
+            scroll.autohidesScrollers = true
+            scroll.documentView = effect
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: popH - popFrame.height))
+            subPanel.contentView = scroll
+        } else {
+            subPanel.contentView = effect
+        }
         subPanel.orderFrontRegardless()
     }
 
@@ -1128,6 +1221,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             }
             let scWindows = content.windows.filter { wantedIDs.contains($0.windowID) }
             for scWin in scWindows {
+                guard self.subPanelGen == expectedGen else { return }
                 let wid = scWin.windowID
                 let filter = SCContentFilter(desktopIndependentWindow: scWin)
                 let cfg = SCStreamConfiguration()
@@ -1231,7 +1325,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         } else if let axWin = window.axElement {
             var closeVal: CFTypeRef?
             if AXUIElementCopyAttributeValue(axWin, kAXCloseButtonAttribute as CFString, &closeVal) == .success,
-               let closeBtn = closeVal {
+               let closeBtn = closeVal, CFGetTypeID(closeBtn) == AXUIElementGetTypeID() {
                 AXUIElementPerformAction(closeBtn as! AXUIElement, kAXPressAction as CFString)
             }
         }

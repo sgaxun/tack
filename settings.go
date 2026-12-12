@@ -1272,6 +1272,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	trailWidthSig := ui.NewSignal(cfg.TrailWidth)
 	trailColorSig := ui.NewSignal(cfg.TrailColor)
 	excludedSig := ui.NewSignalFunc(cloneExcluded(cfg.Excluded), deepEqual)
+	layout := newWindowLayoutSettings(cfg.Layout)
 	runningSig := ui.NewSignalFunc(runningInitial, deepEqual)
 	ioStatusSig := ui.NewSignal("")
 
@@ -1568,6 +1569,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			TrailWidth:     trailWidthSig.Peek(),
 			Rules:          cloneRules(rulesSig.Peek()),
 			Excluded:       cloneExcluded(excludedSig.Peek()),
+			Layout:         layout.snapshot(),
 			ButtonsEnabled:   buttonsEnabledSig.Peek(),
 			Buttons:          cloneButtonRules(buttonsSig.Peek()),
 			ReverseScroll:    reverseScrollSig.Peek(),
@@ -1641,6 +1643,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 	applyLoadedConfig := func(next gesture.Config) {
 		syncingGeneral = true
+		layout.load(next.Layout)
 		enabledSig.Set(next.Enabled)
 		showTrailSig.Set(next.ShowTrail)
 		showHUDSig.Set(next.ShowHUD)
@@ -1683,6 +1686,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 	a.settingsSync = func(next gesture.Config) {
 		syncingGeneral = true
+		layout.load(next.Layout)
 		enabledSig.Set(next.Enabled)
 		showTrailSig.Set(next.ShowTrail)
 		showHUDSig.Set(next.ShowHUD)
@@ -1920,6 +1924,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							{Index: 2, Label: "右键手势", Symbol: "hand.draw.fill", Color: "#0EA5E9"},
 							{Index: 3, Label: "鼠标与滚轮", Symbol: "computermouse.fill", Color: "#F97316"},
 							{Index: 4, Label: "窗口切换", Symbol: "macwindow.on.rectangle", Color: "#14B8A6"},
+							{Index: 9, Label: "窗口布局", Symbol: "rectangle.split.2x2.fill", Color: "#6366F1"},
 							{Index: 5, Label: "蓝牙", Symbol: "dot.radiowaves.left.and.right", Color: "#3B82F6"},
 							{Index: 6, Label: "显示器", Symbol: "display", Color: "#06B6D4"},
 							{Index: 7, Label: "电池", Symbol: "battery.75percent", Color: "#22C55E"},
@@ -2019,7 +2024,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							s.BorderWidth(1),
 							s.BorderColor(s.Palette.Warning),
 						).Children(func() {
-							ui.Text("需要「辅助功能」权限才能全局识别手势、鼠标按键与发送快捷键").Style(
+							ui.Text("需要「辅助功能」权限才能识别手势、鼠标按键、发送快捷键和管理窗口").Style(
 								s.Grow(1),
 								s.FontSize(12),
 								s.FontWeight(s.Semibold),
@@ -5968,7 +5973,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								).Children(func() {
 									ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
 										ui.Text("配置备份与恢复").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-										ui.Text("导出或导入 Tack 全部配置（包含输入法、手势、鼠标与滚轮、窗口切换等）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										ui.Text("导出或导入 Tack 全部配置（包含输入法、手势、鼠标与滚轮、窗口切换与布局等）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 									})
 									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 										ui.Show(func() bool { return ioStatusSig.Get() != "" }, func() {
@@ -6142,6 +6147,25 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 									})
 								})
+							})
+						})
+					},
+					// Keep existing tab indices stable for menu and update shortcuts.
+					func() {
+						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Gap(10)).Children(func() {
+							pageHeader("窗口布局", "拖动窗口选择布局，或通过系统动作分屏、居中、恢复和跨屏移动")
+							layout.view(persistConfig, hairline, getSymbolBadge, getAppIcon, runningSig, func() {
+								if a.gestureSvc != nil {
+									runningSig.Set(a.gestureSvc.RunningApps())
+								}
+							}, func(index int) {
+								switch index {
+								case 1:
+									kmComposerKindSig.Set(1)
+								case 2:
+									gestureSubTabSig.Set(0)
+								}
+								tabSig.Set(index)
 							})
 						})
 					},

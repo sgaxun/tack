@@ -31,6 +31,9 @@ private enum GestureServiceError: LocalizedError {
 final class MacGestureService: Service, @unchecked Sendable {
     private let lock = NSLock()
     private var config = NativeConfig(
+        layoutIsland: false, layoutEdges: false, dockMinimize: false,
+        layoutShake: false, dockPreview: false, missionControlPro: false,
+        layoutGap: 0, layoutExcluded: [],
         threshold: 12.0,
         idleCancelMs: 1000,
         showTrail: true,
@@ -98,6 +101,8 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     @MainActor
     private lazy var overlay = OverlayController()
+    @MainActor private lazy var windowLayout = WindowLayout()
+    private let missionControl = MissionControlPro()
 
     private let switcher = WindowSwitcherController()
     private let bleController = BLEUnlockController()
@@ -530,6 +535,10 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         Task { @MainActor [weak self] in
             self?.overlay.applyConfig(cfg)
+            self?.windowLayout.configure(cfg)
+            let excluded = Set(cfg.layoutExcluded)
+            self?.missionControl.configure(enabled: cfg.missionControlPro, excluded: excluded)
+            self?.switcher.configureDockPreview(enabled: cfg.dockPreview, excluded: excluded)
             self?.switcher.updatePinnedApps(cfg.pinnedApps, runningAppOrder: cfg.runningAppOrder)
         }
     }
@@ -547,6 +556,9 @@ final class MacGestureService: Service, @unchecked Sendable {
         }
 
         let mask: CGEventMask =
+            (1 << CGEventType.leftMouseDown.rawValue) |
+            (1 << CGEventType.leftMouseDragged.rawValue) |
+            (1 << CGEventType.leftMouseUp.rawValue) |
             (1 << CGEventType.rightMouseDown.rawValue) |
             (1 << CGEventType.rightMouseDragged.rawValue) |
             (1 << CGEventType.rightMouseUp.rawValue) |
@@ -664,6 +676,7 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         Task { @MainActor [weak self] in
             self?.overlay.hideImmediately()
+            self?.windowLayout.cancel()
         }
     }
 
@@ -762,10 +775,11 @@ final class MacGestureService: Service, @unchecked Sendable {
                       let win = Self.focusedAXWindow(for: front.processIdentifier) else { return }
                 AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
 
-            case "maximize_window":
+            case let action where action == "maximize_window" || action.hasPrefix("layout_"):
                 guard let front = self.frontmostNonSelfApp(),
                       let win = Self.focusedAXWindow(for: front.processIdentifier) else { return }
-                Self.maximizeAXWindow(win)
+                let name = action == "maximize_window" ? "maximize" : String(action.dropFirst("layout_".count))
+                self.windowLayout.perform(name, on: win, app: front)
 
             case "toggle_fullscreen":
                 guard let front = self.frontmostNonSelfApp(),
@@ -1194,36 +1208,6 @@ final class MacGestureService: Service, @unchecked Sendable {
         return (value as! AXUIElement)
     }
 
-    private static func maximizeAXWindow(_ win: AXUIElement) {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
-
-        var targetScreen: NSScreen?
-        var posVal: CFTypeRef?
-        var sizeVal: CFTypeRef?
-        if AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posVal) == .success,
-           AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeVal) == .success,
-           let posAX = posVal, let sizeAX = sizeVal {
-            var cgPos = CGPoint.zero
-            var cgSize = CGSize.zero
-            AXValueGetValue(posAX as! AXValue, .cgPoint, &cgPos)
-            AXValueGetValue(sizeAX as! AXValue, .cgSize, &cgSize)
-            let centerCG = CGPoint(x: cgPos.x + cgSize.width / 2.0, y: cgPos.y + cgSize.height / 2.0)
-            let centerCocoa = NSPoint(x: centerCG.x, y: primaryHeight - centerCG.y)
-            targetScreen = NSScreen.screens.first { NSPointInRect(centerCocoa, $0.frame) }
-        }
-        let screen = targetScreen ?? NSScreen.main ?? NSScreen.screens.first
-        guard let visible = screen?.visibleFrame else { return }
-
-        var newPos = CGPoint(x: visible.origin.x, y: primaryHeight - visible.maxY)
-        var newSize = CGSize(width: visible.width, height: visible.height)
-        if let posRef = AXValueCreate(.cgPoint, &newPos) {
-            AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, posRef)
-        }
-        if let sizeRef = AXValueCreate(.cgSize, &newSize) {
-            AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sizeRef)
-        }
-    }
-
     private static func toggleFullscreenAXWindow(_ win: AXUIElement) {
         let attr = "AXFullScreen" as CFString
         var value: CFTypeRef?
@@ -1327,6 +1311,19 @@ final class MacGestureService: Service, @unchecked Sendable {
         let bundleID = activeBundleID
         let holdModMask = switcherHoldModMask
         lock.unlock()
+
+        let leftMouse = type == .leftMouseDown || type == .leftMouseDragged || type == .leftMouseUp
+        if (cfg.layoutIsland || cfg.layoutEdges || cfg.layoutShake) &&
+            (leftMouse || (type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 53)) {
+            let point = event.location
+            DispatchQueue.main.async { [weak self] in
+                self?.windowLayout.observe(type, at: point)
+            }
+        }
+        if leftMouse { return Unmanaged.passUnretained(event) }
+
+        if cfg.missionControlPro, type == .keyDown || type == .keyUp,
+           missionControl.handleKey(type: type, event: event) { return nil }
 
         if type == .flagsChanged {
             if !holdModMask.isEmpty && !event.flags.contains(holdModMask) {

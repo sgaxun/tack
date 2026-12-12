@@ -10,6 +10,14 @@ type AppInfo struct {
 
 // NativeConfig configures gesture capture and overlay rendering in Swift.
 type NativeConfig struct {
+	LayoutIsland      bool
+	LayoutEdges       bool
+	DockMinimize      bool
+	LayoutShake       bool
+	DockPreview       bool
+	MissionControlPro bool
+	LayoutGap         int
+	LayoutExcluded    []string
 	Threshold         float64
 	IdleCancelMs      int
 	ShowTrail         bool

@@ -75,6 +75,23 @@ var systemActionOptions = []SystemActionOption{
 	{ID: SystemWindowSwitcher, Label: "窗口切换面板"},
 	{ID: SystemScreenClean, Label: "屏幕清洁"},
 	{ID: SystemLockKeyboard, Label: "锁定键盘"},
+	{ID: "layout_left", Label: "窗口布局 · 左半屏"},
+	{ID: "layout_right", Label: "窗口布局 · 右半屏"},
+	{ID: "layout_top", Label: "窗口布局 · 上半屏"},
+	{ID: "layout_bottom", Label: "窗口布局 · 下半屏"},
+	{ID: "layout_third_left", Label: "窗口布局 · 左三分之一"},
+	{ID: "layout_third_center", Label: "窗口布局 · 中三分之一"},
+	{ID: "layout_third_right", Label: "窗口布局 · 右三分之一"},
+	{ID: "layout_two_left", Label: "窗口布局 · 左三分之二"},
+	{ID: "layout_two_right", Label: "窗口布局 · 右三分之二"},
+	{ID: "layout_top_left", Label: "窗口布局 · 左上四分之一"},
+	{ID: "layout_top_right", Label: "窗口布局 · 右上四分之一"},
+	{ID: "layout_bottom_left", Label: "窗口布局 · 左下四分之一"},
+	{ID: "layout_bottom_right", Label: "窗口布局 · 右下四分之一"},
+	{ID: "layout_center", Label: "窗口居中"},
+	{ID: "layout_restore", Label: "恢复布局前的位置和大小"},
+	{ID: "layout_previous", Label: "窗口移到上一个显示器"},
+	{ID: "layout_next", Label: "窗口移到下一个显示器"},
 }
 
 // MouseButtonID identifies a customizable mouse button trigger.
@@ -136,8 +153,54 @@ type PinnedApp struct {
 	Name     string `json:"name"`
 }
 
+const LayoutGap = 8
+
+// LayoutConfig is independent of right-button gestures and their exclusions.
+type LayoutConfig struct {
+	Island            bool          `json:"island"`
+	Edges             bool          `json:"edges"`
+	DockMinimize      bool          `json:"dockMinimize"`
+	Shake             bool          `json:"shake"`
+	DockPreview       bool          `json:"dockPreview"`
+	MissionControlPro bool          `json:"missionControlPro"`
+	Gap               int           `json:"gap"`
+	Excluded          []ExcludedApp `json:"excluded,omitempty"`
+}
+
+// NeedsEventTap covers the features driven by the shared mouse and keyboard tap.
+func (cfg LayoutConfig) NeedsEventTap() bool {
+	return cfg.Island || cfg.Edges || cfg.Shake || cfg.MissionControlPro
+}
+
+func (cfg LayoutConfig) Normalized() LayoutConfig {
+	// Older settings stored a slider value. Preserve only the on/off choice.
+	if cfg.Gap > 0 {
+		cfg.Gap = LayoutGap
+	} else {
+		cfg.Gap = 0
+	}
+	cfg.Excluded = UniqueLayoutApps(cfg.Excluded)
+	return cfg
+}
+
+// UniqueLayoutApps keeps list keys unique even for hand-edited imports.
+func UniqueLayoutApps(apps []ExcludedApp) []ExcludedApp {
+	var result []ExcludedApp
+	seen := make(map[string]bool, len(apps))
+	for _, app := range apps {
+		app.BundleID = strings.TrimSpace(app.BundleID)
+		if app.BundleID == "" || seen[app.BundleID] {
+			continue
+		}
+		seen[app.BundleID] = true
+		result = append(result, app)
+	}
+	return result
+}
+
 // Config holds all user-configurable gesture settings and rules.
 type Config struct {
+	Layout LayoutConfig `json:"layout"`
 	ConfigVersion  int           `json:"configVersion,omitempty"`
 	Enabled        bool          `json:"enabled"`
 	Threshold      float64       `json:"threshold"`
@@ -273,7 +336,9 @@ func NormalizeConfig(c *Config) {
 		return
 	}
 	def := DefaultConfig()
+	c.Layout = c.Layout.Normalized()
 	if c.Rules == nil {
+		def.Layout = c.Layout
 		excluded := c.Excluded
 		*c = def
 		if excluded != nil {

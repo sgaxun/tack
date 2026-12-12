@@ -106,6 +106,8 @@ func importFullConfigJSON(data []byte, fallback config) (config, error) {
 	}
 	if _, hasGesture := probe["gesture"]; hasGesture {
 		next := fallback
+		// A missing layout or omitted exclusion list must not inherit stale settings.
+		next.Gesture.Layout = gesture.LayoutConfig{}
 		if err := json.Unmarshal(data, &next); err != nil {
 			return config{}, err
 		}
@@ -784,6 +786,12 @@ func isBundleExcluded(list []gesture.ExcludedApp, bundleID string) bool {
 }
 
 func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig {
+	var layoutExcluded []string
+	for _, ex := range cfg.Layout.Excluded {
+		if id := strings.TrimSpace(ex.BundleID); id != "" {
+			layoutExcluded = append(layoutExcluded, id)
+		}
+	}
 	excluded := make([]string, 0, len(cfg.Excluded))
 	for _, ex := range cfg.Excluded {
 		if ex.BundleID != "" {
@@ -848,6 +856,14 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 		}
 	}
 	return gesturemod.NativeConfig{
+		LayoutIsland:                 cfg.Layout.Island,
+		LayoutEdges:                  cfg.Layout.Edges,
+		DockMinimize:                 cfg.Layout.DockMinimize,
+		LayoutShake:                  cfg.Layout.Shake,
+		DockPreview:                  cfg.Layout.DockPreview,
+		MissionControlPro:            cfg.Layout.MissionControlPro,
+		LayoutGap:                    cfg.Layout.Gap,
+		LayoutExcluded:               layoutExcluded,
 		Threshold:                    cfg.Threshold,
 		IdleCancelMs:                 cfg.IdleCancelMs,
 		ShowTrail:                    cfg.ShowTrail,
@@ -920,7 +936,7 @@ func (a *app) initGesture() {
 	a.applyAutoDisconnectBuiltIn()
 	a.syncControlCenter()
 	needTap := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(dispCfg.KeyboardBacklightShortcut) != "" || strings.TrimSpace(a.cfg.ScreenCleanShortcut) != "" || strings.TrimSpace(a.cfg.KeyboardLockShortcut) != ""
-	if needTap && trusted {
+	if (needTap || cfg.Layout.NeedsEventTap()) && trusted {
 		if err := svc.Start(a.handleGestureEvent); err == nil {
 			a.mu.Lock()
 			a.tapRunning = true
@@ -943,6 +959,7 @@ func (a *app) syncGestureTap() {
 	if svc == nil {
 		return
 	}
+	enabled = enabled || cfg.Layout.NeedsEventTap()
 	if enabled && trusted && !running {
 		if err := svc.Start(a.handleGestureEvent); err == nil {
 			a.mu.Lock()

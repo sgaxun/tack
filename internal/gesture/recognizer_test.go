@@ -364,8 +364,8 @@ func TestSystemActionDefaultsAndMigration(t *testing.T) {
 	}
 	opts := SystemActionOptions()
 	labels := SystemActionLabels()
-	if len(opts) != 16 || len(labels) != 16 {
-		t.Fatalf("expected 16 system actions, got %d opts / %d labels", len(opts), len(labels))
+	if len(opts) != 33 || len(labels) != len(opts) {
+		t.Fatalf("expected 33 system actions, got %d opts / %d labels", len(opts), len(labels))
 	}
 	if got := FormatSystemAction(SystemScreenClean); got != "屏幕清洁" {
 		t.Fatalf("FormatSystemAction(SystemScreenClean) = %q", got)
