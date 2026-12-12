@@ -23,6 +23,7 @@ import (
 	"tack/internal/ble"
 	"tack/internal/display"
 	"tack/internal/gesture"
+	"tack/internal/keymap"
 	"tack/internal/tis"
 	"tack/internal/updater"
 	gesturemod "tack/modules/gesture"
@@ -72,6 +73,7 @@ type config struct {
 	BLE                  ble.Config     `json:"ble"`
 	Display              display.Config `json:"display"`
 	Battery              battery.Config `json:"battery"`
+	Keymap               keymap.Config  `json:"keymap"`
 	KeepAwakeMode        string         `json:"keepAwakeMode,omitempty"`
 	KeepAwakeDurationMin int            `json:"keepAwakeDurationMin,omitempty"`
 	KeepAwakeActive      bool           `json:"keepAwakeActive,omitempty"`
@@ -93,6 +95,7 @@ func exportFullConfigJSON(c config) ([]byte, error) {
 	c.Display = display.NormalizeConfig(c.Display)
 	c.BLE = ble.NormalizeConfig(c.BLE)
 	c.Battery = battery.NormalizeConfig(c.Battery)
+	c.Keymap = keymap.NormalizeConfig(c.Keymap)
 	return json.MarshalIndent(c, "", "  ")
 }
 
@@ -110,6 +113,7 @@ func importFullConfigJSON(data []byte, fallback config) (config, error) {
 		next.Display = display.NormalizeConfig(next.Display)
 		next.BLE = ble.NormalizeConfig(next.BLE)
 		next.Battery = battery.NormalizeConfig(next.Battery)
+		next.Keymap = keymap.NormalizeConfig(next.Keymap)
 		return next, nil
 	}
 	gcfg, err := gesture.ImportConfigJSON(data)
@@ -223,6 +227,7 @@ func (a *app) load() {
 		a.cfg.BLE = ble.NormalizeConfig(a.cfg.BLE)
 		a.cfg.Display = display.NormalizeConfig(a.cfg.Display)
 		a.cfg.Battery = battery.NormalizeConfig(a.cfg.Battery)
+		a.cfg.Keymap = keymap.NormalizeConfig(a.cfg.Keymap)
 		a.cfg.KeepAwakeMode = "both"
 		a.mu.Unlock()
 		return
@@ -233,6 +238,7 @@ func (a *app) load() {
 	a.cfg.BLE = ble.NormalizeConfig(a.cfg.BLE)
 	a.cfg.Display = display.NormalizeConfig(a.cfg.Display)
 	a.cfg.Battery = battery.NormalizeConfig(a.cfg.Battery)
+	a.cfg.Keymap = keymap.NormalizeConfig(a.cfg.Keymap)
 	if a.cfg.KeepAwakeMode == "" {
 		a.cfg.KeepAwakeMode = "both"
 	}
@@ -2225,6 +2231,61 @@ func (a *app) refreshBatteryNow() {
 	a.wakeBatteryLoop()
 }
 
+func (a *app) setKeymapConfig(cfg keymap.Config) {
+	cfg = keymap.NormalizeConfig(cfg)
+	a.mu.Lock()
+	a.cfg.Keymap = cfg
+	a.mu.Unlock()
+	a.save()
+	go func() {
+		if err := keymap.ApplyAll(cfg); err != nil && a.debug {
+			log.Println("keymap apply:", err)
+		}
+	}()
+}
+
+func (a *app) keymapLoop() {
+	cfg := a.state().cfg.Keymap
+	if cfg.HasEnabledDevice() {
+		if err := keymap.ApplyAll(cfg); err != nil && a.debug {
+			log.Println("keymap init apply:", err)
+		}
+	}
+	var lastSig string
+	if devs, err := keymap.ListKeyboards(); err == nil {
+		lastSig = keyboardListSignature(devs)
+	}
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		devs, err := keymap.ListKeyboards()
+		if err != nil {
+			continue
+		}
+		sig := keyboardListSignature(devs)
+		if sig != lastSig {
+			lastSig = sig
+			cur := a.state().cfg.Keymap
+			if cur.HasEnabledDevice() {
+				if err := keymap.ApplyAll(cur); err != nil && a.debug {
+					log.Println("keymap hotplug apply:", err)
+				}
+			}
+		}
+	}
+}
+
+func keyboardListSignature(devs []keymap.KeyboardDevice) string {
+	if len(devs) == 0 {
+		return ""
+	}
+	parts := make([]string, len(devs))
+	for i, d := range devs {
+		parts[i] = d.Product
+	}
+	return strings.Join(parts, "|")
+}
+
 func (a *app) setDisplayConfig(cfg display.Config) {
 	cfg = display.NormalizeConfig(cfg)
 	a.mu.Lock()
@@ -2827,6 +2888,7 @@ func main() {
 		a.buildMenu()
 		go a.loop()
 		go a.batteryLoop()
+		go a.keymapLoop()
 
 		go func() {
 			time.Sleep(5 * time.Second)

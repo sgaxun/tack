@@ -18,6 +18,7 @@ import (
 	"tack/internal/ble"
 	"tack/internal/display"
 	"tack/internal/gesture"
+	"tack/internal/keymap"
 	"tack/internal/tis"
 	gesturemod "tack/modules/gesture"
 )
@@ -1106,6 +1107,91 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		a.setBatteryConfig(next)
 	}
 
+	kmCfg := keymap.NormalizeConfig(st.cfg.Keymap)
+	kmDevicesSig := ui.NewSignalFunc(append([]keymap.DeviceProfile(nil), kmCfg.Devices...), deepEqual)
+	initialLiveKBs, _ := keymap.ListKeyboards()
+	kmLiveDevsSig := ui.NewSignalFunc(initialLiveKBs, deepEqual)
+
+	mergeKeymapDevices := func(live []keymap.KeyboardDevice, saved []keymap.DeviceProfile) []keymap.DeviceProfile {
+		byName := make(map[string]keymap.DeviceProfile, len(saved))
+		for _, d := range saved {
+			byName[d.Product] = d
+		}
+		seen := make(map[string]struct{}, len(live)+len(saved))
+		out := make([]keymap.DeviceProfile, 0, len(live)+len(saved))
+		for _, ld := range live {
+			seen[ld.Product] = struct{}{}
+			if sd, ok := byName[ld.Product]; ok {
+				sd.VendorID = ld.VendorID
+				sd.ProductID = ld.ProductID
+				sd.Transport = ld.Transport
+				sd.BuiltIn = ld.BuiltIn
+				out = append(out, sd)
+			} else {
+				out = append(out, keymap.DeviceProfile{
+					Product:   ld.Product,
+					VendorID:  ld.VendorID,
+					ProductID: ld.ProductID,
+					Transport: ld.Transport,
+					BuiltIn:   ld.BuiltIn,
+				})
+			}
+		}
+		for _, sd := range saved {
+			if _, ok := seen[sd.Product]; !ok {
+				out = append(out, sd)
+			}
+		}
+		return out
+	}
+
+	initialSelectedKB := ""
+	if merged := mergeKeymapDevices(initialLiveKBs, kmCfg.Devices); len(merged) > 0 {
+		initialSelectedKB = merged[0].Product
+	}
+	kmSelectedDevSig := ui.NewSignal(initialSelectedKB)
+	const kmSrcPlaceholder = "选择原按键"
+	const kmDstPlaceholder = "选择目标按键"
+	kmNewSrcSig := ui.NewSignal(kmSrcPlaceholder)
+	kmNewDstSig := ui.NewSignal(kmDstPlaceholder)
+	kmNewSwapSig := ui.NewSignal(true)
+
+	kmMergedDevsMemo := ui.NewMemoFunc(func() []keymap.DeviceProfile {
+		return mergeKeymapDevices(kmLiveDevsSig.Get(), kmDevicesSig.Get())
+	}, deepEqual)
+
+	persistKeymap := func(devs []keymap.DeviceProfile) {
+		norm := keymap.NormalizeConfig(keymap.Config{
+			Devices: devs,
+		})
+		norm.Enabled = norm.HasEnabledDevice()
+		kmDevicesSig.Set(append([]keymap.DeviceProfile(nil), norm.Devices...))
+		a.setKeymapConfig(norm)
+	}
+
+	mutateDeviceProfile := func(product string, fn func(*keymap.DeviceProfile)) {
+		merged := mergeKeymapDevices(kmLiveDevsSig.Peek(), kmDevicesSig.Peek())
+		next := make([]keymap.DeviceProfile, 0, len(merged))
+		found := false
+		for _, d := range merged {
+			if d.Product == product {
+				fn(&d)
+				found = true
+			}
+			if d.Enabled || len(d.Rules) > 0 {
+				next = append(next, d)
+			}
+		}
+		if !found && product != "" {
+			dp := keymap.DeviceProfile{Product: product}
+			fn(&dp)
+			if dp.Enabled || len(dp.Rules) > 0 {
+				next = append(next, dp)
+			}
+		}
+		persistKeymap(next)
+	}
+
 	screenCleanShortcutSig := ui.NewSignal(st.cfg.ScreenCleanShortcut)
 	keyboardLockShortcutSig := ui.NewSignal(st.cfg.KeyboardLockShortcut)
 	syncingCleanLock := false
@@ -1501,7 +1587,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 					{
 						Title: "功能",
 						Items: []sidebarNavItem{
-							{Index: 0, Label: "输入法", Symbol: "keyboard.fill", Color: "#5856D6"},
+							{Index: 0, Label: "键盘与输入法", Symbol: "keyboard.fill", Color: "#5856D6"},
 							{Index: 1, Label: "右键手势", Symbol: "hand.draw.fill", Color: "#0EA5E9"},
 							{Index: 2, Label: "鼠标与滚轮", Symbol: "computermouse.fill", Color: "#F97316"},
 							{Index: 3, Label: "窗口切换", Symbol: "macwindow.on.rectangle", Color: "#14B8A6"},
@@ -1657,115 +1743,463 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 					// Tab panels (5 sidebar sections)
 					ui.TabPanels(tabSig,
-						// Tab 0: Input Method
+						// Tab 0: Keyboard & Input Method
 						func() {
 							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(12)).Children(func() {
-								pageHeader("输入法", "零侵入锁定首选输入法，并在应用抢夺焦点时自动恢复")
-								// Lock toggle card
-								ui.Row().Style(
+								pageHeader("键盘与输入法", "锁定首选输入法，以及按物理键盘独立配置原生 HID 改键")
+
+								// Section 1: Compact Input Method Strip
+								ui.Column().Style(
 									s.Width(s.Fill),
 									s.NoShrink(true),
 									s.Background(s.Palette.Surface),
 									s.BorderWidth(1),
 									s.BorderColor(s.Palette.Border),
 									s.Radius(10),
-									s.Padding(12, 14),
-									s.Align(s.Center),
-									s.Justify(s.SpaceBetween),
-									s.Gap(12),
+									s.Padding(10, 14),
+									s.Gap(8),
 								).Children(func() {
-									ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
-										ui.Text("锁定输入法").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-										ui.Text(func() string {
-											cur := inputCurrentSig.Get()
-											curName := cur
-											for _, src := range inputSourcesSig.Get() {
-												if src.ID == cur && src.Name != "" {
-													curName = src.Name
-													break
+									// Header row
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(0), s.Grow(1)).Children(func() {
+											ui.Text("锁定输入法").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.NoShrink(true))
+											ui.Text(func() string {
+												cur := inputCurrentSig.Get()
+												curName := cur
+												for _, src := range inputSourcesSig.Get() {
+													if src.ID == cur && src.Name != "" {
+														curName = src.Name
+														break
+													}
 												}
-											}
-											if curName == "" {
-												curName = "未知"
-											}
-											return "当前系统输入法：" + curName + " · 切换应用时自动保持为下方选定目标"
-										}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+												if curName == "" {
+													curName = "未知"
+												}
+												return "当前：" + curName
+											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+										})
+										ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+											ui.Button("刷新").OnClick(func() {
+												mygo.RunOnMain(a.reload)
+											})
+											ui.Switch(inputLockedSig, "").Label("锁定输入法").OnChange(func() {
+												a.setLocked(inputLockedSig.Peek())
+											})
+										})
 									})
-									ui.Switch(inputLockedSig, "").Label("锁定输入法").OnChange(func() {
-										a.setLocked(inputLockedSig.Peek())
+
+									// Horizontal pill selector row
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+										ui.For(inputSourcesSig, func(src tis.Source) string { return src.ID }, func(src tis.Source) {
+											sid := src.ID
+											sname := src.Name
+											if sname == "" {
+												sname = sid
+											}
+											ui.Row().Style(
+												s.Padding(0),
+												s.Radius(7),
+												s.Background(s.Palette.Background),
+												s.BorderWidth(1),
+												s.BorderColor(s.Palette.Border),
+												s.Align(s.Center),
+												s.When(func() bool { return inputLockedIDSig.Get() == sid },
+													s.Background(s.RGBA(56, 189, 248, 0.16)),
+													s.BorderColor(s.Palette.Accent),
+												),
+											).Children(func() {
+												ui.Row().Style(
+													s.Padding(6, 10, 6, 12),
+													s.Align(s.Center),
+													s.Gap(5),
+													s.Cursor(s.CursorPointer),
+													s.Hover(s.Background(s.RGBA(255, 255, 255, 0.04))),
+												).OnClick(func() {
+													a.setSource(sid)
+												}).Children(func() {
+													ui.Show(func() bool { return inputLockedIDSig.Get() == sid }, func() {
+														ui.Text("✓").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+													})
+													ui.Text(sname).Style(
+														s.FontSize(12.5),
+														s.FontWeight(s.Medium),
+														s.MaxLines(1),
+														s.When(func() bool { return inputLockedIDSig.Get() == sid },
+															s.FontWeight(s.Semibold),
+															s.TextColor(s.Palette.Accent),
+														),
+													)
+												})
+												ui.Box().Style(s.Width(1), s.Height(14), s.Background(s.Palette.Border), s.NoShrink(true))
+												ui.Row().Style(
+													s.Padding(6, 8),
+													s.Align(s.Center),
+													s.Justify(s.Center),
+													s.Cursor(s.CursorPointer),
+													s.Hover(s.Background(s.RGBA(255, 255, 255, 0.06))),
+												).OnClick(func() {
+													go func() {
+														appPath := tis.FindSettingsApp(sid)
+														if appPath != "" {
+															_ = exec.Command("open", "-a", appPath).Run()
+														} else {
+															_ = exec.Command("open", "x-apple.systempreferences:com.apple.Keyboard-Settings.extension").Run()
+														}
+													}()
+												}).Children(func() {
+													ui.Text("⚙").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+												})
+											})
+										})
 									})
 								})
 
-								// Target input source card
+								// Section 2: Per-device native HID keyboard remapping (Master-Detail Split)
 								ui.Column().Style(
 									s.Width(s.Fill),
+									s.Height(0),
 									s.Grow(1),
 									s.MinHeight(0),
 									s.Background(s.Palette.Surface),
 									s.BorderWidth(1),
 									s.BorderColor(s.Palette.Border),
 									s.Radius(10),
-									s.Padding(12, 14),
-									s.Gap(10),
 								).Children(func() {
-									ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Column().Style(s.Gap(2)).Children(func() {
-											ui.Text("锁定目标输入法").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-											ui.Text("点击任意输入法即可切换并设为锁定目标").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									// Top bar
+									ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(10, 14), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(0), s.Grow(1)).Children(func() {
+											ui.Text("键盘映射").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.NoShrink(true))
+											ui.Text("按物理键盘独立开关，第三方自带改键键盘保持关闭即可").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
 										})
-										ui.Button("刷新列表").OnClick(func() {
-											mygo.RunOnMain(a.reload)
+										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+											ui.Button("扫描键盘").OnClick(func() {
+												go func() {
+													devs, _ := keymap.ListKeyboards()
+													if w := a.settingsWin; w != nil {
+														w.Update(func() {
+															kmLiveDevsSig.Set(devs)
+															if kmSelectedDevSig.Peek() == "" && len(devs) > 0 {
+																kmSelectedDevSig.Set(devs[0].Product)
+															}
+														})
+													}
+												}()
+											})
 										})
 									})
 
-									ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-										ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-											ui.For(inputSourcesSig, func(src tis.Source) string { return src.ID }, func(src tis.Source) {
-												sid := src.ID
-												sname := src.Name
-												if sname == "" {
-													sname = sid
-												}
-												settingsAppPath := tis.FindSettingsApp(sid)
-												ui.Row().Style(
-													s.Width(s.Fill),
-													s.Padding(10, 12),
-													s.Radius(8),
-													s.Background(s.Palette.Background),
-													s.BorderWidth(1),
-													s.BorderColor(s.Palette.Border),
-													s.Align(s.Center),
-													s.Justify(s.SpaceBetween),
-													s.Gap(8),
-													s.When(func() bool { return inputLockedIDSig.Get() == sid },
-														s.Background(s.RGBA(56, 189, 248, 0.14)),
-														s.BorderColor(s.Palette.Accent),
-													),
-												).Children(func() {
-													ui.Column().Style(
-														s.Gap(2),
-														s.Width(0),
-														s.Grow(1),
-														s.Cursor(s.CursorPointer),
-													).OnClick(func() {
-														a.setSource(sid)
-													}).Children(func() {
-														ui.Text(sname).Style(s.FontSize(13), s.FontWeight(s.Medium), s.MaxLines(1))
-														ui.Text(sid).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
-													})
-													ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-														ui.Show(func() bool { return inputLockedIDSig.Get() == sid }, func() {
-															ui.Text("目标").Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent), s.NoShrink(true))
-														})
-														appPath := settingsAppPath
-														ui.Button("打开设置").OnClick(func() {
-															go func() {
-																if appPath != "" {
-																	_ = exec.Command("open", "-a", appPath).Run()
-																} else {
-																	_ = exec.Command("open", "x-apple.systempreferences:com.apple.Keyboard-Settings.extension").Run()
+									hairline()
+
+									// Master-Detail Row
+									ui.Row().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch)).Children(func() {
+										// Left Pane: Keyboard Device List
+										ui.Column().Style(
+											s.Width(236),
+											s.Height(s.Fill),
+											s.MinHeight(0),
+											s.NoShrink(true),
+											s.Padding(8),
+										).Children(func() {
+											ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
+												ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+													ui.For(kmMergedDevsMemo, func(d keymap.DeviceProfile) string { return d.Product }, func(d keymap.DeviceProfile) {
+														prod := d.Product
+														devEnabledSig := ui.NewSignal(d.Enabled)
+														ui.Effect(func() {
+															for _, cur := range kmMergedDevsMemo.Get() {
+																if cur.Product == prod {
+																	devEnabledSig.Set(cur.Enabled)
+																	break
 																}
-															}()
+															}
+														})
+														badgeText := "外接"
+														if d.BuiltIn {
+															badgeText = "内建"
+														} else if strings.Contains(strings.ToLower(d.Transport), "bluetooth") {
+															badgeText = "蓝牙"
+														} else if strings.Contains(strings.ToLower(d.Transport), "usb") {
+															badgeText = "USB"
+														} else if d.Transport == "" {
+															badgeText = "离线"
+														}
+
+														ui.Row().Style(
+															s.Width(s.Fill),
+															s.Padding(8, 10),
+															s.Radius(7),
+															s.Align(s.Center),
+															s.Justify(s.SpaceBetween),
+															s.Gap(8),
+															s.Hover(s.Background(s.Palette.SurfaceHover)),
+															s.When(func() bool { return kmSelectedDevSig.Get() == prod },
+																s.Background(s.RGBA(56, 189, 248, 0.14)),
+															),
+														).Children(func() {
+															ui.Column().Style(
+																s.Width(0),
+																s.Grow(1),
+																s.Gap(2),
+																s.Cursor(s.CursorPointer),
+															).OnClick(func() {
+																kmSelectedDevSig.Set(prod)
+															}).Children(func() {
+																ui.Text(prod).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1))
+																ui.Text(func() string {
+																	cnt := 0
+																	for _, cur := range kmMergedDevsMemo.Get() {
+																		if cur.Product == prod {
+																			cnt = len(cur.Rules)
+																			break
+																		}
+																	}
+																	ruleCountText := "无规则"
+																	if cnt > 0 {
+																		ruleCountText = fmt.Sprintf("%d 条规则", cnt)
+																	}
+																	return badgeText + " · " + ruleCountText
+																}).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+															})
+															ui.Switch(devEnabledSig, "").Label(prod).OnChange(func() {
+																want := devEnabledSig.Peek()
+																kmSelectedDevSig.Set(prod)
+																mutateDeviceProfile(prod, func(dp *keymap.DeviceProfile) {
+																	dp.Enabled = want
+																})
+															})
+														})
+													})
+												})
+											})
+										})
+
+										// Vertical Hairline
+										ui.Box().Style(s.Width(1), s.Height(s.Fill), s.NoShrink(true), s.Background(s.Palette.Border))
+
+										// Right Pane: Selected Keyboard Rules Detail
+										ui.Column().Style(
+											s.Width(0),
+											s.Grow(1),
+											s.Height(s.Fill),
+											s.MinHeight(0),
+											s.Padding(12, 14),
+											s.Gap(10),
+										).Children(func() {
+											ui.Show(func() bool { return kmSelectedDevSig.Get() == "" }, func() {
+												ui.Text("请在左侧选择一块物理键盘").Style(
+													s.FontSize(12),
+													s.TextColor(s.Palette.TextMuted),
+													s.Padding(12, 2),
+												)
+											})
+
+											ui.Show(func() bool { return kmSelectedDevSig.Get() != "" }, func() {
+												selectedRulesMemo := ui.NewMemoFunc(func() []keymap.Rule {
+													sel := kmSelectedDevSig.Get()
+													for _, d := range kmMergedDevsMemo.Get() {
+														if d.Product == sel {
+															return append([]keymap.Rule(nil), d.Rules...)
+														}
+													}
+													return nil
+												}, deepEqual)
+
+												// Header Row
+												ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+													ui.Text(func() string {
+														return kmSelectedDevSig.Get()
+													}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.MaxLines(1), s.Width(0), s.Grow(1))
+													ui.Show(func() bool { return len(selectedRulesMemo.Get()) > 0 }, func() {
+														ui.Button("清空").OnClick(func() {
+															if sel := kmSelectedDevSig.Peek(); sel != "" {
+																mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+																	dp.Rules = nil
+																})
+															}
+														})
+													})
+												})
+
+												hairline()
+
+												// Rules List
+												ui.ScrollView().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0)).Children(func() {
+													ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+														ui.Show(func() bool { return len(selectedRulesMemo.Get()) == 0 }, func() {
+															ui.Text("暂无改键规则，可在下方选择按键添加。").Style(
+																s.FontSize(12),
+																s.TextColor(s.Palette.TextMuted),
+																s.Padding(12, 2),
+															)
+														})
+
+														ui.For(selectedRulesMemo, func(r keymap.Rule) string { return r.ID }, func(r keymap.Rule) {
+															rid := r.ID
+															isSwap := r.Swap
+															srcLabel := keymap.KeyLabel(r.Src)
+															dstLabel := keymap.KeyLabel(r.Dst)
+															ruleEnSig := ui.NewSignal(r.Enabled)
+															ui.Row().Style(
+																s.Width(s.Fill),
+																s.Padding(7, 10),
+																s.Radius(7),
+																s.Background(s.RGBA(255, 255, 255, 0.03)),
+																s.Align(s.Center),
+																s.Justify(s.SpaceBetween),
+																s.Gap(8),
+															).Children(func() {
+																ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(0), s.Grow(1)).Children(func() {
+																	ui.Text(srcLabel).Style(
+																		s.FontSize(12),
+																		s.FontWeight(s.Medium),
+																		s.Padding(3, 8),
+																		s.Radius(5),
+																		s.Background(s.Palette.Background),
+																		s.BorderWidth(1),
+																		s.BorderColor(s.Palette.Border),
+																		s.MaxLines(1),
+																	)
+																	if isSwap {
+																		ui.Text("↔ 互换").Style(
+																			s.FontSize(11),
+																			s.FontWeight(s.Semibold),
+																			s.Padding(2, 8),
+																			s.Radius(5),
+																			s.Background(s.RGBA(56, 189, 248, 0.14)),
+																			s.TextColor(s.Palette.Accent),
+																			s.NoShrink(true),
+																		)
+																	} else {
+																		ui.Text("→ 映射").Style(
+																			s.FontSize(11),
+																			s.FontWeight(s.Medium),
+																			s.Padding(2, 8),
+																			s.Radius(5),
+																			s.Background(s.RGBA(255, 255, 255, 0.08)),
+																			s.TextColor(s.Palette.TextMuted),
+																			s.NoShrink(true),
+																		)
+																	}
+																	ui.Text(dstLabel).Style(
+																		s.FontSize(12),
+																		s.FontWeight(s.Medium),
+																		s.Padding(3, 8),
+																		s.Radius(5),
+																		s.Background(s.Palette.Background),
+																		s.BorderWidth(1),
+																		s.BorderColor(s.Palette.Border),
+																		s.MaxLines(1),
+																	)
+																})
+																ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+																	ui.Switch(ruleEnSig, "").Label("启用规则").OnChange(func() {
+																		if sel := kmSelectedDevSig.Peek(); sel != "" {
+																			en := ruleEnSig.Peek()
+																			mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+																				for i := range dp.Rules {
+																					if dp.Rules[i].ID == rid {
+																						dp.Rules[i].Enabled = en
+																					}
+																				}
+																			})
+																		}
+																	})
+																	ui.Button("删除").OnClick(func() {
+																		if sel := kmSelectedDevSig.Peek(); sel != "" {
+																			mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+																				out := make([]keymap.Rule, 0, len(dp.Rules))
+																				for _, er := range dp.Rules {
+																					if er.ID != rid {
+																						out = append(out, er)
+																					}
+																				}
+																				dp.Rules = out
+																			})
+																		}
+																	})
+																})
+															})
+														})
+													})
+												})
+
+												hairline()
+
+												// Custom Add Rule Row
+												ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(6)).Children(func() {
+													ui.Text(func() string {
+														src := kmNewSrcSig.Get()
+														dst := kmNewDstSig.Get()
+														swap := kmNewSwapSig.Get()
+														srcCode := keymap.ParseKeyLabel(src)
+														dstCode := keymap.ParseKeyLabel(dst)
+														if srcCode == 0 || dstCode == 0 {
+															return "添加规则：请先选择原按键与目标按键"
+														}
+														if srcCode == dstCode {
+															return "请选择两个不同的按键"
+														}
+														if swap {
+															return fmt.Sprintf("添加规则：将 %s 与 %s 双向互换", src, dst)
+														}
+														return fmt.Sprintf("添加规则：按下 %s 时映射为 %s", src, dst)
+													}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+
+													ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+														ui.Select(kmNewSrcSig, keymap.KeyLabels()).Label("原按键").Style(s.Width(0), s.Grow(1))
+														ui.Row().Style(
+															s.Padding(6, 10),
+															s.Radius(6),
+															s.Background(s.Palette.Background),
+															s.BorderWidth(1),
+															s.BorderColor(s.Palette.BorderStrong),
+															s.Align(s.Center),
+															s.NoShrink(true),
+															s.Cursor(s.CursorPointer),
+															s.Hover(s.Background(s.Palette.SurfaceHover)),
+															s.When(func() bool { return kmNewSwapSig.Get() },
+																s.Background(s.RGBA(56, 189, 248, 0.14)),
+																s.BorderColor(s.Palette.Accent),
+															),
+														).OnClick(func() {
+															kmNewSwapSig.Update(func(v bool) bool { return !v })
+														}).Children(func() {
+															ui.Text(func() string {
+																if kmNewSwapSig.Get() {
+																	return "↔ 互换"
+																}
+																return "→ 映射"
+															}).Style(
+																s.FontSize(12),
+																s.FontWeight(s.Medium),
+																s.When(func() bool { return kmNewSwapSig.Get() }, s.TextColor(s.Palette.Accent)),
+															)
+														})
+														ui.Select(kmNewDstSig, keymap.KeyLabels()).Label("目标按键").Style(s.Width(0), s.Grow(1))
+														ui.PrimaryButton("添加").Disabled(func() bool {
+															sc := keymap.ParseKeyLabel(kmNewSrcSig.Get())
+															dc := keymap.ParseKeyLabel(kmNewDstSig.Get())
+															return sc == 0 || dc == 0 || sc == dc
+														}).OnClick(func() {
+															sel := kmSelectedDevSig.Peek()
+															srcCode := keymap.ParseKeyLabel(kmNewSrcSig.Peek())
+															dstCode := keymap.ParseKeyLabel(kmNewDstSig.Peek())
+															if sel == "" || srcCode == 0 || dstCode == 0 || srcCode == dstCode {
+																return
+															}
+															swap := kmNewSwapSig.Peek()
+															mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+																dp.Enabled = true
+																dp.Rules = append(dp.Rules, keymap.Rule{
+																	ID:      fmt.Sprintf("rule-%d-%x-%x", time.Now().UnixNano(), srcCode&0xff, dstCode&0xff),
+																	Enabled: true,
+																	Src:     srcCode,
+																	Dst:     dstCode,
+																	Swap:    swap,
+																})
+															})
+															kmNewSrcSig.Set(kmSrcPlaceholder)
+															kmNewDstSig.Set(kmDstPlaceholder)
 														})
 													})
 												})
@@ -4837,6 +5271,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														batLastCalAtSig.Set(ib.LastCalibratedAt)
 														batMenuBarIdxSig.Set(menuBarStyleToIdx(ib.MenuBarStyle))
 														a.setBatteryConfig(ib)
+														ikm := keymap.NormalizeConfig(imported.Keymap)
+														kmDevicesSig.Set(append([]keymap.DeviceProfile(nil), ikm.Devices...))
+														a.setKeymapConfig(ikm)
 														applyLoadedConfig(imported.Gesture)
 														a.applyGestureConfigWithSource(imported.Gesture, true)
 														ioStatusSig.Set("已导入")
