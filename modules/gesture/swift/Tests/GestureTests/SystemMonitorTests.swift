@@ -3,6 +3,39 @@ import XCTest
 @testable import Gesture
 
 final class SystemMonitorTests: XCTestCase {
+    func testProcessIdentityRejectsReusedPID() {
+        var info = proc_taskallinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        XCTAssertEqual(proc_pidinfo(getpid(), PROC_PIDTASKALLINFO, 0, &info, size), size)
+        let start = ProcessIdentity.startTime(info.pbsd)
+        XCTAssertTrue(ProcessIdentity(pid: getpid(), start: start).isCurrent())
+        XCTAssertFalse(ProcessIdentity(pid: getpid(), start: start + 1).isCurrent())
+    }
+
+    @MainActor
+    func testMemoryRankingAfterPIDReuse() throws {
+        _ = NSApplication.shared
+        let view = SystemMonitorView(frame: .zero)
+        func descendants(_ parent: NSView) -> [NSView] {
+            parent.subviews.flatMap { [$0] + descendants($0) }
+        }
+        let sort = try XCTUnwrap(descendants(view).compactMap { $0 as? NSSegmentedControl }.first)
+        sort.selectedSegment = 1
+        func render(_ start: UInt64, _ name: String) -> [String] {
+            let id = ProcessIdentity(pid: 900001, start: start)
+            var sample = SystemSample()
+            sample.memoryProcesses = [ProcessUsage(identity: id, name: name, memory: 123, cpu: 0)]
+            view.render(sample)
+            return descendants(view).compactMap { ($0 as? NSTextField)?.stringValue }
+        }
+        XCTAssertTrue(render(1, "OldApp").contains("OldApp"))
+        view.clearReadings()
+        let names = render(2, "NewApp")
+        XCTAssertTrue(names.contains("NewApp"))
+        XCTAssertFalse(names.contains("OldApp"))
+        XCTAssertTrue(render(3, "ThirdApp").contains("ThirdApp"))
+    }
+
     func testCoreDeltasAndRollover() {
         XCTAssertEqual(SystemSampler.utilization([], [1, 0, 0, 0]), [])
         XCTAssertEqual(SystemSampler.utilization([.max, 0, 0, 0, 1, 2, 3, 4],
@@ -85,6 +118,31 @@ final class SystemMonitorTests: XCTestCase {
         XCTAssertFalse(sample.hasProcessDelta)
     }
 
+    @MainActor
+    func testPanelAdaptsToFansAndPressure() throws {
+        _ = NSApplication.shared
+        func texts(_ view: NSView) -> [String] {
+            view.subviews.flatMap { sub -> [String] in
+                ((sub as? NSTextField).map { [$0.stringValue] } ?? []) + texts(sub)
+            }
+        }
+        let view = SystemMonitorView(frame: .zero)
+        var sample = SystemSample(chip: "Apple M2", uptime: 200_000, cores: [10, 12, 8, 9, 4, 3, 5, 4],
+                                  memory: 12.7e9, total: 16e9, pressure: "偏高",
+                                  sensors: MonitorSensors(cpuc: 48, gpuc: 40))
+        sample.coreLayout = "4 性能核 · 4 能效核"
+        view.render(sample)
+        var shown = texts(view)
+        XCTAssertTrue(shown.contains("4 性能核 · 4 能效核"), "fanless Macs show the core layout")
+        XCTAssertTrue(shown.contains("内存压力偏高"), "the only issue leads the status line")
+        sample.pressure = "正常"
+        sample.sensors = MonitorSensors(cpuc: 60, gpuc: 50, fanRPM: [4800], fanMax: [6000])
+        view.render(sample)
+        shown = texts(view)
+        XCTAssertTrue(shown.contains { $0.hasPrefix("风扇 ") && $0.hasSuffix("80%") })
+        XCTAssertTrue(shown.contains("风扇高速运转"))
+    }
+
     func testPanelSwitching() async throws {
         try await MainActor.run {
             _ = NSApplication.shared
@@ -109,7 +167,7 @@ final class SystemMonitorTests: XCTestCase {
                 content.layoutSubtreeIfNeeded()
                 let monitor = try XCTUnwrap(stack.arrangedSubviews.last as? SystemMonitorView)
                 XCTAssertEqual(stack.arrangedSubviews.count, 2)
-                XCTAssertEqual(monitor.frame.size, NSSize(width: 296, height: 452))
+                XCTAssertEqual(monitor.frame.size, NSSize(width: 296, height: 484))
                 XCTAssertTrue(content.bounds.contains(monitor.convert(monitor.bounds, to: content)))
                 XCTAssertFalse(controller.monitoring.isSampling)
                 var state = controller.currentState
@@ -128,7 +186,10 @@ final class SystemMonitorTests: XCTestCase {
                                           gpu: 57, gpuCores: 14, memory: 25e9, total: 34e9, pressure: "正常",
                                           disk: (152e9, 494e9), network: "Wi-Fi", rates: (21000, 22000),
                                           sensors: MonitorSensors(cpuc: 56, gpuc: 53, fanRPM: [2312, 2280], fanMax: [5500, 6000]))
-                sample.processes = (1...5).map { ("Process \($0)", 2.66e9, 105 / Double($0)) }
+                sample.processes = (1...5).map { ProcessUsage(identity: ProcessIdentity(pid: pid_t(900_000 + $0), start: 1), name: "Process \($0)", memory: 2.66e9, cpu: 105 / Double($0)) }
+                sample.memoryProcesses = sample.processes.reversed()
+                sample.memoryParts = (12e9, 4e9, 2e9)
+                sample.efficiencyCores = 2
                 sample.total = 32 * 1024 * 1024 * 1024
                 sample.coreLayout = "6 性能核 · 2 能效核"
                 for i in 0..<65 {

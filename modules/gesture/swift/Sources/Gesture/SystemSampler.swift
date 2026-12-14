@@ -2,6 +2,30 @@ import Foundation
 import IOKit
 import SystemConfiguration
 
+struct ProcessIdentity: Hashable {
+    let pid: pid_t
+    let start: UInt64
+
+    static func startTime(_ info: proc_bsdinfo) -> UInt64 {
+        info.pbi_start_tvsec &* 1_000_000 &+ info.pbi_start_tvusec
+    }
+
+    func isCurrent() -> Bool {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        return pid > 0 && start > 0 &&
+            proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size &&
+            Self.startTime(info) == start
+    }
+}
+
+struct ProcessUsage: Equatable {
+    let identity: ProcessIdentity
+    var name: String
+    var memory: Double
+    var cpu: Double
+}
+
 struct SystemSample {
     var chip = ""
     var uptime = 0
@@ -16,8 +40,14 @@ struct SystemSample {
     var network = ""
     var rates: (down: Double, up: Double)?
     var sensors: MonitorSensors?
-    var processes: [(name: String, memory: Double, cpu: Double)] = []
+    var processes: [ProcessUsage] = []
     var hasProcessDelta = false
+    /// Top resident-memory processes from the same scan as `processes`.
+    var memoryProcesses: [ProcessUsage] = []
+    /// App (anonymous minus purgeable), wired and compressor bytes.
+    var memoryParts: (app: Double, wired: Double, compressed: Double)?
+    /// Apple Silicon lists efficiency cores first in host_processor_info.
+    var efficiencyCores: Int?
 }
 
 // Confined to the monitor's serial queue. Recreate on each visit so elapsed
@@ -47,6 +77,7 @@ final class SystemSampler {
                sysctlbyname("hw.perflevel1.physicalcpu", &efficiency, &size, nil, 0) == 0,
                performance > 0, efficiency > 0 {
                 sample.coreLayout = "\(performance) 性能核 · \(efficiency) 能效核"
+                sample.efficiencyCores = Int(efficiency)
             }
         }
         sample.uptime = Int(now)
@@ -130,9 +161,12 @@ final class SystemSampler {
         }
         guard result == KERN_SUCCESS else { return nil }
         // Anonymous pages, wired memory and the physical compressor footprint.
-        let pages = Double(vm.internal_page_count) - Double(vm.purgeable_count)
-            + Double(vm.wire_count) + Double(vm.compressor_page_count)
-        return min(sample.total, max(0, pages * Double(vm_kernel_page_size)))
+        let page = Double(vm_kernel_page_size)
+        let app = max(0, Double(vm.internal_page_count) - Double(vm.purgeable_count)) * page
+        let wired = Double(vm.wire_count) * page
+        let compressed = Double(vm.compressor_page_count) * page
+        sample.memoryParts = (app, wired, compressed)
+        return min(sample.total, app + wired + compressed)
     }
 
     private func gpu() {
@@ -214,24 +248,29 @@ final class SystemSampler {
         let elapsed = clock - (processClock ?? clock)
         processClock = clock
         sample.hasProcessDelta = elapsed > 0
-        sample.processes.removeAll(keepingCapacity: true)
+        var candidates: [ProcessUsage] = []
+        candidates.reserveCapacity(max(0, Int(count)))
         for pid in pids.prefix(max(0, Int(count))) where pid > 0 {
             var info = proc_taskallinfo()
             let size = Int32(MemoryLayout.size(ofValue: info))
             guard proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &info, size) == size else { continue }
-            let start = info.pbsd.pbi_start_tvsec &* 1_000_000 &+ info.pbsd.pbi_start_tvusec
+            let start = ProcessIdentity.startTime(info.pbsd)
             let ticks = info.ptinfo.pti_total_user &+ info.ptinfo.pti_total_system
             next[pid] = (start, ticks)
-            guard elapsed > 0, let old = tasks[pid], old.start == start, ticks >= old.ticks else { continue }
-            let cpu = Double(ticks - old.ticks) * 100 / Double(elapsed)
-            guard sample.processes.count < 5 || cpu > sample.processes[4].cpu else { continue }
+            var cpu = 0.0
+            if elapsed > 0, let old = tasks[pid], old.start == start, ticks >= old.ticks {
+                cpu = Double(ticks - old.ticks) * 100 / Double(elapsed)
+            }
             let name = withUnsafeBytes(of: info.pbsd.pbi_name) {
                 String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
             }
-            sample.processes.append((name.isEmpty ? "PID \(pid)" : name, Double(info.ptinfo.pti_resident_size), cpu))
-            sample.processes.sort { $0.cpu > $1.cpu }
-            if sample.processes.count > 5 { sample.processes.removeLast() }
+            candidates.append(ProcessUsage(identity: ProcessIdentity(pid: pid, start: start),
+                                           name: name.isEmpty ? "PID \(pid)" : name,
+                                           memory: Double(info.ptinfo.pti_resident_size), cpu: cpu))
         }
+        sample.processes = sample.hasProcessDelta
+            ? Array(candidates.sorted { $0.cpu > $1.cpu }.prefix(5)) : []
+        sample.memoryProcesses = Array(candidates.sorted { $0.memory > $1.memory }.prefix(5))
         tasks = next
         processTime = now
     }
