@@ -4,8 +4,38 @@ import QuartzCore
 @MainActor
 final class LayoutOverlay {
     private let palette = LayoutPalette(frame: .zero)
-    private lazy var islandPanel = LayoutPanel(view: palette, level: .popUpMenu, shadow: true)
-    private lazy var targetPanel = LayoutPanel(view: LayoutTarget(frame: .zero), level: .floating)
+    private var islandPanel: LayoutPanel?
+    private var targetPanel: LayoutPanel?
+
+    private func ensureIslandPanel() -> LayoutPanel {
+        if let islandPanel { return islandPanel }
+        let p = LayoutPanel(view: palette, level: .popUpMenu, shadow: true)
+        islandPanel = p
+        return p
+    }
+
+    private func ensureTargetPanel() -> LayoutPanel {
+        if let targetPanel { return targetPanel }
+        let p = LayoutPanel(view: LayoutTarget(frame: .zero), level: .floating)
+        targetPanel = p
+        return p
+    }
+
+    private func dismissIslandPanel() {
+        guard let p = islandPanel else { return }
+        p.dismiss()
+        p.contentView = nil
+        p.close()
+        islandPanel = nil
+    }
+
+    private func dismissTargetPanel() {
+        guard let p = targetPanel else { return }
+        p.dismiss()
+        p.contentView = nil
+        p.close()
+        targetPanel = nil
+    }
 
     func choose(point: NSPoint, screen: NSScreen, island: Bool, edges: Bool, show: Bool = true) -> String? {
         let frame = screen.frame
@@ -29,30 +59,30 @@ final class LayoutOverlay {
                 let height = floor(size.height * scale)
                 let rect = NSRect(x: floor(area.midX - width / 2), y: area.maxY - height - 12,
                                   width: width, height: height)
-                if show { islandPanel.show(at: rect) }
+                if show { ensureIslandPanel().show(at: rect) }
                 let local = NSPoint(x: (point.x - rect.minX) * size.width / width,
                                     y: (rect.maxY - point.y) * size.height / height)
                 if let action = palette.highlight(at: local) { return action }
             } else {
-                islandPanel.dismiss()
+                dismissIslandPanel()
             }
         } else {
-            islandPanel.dismiss()
+            dismissIslandPanel()
         }
         return edges ? LayoutGeometry.edge(at: point, in: frame) : nil
     }
 
     func preview(_ rect: NSRect?) {
         guard let rect, !rect.isEmpty, !rect.isInfinite, !rect.isNull else {
-            targetPanel.dismiss()
+            dismissTargetPanel()
             return
         }
-        targetPanel.show(at: rect)
+        ensureTargetPanel().show(at: rect)
     }
 
     func hide() {
-        islandPanel.dismiss()
-        targetPanel.dismiss()
+        dismissIslandPanel()
+        dismissTargetPanel()
     }
 }
 
@@ -81,6 +111,7 @@ private final class LayoutPanel: NSPanel {
     init(view: NSView, level: NSWindow.Level, shadow: Bool = false) {
         super.init(contentRect: view.bounds, styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: true)
+        isReleasedWhenClosed = false
         self.level = level
         ignoresMouseEvents = true
         hidesOnDeactivate = false

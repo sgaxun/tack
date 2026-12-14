@@ -21,3 +21,20 @@ func TestSensorValue(t *testing.T) {
 		}
 	}
 }
+
+func TestReadBatteryPlistIOKit(t *testing.T) {
+	out, err := readBatteryPlistIOKit()
+	if err != nil {
+		t.Fatalf("readBatteryPlistIOKit: %v", err)
+	}
+	info, err := ReadLiveInfo()
+	if err != nil {
+		t.Fatalf("ReadLiveInfo: %v", err)
+	}
+	if len(out) > 0 && !info.Present {
+		t.Fatalf("expected Present=true when AppleSmartBattery plist is non-empty")
+	}
+	if info.Present && (info.Percent < 0 || info.Percent > 100 || info.VoltageMV <= 0) {
+		t.Fatalf("unexpected battery info: %+v", info)
+	}
+}

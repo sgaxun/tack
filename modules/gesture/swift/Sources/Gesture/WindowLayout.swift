@@ -162,6 +162,7 @@ final class WindowLayout {
     private var pending: DispatchWorkItem?
     private var recheck: DispatchWorkItem?
     private var drag: Drag?
+    private var pendingDownPoint: CGPoint?
     private var saved: [Saved] = []
     private let localFrames = NSMapTable<NSWindow, NSValue>.weakToStrongObjects()
     private var primaryTop: CGFloat { NSScreen.screens.first?.frame.maxY ?? 0 }
@@ -253,6 +254,7 @@ final class WindowLayout {
     }
 
     func cancel() {
+        pendingDownPoint = nil
         recheck?.cancel()
         recheck = nil
         pending?.cancel()
@@ -271,11 +273,16 @@ final class WindowLayout {
         case .leftMouseDown:
             cancel()
             shakeMotion = ShakeMotion()
-            let candidates = LayoutSnapshot.capture(at: point, excluding: excluded)
-            if !candidates.isEmpty { drag = Drag(candidates) }
+            pendingDownPoint = point
         case .leftMouseDragged:
+            if drag == nil, let down = pendingDownPoint, hypot(point.x - down.x, point.y - down.y) >= 4 {
+                pendingDownPoint = nil
+                let candidates = LayoutSnapshot.capture(at: down, excluding: excluded)
+                if !candidates.isEmpty { drag = Drag(candidates) }
+            }
             updatePreview(point, retry: true)
         case .leftMouseUp:
+            pendingDownPoint = nil
             recheck?.cancel()
             recheck = nil
             guard let current = drag else { return }

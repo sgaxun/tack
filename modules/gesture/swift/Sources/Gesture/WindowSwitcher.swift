@@ -135,6 +135,9 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor private var axRefreshGen: UInt64 = 0
 
     private var appActivateObserver: NSObjectProtocol?
+    private var screenParamObserver: NSObjectProtocol?
+    @MainActor private var cachedScreenFrames: [CGRect] = []
+    @MainActor private var cachedPrimaryFrame: CGRect = .zero
     @MainActor private var mruBundleIDs: [String] = []
     @MainActor private var isHoldSession = false
     @MainActor private var isCompactMRUMode = false
@@ -173,6 +176,9 @@ final class WindowSwitcherController: @unchecked Sendable {
         dockTask?.cancel()
         if let obs = appActivateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let obs = screenParamObserver {
+            NotificationCenter.default.removeObserver(obs)
         }
     }
 
@@ -330,7 +336,15 @@ final class WindowSwitcherController: @unchecked Sendable {
         frameLock.unlock()
         removeMonitors()
         subPanel?.orderOut(nil)
+        subPanel?.contentView?.subviews.forEach { $0.removeFromSuperview() }
+        subPanel?.contentView = nil
+        subPanel?.close()
+        subPanel = nil
         panel?.orderOut(nil)
+        panel?.contentView?.subviews.forEach { $0.removeFromSuperview() }
+        panel?.contentView = nil
+        panel?.close()
+        panel = nil
         currentEntries = []
         selectedCardView = nil
         hoveredBundleID = nil
@@ -442,6 +456,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                 backing: .buffered,
                 defer: false
             )
+            p.isReleasedWhenClosed = false
             p.isFloatingPanel = true
             p.level = .floating
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
@@ -459,6 +474,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                 backing: .buffered,
                 defer: false
             )
+            sp.isReleasedWhenClosed = false
             sp.isFloatingPanel = true
             sp.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
             sp.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
@@ -1028,6 +1044,13 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
+    private func refreshCachedScreens() {
+        let screens = NSScreen.screens
+        cachedPrimaryFrame = screens.first?.frame ?? .zero
+        cachedScreenFrames = screens.map(\.frame)
+    }
+
+    @MainActor
     func configureDockPreview(enabled: Bool, excluded: Set<String>) {
         guard enabled != (dockMonitor != nil) || dockExcluded != excluded else { return }
         dockTask?.cancel()
@@ -1035,7 +1058,21 @@ final class WindowSwitcherController: @unchecked Sendable {
         dockExcluded = excluded
         if let dockMonitor { NSEvent.removeMonitor(dockMonitor) }
         dockMonitor = nil
+        if let screenParamObserver {
+            NotificationCenter.default.removeObserver(screenParamObserver)
+            self.screenParamObserver = nil
+        }
         guard enabled else { return }
+        refreshCachedScreens()
+        screenParamObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshCachedScreens()
+            }
+        }
         dockMonitor = NSEvent.addGlobalMonitorForEvents(matching: [
             .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown
         ]) { [weak self] event in
@@ -1044,12 +1081,21 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor private func dockHover(_ event: NSEvent) {
+        let mouse = NSEvent.mouseLocation
+        if event.type == .mouseMoved && dockAnchor == nil && dockTask == nil {
+            if cachedScreenFrames.isEmpty { refreshCachedScreens() }
+            guard let frame = cachedScreenFrames.first(where: { $0.contains(mouse) }),
+                  min(mouse.x - frame.minX, frame.maxX - mouse.x, mouse.y - frame.minY) <= 220 else {
+                return
+            }
+        }
         dockTask?.cancel()
         guard panel?.isVisible != true else { return }
-        let mouse = NSEvent.mouseLocation
+        if cachedScreenFrames.isEmpty { refreshCachedScreens() }
+        let primary = cachedPrimaryFrame
         guard event.type == .mouseMoved, NSEvent.pressedMouseButtons == 0,
-              let primary = NSScreen.screens.first,
-              let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) else {
+              !primary.isEmpty,
+              let frame = cachedScreenFrames.first(where: { $0.contains(mouse) }) else {
             if dockAnchor != nil { hideSubPanelImmediately() }
             return
         }
@@ -1061,10 +1107,9 @@ final class WindowSwitcherController: @unchecked Sendable {
             }
             if subPanelHideWork == nil { scheduleSubPanelHide() }
         }
-        let frame = screen.frame
         guard min(mouse.x - frame.minX, frame.maxX - mouse.x, mouse.y - frame.minY) <= 220 else { return }
-        let point = CGPoint(x: mouse.x, y: primary.frame.maxY - mouse.y)
-        let width = primary.frame.width
+        let point = CGPoint(x: mouse.x, y: primary.maxY - mouse.y)
+        let width = primary.width
         let exclusions = dockExcluded
         dockTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 280_000_000)
@@ -1085,7 +1130,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             guard !Task.isCancelled, let self, self.panel?.isVisible != true,
                   let (pid, rect, box) = result, let app = NSRunningApplication(processIdentifier: pid),
                   let id = app.bundleIdentifier, !exclusions.contains(id) else { return }
-            let anchor = LayoutGeometry.flip(rect, primaryTop: primary.frame.maxY)
+            let anchor = LayoutGeometry.flip(rect, primaryTop: primary.maxY)
             guard anchor.contains(NSEvent.mouseLocation) else { return }
             self.ensurePanel()
             self.hideSubPanelImmediately()
@@ -1122,6 +1167,10 @@ final class WindowSwitcherController: @unchecked Sendable {
         visibleSubFrameCocoa = nil
         frameLock.unlock()
         subPanel?.orderOut(nil)
+        subPanel?.contentView?.subviews.forEach { $0.removeFromSuperview() }
+        subPanel?.contentView = nil
+        subPanel?.close()
+        subPanel = nil
         if wasVisible, let sel = selectedCardView {
             let mouseLoc = NSEvent.mouseLocation
             let insideSel: Bool
@@ -1771,6 +1820,13 @@ final class WindowSwitcherController: @unchecked Sendable {
             resolved = NSWorkspace.shared.icon(forFile: url.path)
         } else {
             resolved = NSWorkspace.shared.icon(for: .applicationBundle)
+        }
+        if iconCache.count >= 64 {
+            let active = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+            iconCache = iconCache.filter { active.contains($0.key) }
+            if iconCache.count >= 64 {
+                iconCache.removeAll(keepingCapacity: true)
+            }
         }
         iconCache[bundleID] = resolved
         return resolved

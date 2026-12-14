@@ -5,31 +5,129 @@ package battery
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
+
+	"github.com/ebitengine/purego"
 )
 
-// ReadLiveInfo reads current battery and adapter telemetry via ioreg + AppleSMC.
+const kCFPropertyListXMLFormatV1 = 100
+
+var (
+	batteryIOOnce sync.Once
+	batteryIOErr  error
+
+	batIOServiceMatching                func(name string) uintptr
+	batIOServiceGetMatchingService      func(mainPort uint32, matching uintptr) uint32
+	batIORegistryEntryCreateCFProperties func(entry uint32, props *uintptr, allocator uintptr, options uint32) int32
+	batIOObjectRelease                  func(obj uint32) int32
+
+	batCFPropertyListCreateData func(allocator, plist uintptr, format int64, options uint64, errOut *uintptr) uintptr
+	batCFDataGetLength          func(data uintptr) int64
+	batCFDataGetBytes           func(data uintptr, location, length int64, buf *byte)
+	batCFRelease                func(cf uintptr)
+)
+
+func loadBatteryIOKit() error {
+	batteryIOOnce.Do(func() {
+		iokit, err := purego.Dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+		if err != nil {
+			batteryIOErr = err
+			return
+		}
+		cf, err := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+		if err != nil {
+			batteryIOErr = err
+			return
+		}
+		purego.RegisterLibFunc(&batIOServiceMatching, iokit, "IOServiceMatching")
+		purego.RegisterLibFunc(&batIOServiceGetMatchingService, iokit, "IOServiceGetMatchingService")
+		purego.RegisterLibFunc(&batIORegistryEntryCreateCFProperties, iokit, "IORegistryEntryCreateCFProperties")
+		purego.RegisterLibFunc(&batIOObjectRelease, iokit, "IOObjectRelease")
+		purego.RegisterLibFunc(&batCFPropertyListCreateData, cf, "CFPropertyListCreateData")
+		purego.RegisterLibFunc(&batCFDataGetLength, cf, "CFDataGetLength")
+		purego.RegisterLibFunc(&batCFDataGetBytes, cf, "CFDataGetBytes")
+		purego.RegisterLibFunc(&batCFRelease, cf, "CFRelease")
+	})
+	return batteryIOErr
+}
+
+func readBatteryPlistIOKit() ([]byte, error) {
+	if err := loadBatteryIOKit(); err != nil {
+		return nil, err
+	}
+	matching := batIOServiceMatching("AppleSmartBattery")
+	if matching == 0 {
+		return nil, errors.New("IOServiceMatching(AppleSmartBattery) returned nil")
+	}
+	svc := batIOServiceGetMatchingService(0, matching)
+	if svc == 0 {
+		return nil, nil
+	}
+	defer batIOObjectRelease(svc)
+
+	var props uintptr
+	if kr := batIORegistryEntryCreateCFProperties(svc, &props, 0, 0); kr != 0 || props == 0 {
+		return nil, fmt.Errorf("IORegistryEntryCreateCFProperties: 0x%x", uint32(kr))
+	}
+	defer batCFRelease(props)
+
+	var cfErr uintptr
+	data := batCFPropertyListCreateData(0, props, kCFPropertyListXMLFormatV1, 0, &cfErr)
+	if cfErr != 0 {
+		batCFRelease(cfErr)
+	}
+	if data == 0 {
+		return nil, errors.New("CFPropertyListCreateData returned nil")
+	}
+	defer batCFRelease(data)
+
+	n := batCFDataGetLength(data)
+	if n <= 0 {
+		return nil, errors.New("empty CFData from AppleSmartBattery")
+	}
+	out := make([]byte, n)
+	batCFDataGetBytes(data, 0, n, &out[0])
+	return out, nil
+}
+
+// ReadLiveInfo reads current battery and adapter telemetry via IOKit + AppleSMC.
 func ReadLiveInfo() (LiveInfo, error) {
-	cmd := exec.Command("/usr/sbin/ioreg", "-r", "-c", "AppleSmartBattery", "-a")
-	out, err := cmd.Output()
+	out, err := readBatteryPlistIOKit()
+	if err == nil && len(out) == 0 {
+		return LiveInfo{Present: false}, nil
+	}
 	if err != nil {
-		return LiveInfo{}, fmt.Errorf("ioreg AppleSmartBattery: %w", err)
+		cmd := exec.Command("/usr/sbin/ioreg", "-r", "-c", "AppleSmartBattery", "-a")
+		out, err = cmd.Output()
+		if err != nil {
+			return LiveInfo{}, fmt.Errorf("ioreg AppleSmartBattery: %w", err)
+		}
 	}
 	root, err := parsePlist(out)
 	if err != nil {
 		return LiveInfo{}, fmt.Errorf("parse AppleSmartBattery plist: %w", err)
 	}
-	arr, ok := root.([]any)
-	if !ok || len(arr) == 0 {
-		return LiveInfo{Present: false}, nil
-	}
-	d, ok := arr[0].(map[string]any)
-	if !ok {
+	var d map[string]any
+	switch v := root.(type) {
+	case map[string]any:
+		d = v
+	case []any:
+		if len(v) == 0 {
+			return LiveInfo{Present: false}, nil
+		}
+		var ok bool
+		d, ok = v[0].(map[string]any)
+		if !ok {
+			return LiveInfo{Present: false}, nil
+		}
+	default:
 		return LiveInfo{Present: false}, nil
 	}
 

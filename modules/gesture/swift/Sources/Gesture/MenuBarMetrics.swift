@@ -43,7 +43,7 @@ final class MenuBarMetrics {
         generation += 1
         let id = generation
         guard !next.items.isEmpty else { return }
-        guard next.seconds > 0 else {
+        guard next.seconds > 0, !next.sources.isEmpty else {
             publish(SystemSample(), id)
             return
         }

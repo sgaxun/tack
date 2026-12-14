@@ -150,7 +150,9 @@ final class SelectionSession {
         clearSelection()
         for panel in panels {
             panel.surface.session = nil
+            panel.surface.display = nil
             panel.orderOut(nil)
+            panel.contentView = nil
             panel.close()
         }
         panels.removeAll()

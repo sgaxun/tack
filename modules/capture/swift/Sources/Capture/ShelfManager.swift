@@ -1,10 +1,60 @@
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 
 struct ShelfItems {
+    private static let maxThumbnailEdge: CGFloat = 480
+
+    static let cacheDirectory: URL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("tack-shelf-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+
     struct Item {
         let id = UUID()
-        let image: CGImage
-        let document: AnnotationDocument?
+        let thumbnail: CGImage
+        let pixelSize: CGSize
+        private let imageURL: URL?
+        private let originalURL: URL?
+        private let docMeta: (size: CGSize, marks: [AnnotationMark], shadow: Bool, radius: CGFloat)?
+
+        init(image: CGImage, document: AnnotationDocument? = nil) {
+            self.pixelSize = CGSize(width: image.width, height: image.height)
+            self.thumbnail = ShelfItems.makeThumbnail(from: image)
+            if max(image.width, image.height) > Int(ShelfItems.maxThumbnailEdge) {
+                self.imageURL = ShelfItems.writePNG(image, name: "\(id.uuidString).png")
+            } else {
+                self.imageURL = nil
+            }
+            if let document {
+                self.docMeta = (document.size, document.marks, document.shadow, document.radius)
+                if max(document.original.width, document.original.height) > Int(ShelfItems.maxThumbnailEdge) {
+                    self.originalURL = ShelfItems.writePNG(document.original, name: "\(id.uuidString)-orig.png")
+                } else {
+                    self.originalURL = nil
+                }
+            } else {
+                self.docMeta = nil
+                self.originalURL = nil
+            }
+        }
+
+        func fullImage() -> CGImage {
+            if let imageURL, let decoded = ShelfItems.readPNG(imageURL) {
+                return decoded
+            }
+            return thumbnail
+        }
+
+        func fullDocument() -> AnnotationDocument? {
+            guard let docMeta else { return nil }
+            let orig = originalURL.flatMap(ShelfItems.readPNG) ?? fullImage()
+            return AnnotationDocument(original: orig, size: docMeta.size, marks: docMeta.marks,
+                                      shadow: docMeta.shadow, radius: docMeta.radius)
+        }
+
+        func removeFiles() {
+            if let imageURL { try? FileManager.default.removeItem(at: imageURL) }
+            if let originalURL { try? FileManager.default.removeItem(at: originalURL) }
+        }
     }
 
     private(set) var items: [Item] = []
@@ -12,7 +62,11 @@ struct ShelfItems {
     private(set) var focus: UUID?
     private var anchor: UUID?
     var selected: [Item] { items.filter { selection.contains($0.id) } }
-    var current: CGImage? { items.first { $0.id == focus }?.image }
+    var current: CGImage? { items.first { $0.id == focus }?.thumbnail }
+    var currentAspectRatio: CGFloat? {
+        guard let item = items.first(where: { $0.id == focus }), item.pixelSize.height > 0 else { return nil }
+        return item.pixelSize.width / item.pixelSize.height
+    }
 
     mutating func add(_ image: CGImage, capacity: Int, document: AnnotationDocument? = nil) {
         let item = Item(image: image, document: document)
@@ -22,16 +76,9 @@ struct ShelfItems {
     }
 
     mutating func trim(_ capacity: Int) {
-        // Bound decoded storage even when the shelf contains several long captures.
-        var remaining = 384 * 1024 * 1024
-        let kept = items.prefix(max(1, capacity)).prefix { item in
-            remaining -= item.image.bytesPerRow * item.image.height
-            if let original = item.document?.original {
-                remaining -= original.bytesPerRow * original.height
-            }
-            return remaining >= 0
-        }
-        remove(Set(items.dropFirst(max(1, kept.count)).map(\.id)))
+        let limit = max(1, capacity)
+        guard items.count > limit else { return }
+        remove(Set(items.dropFirst(limit).map(\.id)))
     }
 
     mutating func select(_ id: UUID, extending: Bool = false, range: Bool = false) {
@@ -58,11 +105,62 @@ struct ShelfItems {
 
     mutating func remove(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
+        for item in items where ids.contains(item.id) {
+            item.removeFiles()
+        }
         items.removeAll { ids.contains($0.id) }
         selection.subtract(ids)
         if selection.isEmpty, let first = items.first { selection.insert(first.id) }
         if let id = focus, ids.contains(id) { focus = selected.first?.id }
         if let id = anchor, ids.contains(id) { anchor = focus }
+    }
+
+    mutating func removeAll() {
+        for item in items { item.removeFiles() }
+        items.removeAll()
+        selection.removeAll()
+        focus = nil
+        anchor = nil
+    }
+
+    private static func makeThumbnail(from image: CGImage) -> CGImage {
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let longest = max(w, h)
+        guard longest > maxThumbnailEdge, w > 0, h > 0 else { return image }
+        let scale = maxThumbnailEdge / longest
+        let tw = max(1, Int((w * scale).rounded()))
+        let th = max(1, Int((h * scale).rounded()))
+        guard let ctx = CGContext(data: nil, width: tw, height: th, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: image.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return image
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: tw, height: th))
+        return ctx.makeImage() ?? image
+    }
+
+    private static func writePNG(_ image: CGImage, name: String) -> URL? {
+        do {
+            try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            let url = cacheDirectory.appendingPathComponent(name)
+            guard let writer = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+                return nil
+            }
+            CGImageDestinationAddImage(writer, image, nil)
+            guard CGImageDestinationFinalize(writer) else {
+                try? FileManager.default.removeItem(at: url)
+                return nil
+            }
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    private static func readPNG(_ url: URL) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
 }
 
@@ -143,7 +241,7 @@ final class ShelfManager: NSObject {
         store.trim(self.capacity)
         if next == .off {
             shown = false
-            store = ShelfItems()
+            store.removeAll()
         }
         refresh()
     }
@@ -204,6 +302,7 @@ final class ShelfManager: NSObject {
         cord?.close()
         cord = nil
         panel = nil
+        store.removeAll()
         store = ShelfItems()
         onAction = nil
     }
@@ -351,7 +450,7 @@ final class ShelfManager: NSObject {
         let stack = displayMode == .preview && !store.items.isEmpty
         let frame = Self.frame(for: displayMode, expanded: expanded, count: store.items.count,
                                in: screen.visibleFrame, corner: corner,
-                               aspectRatio: store.current.map { CGFloat($0.width) / CGFloat($0.height) } ?? 1.6)
+                               aspectRatio: store.currentAspectRatio ?? 1.6)
         panel.setFrame(frame, display: false)
         let suspendedCards = mode == .hanging && expanded && !store.items.isEmpty
         glass?.isHidden = suspendedCards || stack
@@ -452,7 +551,7 @@ final class ShelfManager: NSObject {
             toggle()
         case "copy", "save", "pin", "edit", "qr":
             if let item = store.items.first(where: { $0.id == store.focus }) {
-                onAction?(action, item.image, item.document)
+                onAction?(action, item.fullImage(), item.fullDocument())
             }
         default: break
         }

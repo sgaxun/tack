@@ -330,10 +330,10 @@ final class ShelfTests: XCTestCase {
     func testRangeCommandAndCapacity() {
         var items = ShelfItems()
         for width in 1...5 { items.add(image(width), capacity: 4) }
-        XCTAssertEqual(items.items.map { $0.image.width }, [5, 4, 3, 2])
+        XCTAssertEqual(items.items.map { $0.fullImage().width }, [5, 4, 3, 2])
         items.select(items.items[2].id, range: true)
         items.select(items.items[1].id, extending: true)
-        XCTAssertEqual(items.selected.map { $0.image.width }, [5, 3])
+        XCTAssertEqual(items.selected.map { $0.fullImage().width }, [5, 3])
         items.select(items.items[3].id)
         items.trim(2)
         XCTAssertEqual(items.current?.width, 5)

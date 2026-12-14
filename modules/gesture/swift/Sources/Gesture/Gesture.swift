@@ -145,6 +145,7 @@ final class MacGestureService: Service, @unchecked Sendable {
     private var currentActiveBundleID: String?
     private var previousActiveBundleID: String?
     private var appObserver: NSObjectProtocol?
+    private var inputSourceObserver: NSObjectProtocol?
 
     @MainActor
     private lazy var overlay = OverlayController()
@@ -238,7 +239,20 @@ final class MacGestureService: Service, @unchecked Sendable {
                 self.previousActiveBundleID = cur
             }
             self.currentActiveBundleID = bid
+            let callback = self.auxEventHandler ?? self.onEvent
             self.lock.unlock()
+            callback?(Event(kind: "frontmost_app_changed", x: 0, y: 0, bundleID: bid, extra: app.localizedName ?? ""))
+        }
+        inputSourceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            let callback = self.auxEventHandler ?? self.onEvent
+            self.lock.unlock()
+            callback?(Event(kind: "input_source_changed", x: 0, y: 0, bundleID: "", extra: ""))
         }
     }
 
@@ -246,6 +260,9 @@ final class MacGestureService: Service, @unchecked Sendable {
         if let captureObserver { NotificationCenter.default.removeObserver(captureObserver) }
         if let obs = appObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let inputObs = inputSourceObserver {
+            DistributedNotificationCenter.default().removeObserver(inputObs)
         }
         cleanLockController.stop()
         holdCombo.stop()

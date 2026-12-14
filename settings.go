@@ -758,6 +758,7 @@ func (a *app) openSettingsForUpdate() {
 }
 
 func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
+	go a.pollGestureState()
 	a.mu.Lock()
 	existingWin := a.settingsWin
 	existingTabSig := a.settingsTabSig

@@ -288,7 +288,7 @@ final class ShelfView: NSView, NSDraggingSource {
         } else if cards {
             drawCards(store, in: dirtyRect)
         } else if single, let item = store.items.first {
-            let image = NSImage(cgImage: item.image, size: .zero)
+            let image = NSImage(cgImage: item.thumbnail, size: .zero)
             let factor = min(bounds.width / image.size.width, bounds.height / image.size.height)
             let w = image.size.width * factor, h = image.size.height * factor
             image.draw(in: NSRect(x: bounds.midX - w/2, y: bounds.midY - h/2, width: w, height: h))
@@ -319,7 +319,7 @@ final class ShelfView: NSView, NSDraggingSource {
                     NSRect(x: CGFloat(column * 8), y: frame.minY + CGFloat(row * 8), width: 8, height: 8).fill()
                 }
             }
-            let image = NSImage(cgImage: item.image, size: .zero)
+            let image = NSImage(cgImage: item.thumbnail, size: .zero)
             let scale = min(frame.width / image.size.width, frame.height / image.size.height)
             let w = image.size.width * scale, h = image.size.height * scale
             image.draw(in: NSRect(x: frame.midX - w/2, y: frame.midY - h/2, width: w, height: h))
@@ -337,7 +337,7 @@ final class ShelfView: NSView, NSDraggingSource {
             let frame = rect(index)
             guard frame.insetBy(dx: -3, dy: -18).intersects(dirtyRect) else { continue }
             let shape = NSBezierPath(roundedRect: frame, xRadius: 21, yRadius: 21)
-            let image = NSImage(cgImage: item.image, size: .zero)
+            let image = NSImage(cgImage: item.thumbnail, size: .zero)
             let scale = max(frame.width / image.size.width, frame.height / image.size.height)
             let w = image.size.width * scale, h = image.size.height * scale
             NSGraphicsContext.saveGraphicsState()
@@ -367,7 +367,7 @@ final class ShelfView: NSView, NSDraggingSource {
             let path = NSBezierPath(roundedRect: frame, xRadius: 9, yRadius: 9)
             NSColor.black.withAlphaComponent(0.23).setFill()
             path.fill()
-            let image = NSImage(cgImage: item.image, size: .zero)
+            let image = NSImage(cgImage: item.thumbnail, size: .zero)
             let scale = min(frame.width / image.size.width, frame.height / image.size.height)
             let w = scale * image.size.width, h = scale * image.size.height
             NSGraphicsContext.saveGraphicsState()
@@ -411,7 +411,7 @@ final class ShelfView: NSView, NSDraggingSource {
 
     private func showPreview(_ item: ShelfItems.Item, at index: Int) {
         closePreview()
-        let image = NSImage(cgImage: item.image, size: .zero)
+        let image = NSImage(cgImage: item.fullImage(), size: .zero)
         let scale = min(1, 460 / image.size.width, 340 / image.size.height)
         let imageView = NSImageView(image: image)
         imageView.frame = NSRect(x: 0, y: 0, width: max(40, image.size.width * scale),
@@ -500,10 +500,10 @@ final class ShelfView: NSView, NSDraggingSource {
         let selected = manager.store.selected
         guard !selected.isEmpty else { return }
         do {
-            let files = try ShelfFiles(images: selected.map(\.image))
+            let files = try ShelfFiles(images: selected.map { $0.fullImage() })
             let items = zip(files.writers, selected).map { url, item in
                 let writer = NSDraggingItem(pasteboardWriter: url)
-                let image = NSImage(cgImage: item.image, size: .zero)
+                let image = NSImage(cgImage: item.thumbnail, size: .zero)
                 let factor = min(96 / image.size.width, 72 / image.size.height)
                 let size = NSSize(width: image.size.width * factor, height: image.size.height * factor)
                 writer.setDraggingFrame(NSRect(x: point.x - size.width/2, y: point.y - size.height/2,

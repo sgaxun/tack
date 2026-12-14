@@ -58,7 +58,7 @@ final class MonitorSession {
                 let sample = sampler.collect(readSensors: readSensors)
                 guard await self?.publish(sample, baseline: baseline, token: token) == true else { return }
                 do {
-                    try await Task.sleep(for: baseline ? .milliseconds(160) : .seconds(1))
+                    try await Task.sleep(for: baseline ? .milliseconds(500) : .seconds(1))
                 } catch { return }
                 baseline = false
             }

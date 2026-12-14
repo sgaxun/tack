@@ -164,6 +164,7 @@ type app struct {
 	lastErr  string
 
 	tray *mygo.Tray
+	inputWakeCh chan struct{}
 	menuBarGeneration uint64
 	menuBarActive menuBarRenderKey
 	menuBarFrame *menuBarFrame
@@ -388,6 +389,7 @@ func (a *app) setLocked(locked bool) {
 	a.save()
 	a.syncIcon()
 	a.update()
+	a.wakeInputLoop()
 }
 
 func (a *app) setSource(id string) {
@@ -404,6 +406,7 @@ func (a *app) setSource(id string) {
 		a.mu.Unlock()
 	}
 	a.update()
+	a.wakeInputLoop()
 }
 
 func (a *app) setLogin(open bool) {
@@ -632,42 +635,84 @@ func (a *app) loginNow() bool {
 	return a.login
 }
 
+func (a *app) wakeInputLoop() {
+	a.mu.Lock()
+	ch := a.inputWakeCh
+	a.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // loop keeps the locked input source current: the system gives every app the
-// input source it remembers, so a lock is enforced by looking often, on the
-// main thread, and switching back.
+// input source it remembers, so a lock is enforced by reacting to input-source
+// and app-activation notifications (plus a short settle burst and slow safety
+// fallback), rather than polling at 120ms.
 //
 // An app that puts its own input source back right after the switch would be
 // fought forever, so a select that does not hold is retried later and later.
 func (a *app) loop() {
-	ticker := time.NewTicker(120 * time.Millisecond)
-	defer ticker.Stop()
+	a.mu.Lock()
+	if a.inputWakeCh == nil {
+		a.inputWakeCh = make(chan struct{}, 1)
+	}
+	ch := a.inputWakeCh
+	a.mu.Unlock()
+
+	burstDelays := []time.Duration{150 * time.Millisecond, 300 * time.Millisecond, 500 * time.Millisecond}
+	burstIdx := len(burstDelays)
+
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
+
 	var (
 		misses          int       // selects that came back
 		awaiting        time.Time // when the last select was made
 		nextTry         time.Time
 		lastGesturePoll time.Time
-		lastInputPoll   time.Time
 	)
-	for range ticker.C {
-		if a.gestureSvc != nil && time.Since(lastGesturePoll) >= time.Second {
-			lastGesturePoll = time.Now()
-			a.pollGestureState()
+
+	for {
+		select {
+		case <-ch:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			burstIdx = 0
+		case <-timer.C:
 		}
+
 		a.mu.Lock()
 		locked := a.cfg.Locked
 		target := a.cfg.LockedID
 		previous := a.current
+		installed := a.names[target] != ""
+		needGesturePoll := a.gestureSvc != nil && (a.settingsWin != nil || !a.trusted)
 		a.mu.Unlock()
 
-		if !locked && time.Since(lastInputPoll) < time.Second {
-			continue
+		if needGesturePoll && time.Since(lastGesturePoll) >= 2*time.Second {
+			lastGesturePoll = time.Now()
+			a.pollGestureState()
 		}
-		lastInputPoll = time.Now()
+
+		nextWait := func(d time.Duration) {
+			if needGesturePoll && d > 2*time.Second {
+				d = 2 * time.Second
+			}
+			timer.Reset(d)
+		}
 
 		var current string
 		var err error
 		mygo.RunOnMain(func() { current, err = tis.Current() })
 		if err != nil {
+			nextWait(5 * time.Second)
 			continue
 		}
 		if a.debug {
@@ -682,18 +727,18 @@ func (a *app) loop() {
 		a.scheduleReload()
 		if current == target {
 			misses, awaiting, nextTry = 0, time.Time{}, time.Time{}
+			if locked && burstIdx < len(burstDelays) {
+				d := burstDelays[burstIdx]
+				burstIdx++
+				nextWait(d)
+			} else {
+				nextWait(30 * time.Second)
+			}
 			continue
 		}
-		if !locked || target == "" {
-			continue
-		}
-		// A source that is no longer installed (uninstalled, or disabled in
-		// System Settings) cannot be selected: retrying it every 120ms would
-		// only log and fail, so the menu says so instead (see refresh).
-		a.mu.Lock()
-		installed := a.names[target] != ""
-		a.mu.Unlock()
-		if !installed {
+		if !locked || target == "" || !installed {
+			misses, awaiting, nextTry = 0, time.Time{}, time.Time{}
+			nextWait(30 * time.Second)
 			continue
 		}
 		if !awaiting.IsZero() {
@@ -709,7 +754,12 @@ func (a *app) loop() {
 				log.Printf("%s came back, trying again in %s", target, time.Until(nextTry).Round(time.Millisecond))
 			}
 		}
-		if time.Now().Before(nextTry) {
+		if now := time.Now(); now.Before(nextTry) {
+			d := nextTry.Sub(now)
+			if d < 50*time.Millisecond {
+				d = 50 * time.Millisecond
+			}
+			nextWait(d)
 			continue
 		}
 		var selErr error
@@ -722,12 +772,14 @@ func (a *app) loop() {
 		}
 		if selErr != nil {
 			a.fail(selErr.Error())
+			nextWait(2 * time.Second)
 			continue
 		}
 		awaiting = time.Now()
 		if a.debug {
 			log.Printf("selected %q", target)
 		}
+		nextWait(150 * time.Millisecond)
 	}
 }
 
@@ -1211,6 +1263,21 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		a.lastHUDDetail = ""
 		a.lastHUDMatched = false
 		a.gestureMu.Unlock()
+
+	case "input_source_changed":
+		a.wakeInputLoop()
+
+	case "frontmost_app_changed":
+		if ev.BundleID != "" {
+			a.mu.Lock()
+			changed := a.lastFrontApp.BundleID != ev.BundleID
+			a.lastFrontApp = gesturemod.AppInfo{BundleID: ev.BundleID, Name: ev.Extra}
+			a.mu.Unlock()
+			if changed {
+				mygo.RunOnMain(a.update)
+			}
+		}
+		a.wakeInputLoop()
 
 	case "ble_status_changed":
 		go a.syncControlCenter()
@@ -1882,7 +1949,7 @@ func (a *app) batteryLoop() {
 	for {
 		st := a.state()
 		interval := 15 * time.Second
-		if st.cfg.Battery.Enabled || st.batteryTopUp || st.batteryCal.IsActive() || st.batteryInfo.IsCharging {
+		if st.batteryTopUp || st.batteryCal.IsActive() || st.batteryInfo.IsCharging {
 			interval = 5 * time.Second
 		}
 		timer := time.NewTimer(interval)
