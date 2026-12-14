@@ -44,10 +44,10 @@ func (a *app) runCapture(action string) {
 	if svc == nil {
 		return
 	}
-	base := strings.TrimSuffix(action, "Hotkey")
-	if gs != nil && (base == "capture" || base == "qr") && gs.IsControlCenterVisible() {
+	// Keep the panel key until the screenshot overlay covers the frozen desktop.
+	if gs != nil && (action == "capture" || action == "qr" || action == "qrHotkey") && gs.IsControlCenterVisible() {
 		_ = gs.HideControlCenter()
-		action = base
+		action = strings.TrimSuffix(action, "Hotkey")
 	}
 	svc.Run(action)
 }

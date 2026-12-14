@@ -3,6 +3,25 @@ import XCTest
 @testable import Capture
 
 final class SelectionTests: XCTestCase {
+    @MainActor func testControlCenterUsesFrozenFrameOnlyWhileVisible() throws {
+        final class TestPanel: NSPanel {
+            var shown = false
+            override var isVisible: Bool { shown }
+        }
+        _ = NSApplication.shared
+        let panel = TestPanel(contentRect: CGRect(x: 0, y: 0, width: 320, height: 480),
+                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        panel.level = .popUpMenu
+        panel.shown = true
+        XCTAssertNil(SelectionTarget.controlCenter(in: [panel]))
+        panel.identifier = NSUserInterfaceItemIdentifier("dev.sgaxun.tack.controlCenter")
+        let target = try XCTUnwrap(SelectionTarget.controlCenter(in: [panel]))
+        panel.shown = false
+        XCTAssertNil(SelectionTarget.controlCenter(in: [panel]))
+        XCTAssertEqual(target.frame, panel.frame)
+        XCTAssertNil(target.window)
+    }
+
     func testLiveToolbarAlignsWithSelectionAndClampsToScreen() {
         let screen = CGRect(x: 0, y: 0, width: 1280, height: 800)
         let size = CGSize(width: 610, height: 84)

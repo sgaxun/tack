@@ -370,10 +370,14 @@ final class SelectionSession {
     private func choose(_ target: SelectionTarget) {
         selection = target.frame
         windowSelected = true
+        guard let window = target.window else {
+            crop()
+            return
+        }
         update()
         let includeCursor = cursor
         pending = Task { [weak self] in
-            let image = try? await SelectionCapture.window(target, cursor: includeCursor)
+            let image = try? await SelectionCapture.window(window, cursor: includeCursor)
             guard !Task.isCancelled, let self else { return }
             self.pending = nil
             if let image {

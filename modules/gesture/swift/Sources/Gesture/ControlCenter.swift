@@ -209,6 +209,8 @@ final class ControlCenterController: NSObject {
             backing: .buffered,
             defer: false
         )
+        // SelectionCapture recognizes this floating panel in the frozen desktop.
+        p.identifier = NSUserInterfaceItemIdentifier("dev.sgaxun.tack.controlCenter")
         p.level = .popUpMenu
         p.isFloatingPanel = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]

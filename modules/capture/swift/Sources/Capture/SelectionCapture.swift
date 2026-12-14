@@ -49,7 +49,16 @@ struct SelectionDisplay {
 
 struct SelectionTarget {
     let frame: CGRect
-    let window: SCWindow
+    // A transient panel disappears when the selection overlay takes focus.
+    let window: SCWindow?
+
+    @MainActor
+    static func controlCenter(in windows: [NSWindow]) -> SelectionTarget? {
+        guard let panel = windows.first(where: {
+            $0.identifier?.rawValue == "dev.sgaxun.tack.controlCenter" && $0.isVisible
+        }) else { return nil }
+        return SelectionTarget(frame: panel.frame, window: nil)
+    }
 }
 
 enum SelectionCapture {
@@ -67,12 +76,15 @@ enum SelectionCapture {
         }
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                               kCGNullWindowID) as? [[String: Any]] ?? []
-        let targets = list.compactMap { entry -> SelectionTarget? in
+        var targets = list.compactMap { entry -> SelectionTarget? in
             guard let id = entry[kCGWindowNumber as String] as? CGWindowID,
                   let window = windows[id],
                   window.frame.width > 1, window.frame.height > 1 else { return nil }
             return SelectionTarget(frame: SelectionGeometry.appKit(window.frame, primaryTop: primary.frame.maxY),
                                    window: window)
+        }
+        if let panel = SelectionTarget.controlCenter(in: NSApp.windows) {
+            targets.insert(panel, at: 0)
         }
         let displays = try await withThrowingTaskGroup(of: SelectionDisplay.self) { group in
             for screen in screens {
@@ -94,8 +106,8 @@ enum SelectionCapture {
         return (displays, targets)
     }
 
-    static func window(_ target: SelectionTarget, cursor: Bool) async throws -> CGImage {
-        try await capture(SCContentFilter(desktopIndependentWindow: target.window), cursor: cursor)
+    static func window(_ window: SCWindow, cursor: Bool) async throws -> CGImage {
+        try await capture(SCContentFilter(desktopIndependentWindow: window), cursor: cursor)
     }
 
     private static func capture(_ filter: SCContentFilter, cursor: Bool) async throws -> CGImage {

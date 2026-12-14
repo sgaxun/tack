@@ -2,8 +2,48 @@ package main
 
 import (
 	"tack/internal/capture"
+	capturemod "tack/modules/capture"
+	gesturemod "tack/modules/gesture"
 	"testing"
 )
+
+type captureRecorder struct {
+	capturemod.Service
+	action string
+}
+
+func (r *captureRecorder) Run(action string) { r.action = action }
+
+type capturePanel struct {
+	gesturemod.Service
+	visible bool
+}
+
+func (p *capturePanel) IsControlCenterVisible() bool { return p.visible }
+func (p *capturePanel) HideControlCenter() error {
+	p.visible = false
+	return nil
+}
+
+func TestCapturePanelVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		action, want string
+		visible      bool
+	}{
+		{"captureHotkey", "captureHotkey", true},
+		{"capture", "capture", false},
+		{"qrHotkey", "qr", false},
+		{"qr", "qr", false},
+	} {
+		panel := &capturePanel{visible: true}
+		recorder := &captureRecorder{}
+		a := &app{gestureSvc: panel, captureSvc: recorder}
+		a.runCapture(tc.action)
+		if panel.visible != tc.visible || recorder.action != tc.want {
+			t.Errorf("%s: visible=%t, dispatched=%s", tc.action, panel.visible, recorder.action)
+		}
+	}
+}
 
 func TestCaptureShelfStartsOff(t *testing.T) {
 	t.Setenv("TACK_CONFIG", t.TempDir()+"/config.json")
