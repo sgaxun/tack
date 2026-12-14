@@ -440,4 +440,117 @@ final class AnnotationCanvasTests: XCTestCase {
         actions.forEach { canvas.performAction($0) }
         XCTAssertEqual(received, actions)
     }
+
+    @MainActor func testDoubleClickFinishesWithActiveToolsAndNonEditableMarks() {
+        let canvas = makeCanvas()
+        var actions: [String] = []
+        canvas.onAction = { actions.append($0) }
+
+        for tool in [AnnotationTool.rectangle, .arrow, .pen, .eraser] {
+            canvas.choose(tool)
+            canvas.begin(CGPoint(x: 30, y: 30), clicks: 1)
+            canvas.begin(CGPoint(x: 30, y: 30), clicks: 2)
+            canvas.complete()
+            XCTAssertEqual(actions, ["doubleClick"], "\(tool)")
+            XCTAssertTrue(canvas.marks.isEmpty, "\(tool)")
+            actions.removeAll()
+        }
+
+        canvas.choose(.rectangle)
+        canvas.begin(CGPoint(x: 10, y: 10))
+        canvas.update(CGPoint(x: 80, y: 60))
+        canvas.complete()
+        canvas.begin(CGPoint(x: 10, y: 30), clicks: 1)
+        canvas.begin(CGPoint(x: 10, y: 30), clicks: 2)
+        XCTAssertEqual(actions, ["doubleClick"])
+        XCTAssertEqual(canvas.marks.count, 1)
+
+        actions.removeAll()
+        canvas.choose(.text)
+        canvas.begin(CGPoint(x: 20, y: 35))
+        (canvas.subviews.first as? NSTextView)?.string = "标签"
+        _ = canvas.rendered()
+        canvas.begin(CGPoint(x: 25, y: 25), clicks: 1)
+        canvas.begin(CGPoint(x: 25, y: 25), clicks: 2)
+        XCTAssertTrue(actions.isEmpty)
+        XCTAssertTrue(canvas.subviews.contains { $0 is NSTextView })
+        _ = canvas.rendered()
+
+        actions.removeAll()
+        canvas.choose(.number)
+        canvas.configure(MarkOptions(notes: true))
+        canvas.begin(CGPoint(x: 90, y: 40))
+        (canvas.subviews.first as? NSTextView)?.string = "说明"
+        _ = canvas.rendered()
+        canvas.begin(CGPoint(x: 90, y: 40), clicks: 1)
+        canvas.begin(CGPoint(x: 90, y: 40), clicks: 2)
+        XCTAssertTrue(actions.isEmpty)
+        XCTAssertTrue(canvas.subviews.contains { $0 is NSTextView })
+    }
+
+    @MainActor func testDoubleClickWithCounterAndTextTools() throws {
+        let canvas = makeCanvas()
+        var actions: [String] = []
+        canvas.onAction = { actions.append($0) }
+
+        canvas.choose(.number)
+        canvas.begin(CGPoint(x: 40, y: 40), clicks: 1)
+        canvas.begin(CGPoint(x: 40, y: 40), clicks: 2)
+        XCTAssertEqual(actions, ["doubleClick"])
+        XCTAssertTrue(canvas.marks.isEmpty)
+
+        actions.removeAll()
+        canvas.configure(MarkOptions(notes: true))
+        canvas.begin(CGPoint(x: 40, y: 40), clicks: 1)
+        canvas.begin(CGPoint(x: 40, y: 40), clicks: 2)
+        XCTAssertEqual(actions, ["doubleClick"])
+        XCTAssertTrue(canvas.marks.isEmpty)
+        XCTAssertFalse(canvas.subviews.contains { $0 is NSTextView })
+
+        actions.removeAll()
+        canvas.configure(MarkOptions(notes: false))
+        canvas.begin(CGPoint(x: 50, y: 40), clicks: 1)
+        canvas.choose(nil)
+        canvas.begin(CGPoint(x: 50, y: 40), clicks: 1)
+        canvas.begin(CGPoint(x: 50, y: 40), clicks: 2)
+        XCTAssertEqual(actions, ["doubleClick"])
+        XCTAssertEqual(canvas.marks.count, 1)
+
+        actions.removeAll()
+        let session = SelectionSession()
+        let panel = SelectionPanel(frame: canvas.frame, session: session)
+        panel.alphaValue = 0
+        defer { panel.orderOut(nil); panel.close(); withExtendedLifetime(session) {} }
+        panel.surface.addSubview(canvas)
+        panel.orderFront(nil)
+        canvas.choose(.text)
+        func click(_ clicks: Int, at point: CGPoint) throws {
+            let down = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: clicks,
+                clickCount: clicks, pressure: 1))
+            let up = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseUp, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: clicks,
+                clickCount: clicks, pressure: 0))
+            panel.sendEvent(down)
+            panel.sendEvent(up)
+        }
+        let point = CGPoint(x: 20, y: 50)
+        try click(1, at: point)
+        let editor = try XCTUnwrap(canvas.subviews.first as? NSTextView)
+        XCTAssertTrue(editor.string.isEmpty)
+        try click(2, at: point)
+        XCTAssertEqual(actions, ["doubleClick"])
+        XCTAssertFalse(canvas.subviews.contains { $0 is NSTextView })
+
+        actions.removeAll()
+        try click(1, at: point)
+        let populated = try XCTUnwrap(canvas.subviews.first as? NSTextView)
+        populated.string = "文本"
+        XCTAssertFalse(canvas.doubleClickEmptyEditor(populated))
+        try click(2, at: point)
+        XCTAssertTrue(actions.isEmpty)
+        XCTAssertTrue(populated.superview === canvas || canvas.marks.last?.text == "文本")
+    }
 }

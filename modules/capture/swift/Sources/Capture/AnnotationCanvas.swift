@@ -43,6 +43,7 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
     private var selected: Int?
     private var editor: NSTextView?
     private var creatingCounter = false
+    private var freshCounter: Int?
     private var editorAnchor = CGPoint.zero
     private var editingImage: Bool?
     private var past: [[AnnotationMark]] = []
@@ -219,6 +220,7 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
         endEditing(cancel: true)
         drag = nil
         selected = nil
+        freshCounter = nil
         tool = nil
         marks.removeAll()
         past.removeAll()
@@ -394,6 +396,14 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
     }
 
     func begin(_ point: CGPoint, clicks: Int = 1) {
+        let previousFreshCounter = freshCounter
+        freshCounter = nil
+        if clicks == 2, creatingCounter, let i = selected, i == previousFreshCounter,
+           editor?.string.isEmpty == true, marks[i].contains(point) {
+            endEditing(cancel: true)
+            performAction("doubleClick")
+            return
+        }
         endEditing()
         window?.makeFirstResponder(self)
         defer { refresh() }
@@ -404,25 +414,41 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
         }
         if tool == .eraser {
             selected = nil
+            if clicks == 2 && hit == nil {
+                performAction("doubleClick")
+                return
+            }
             drag = (.erase, point, marks)
             if let hit { marks.remove(at: hit) }
             return
         }
         if let selected, let handle = marks[selected].handle(at: point) {
+            if clicks == 2 {
+                performAction("doubleClick")
+                return
+            }
             drag = (.resize(handle), point, marks)
             return
         }
         selected = hit
         if let hit {
+            if clicks == 2, hit == previousFreshCounter, marks[hit].tool == .number {
+                marks = past.popLast() ?? marks
+                selected = nil
+                performAction("doubleClick")
+                return
+            }
             color = marks[hit].color
             width = marks[hit].width
             if clicks >= 2 && marks[hit].tool == .text { edit(point: marks[hit].points[0]) }
             else if clicks >= 2 && marks[hit].tool == .number && marks[hit].options.notes {
                 edit(point: marks[hit].points[0])
             }
+            else if clicks == 2 { performAction("doubleClick") }
             else { drag = (.move, point, marks) }
             return
         }
+        if clicks == 2 { performAction("doubleClick"); return }
         guard let tool else { return }
         if tool == .text { edit(point: point); return }
         var mark = AnnotationMark(tool: tool, points: [point, point], color: color, width: width)
@@ -430,6 +456,7 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
         if tool == .number {
             creatingCounter = mark.options.notes
             if !creatingCounter { record(marks) }
+            freshCounter = marks.count
         } else {
             drag = (.create, point, marks)
         }
@@ -439,6 +466,13 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
             renumber()
             if creatingCounter { edit(point: point) }
         }
+    }
+
+    func doubleClickEmptyEditor(_ view: NSTextView) -> Bool {
+        guard view === editor, selected == nil, view.string.isEmpty else { return false }
+        endEditing(cancel: true)
+        performAction("doubleClick")
+        return true
     }
 
     func update(_ point: CGPoint, shift: Bool = false) {
@@ -512,6 +546,7 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
         endEditing()
         complete()
         selected = nil
+        freshCounter = nil
         tool = tool == value ? nil : value
         window?.makeFirstResponder(self)
         refresh()
@@ -539,6 +574,7 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
     func configure(_ options: MarkOptions) {
         endEditing()
         complete()
+        freshCounter = nil
         guard let target = styleTool else { return }
         defaultsByTool[target] = options
         if let selected, marks[selected].options != options {
@@ -565,6 +601,7 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
     func style(color newColor: NSColor? = nil, width newWidth: CGFloat? = nil) {
         endEditing()
         complete()
+        freshCounter = nil
         color = newColor ?? color
         width = newWidth ?? width
         if let i = selected {
@@ -578,6 +615,7 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
     func performAction(_ action: String) {
         endEditing()
         complete()
+        freshCounter = nil
         defer { refresh() }
         switch action {
         case "undo":
@@ -674,6 +712,7 @@ final class AnnotationCanvas: NSView, NSTextViewDelegate {
     func textDidEndEditing(_ notification: Notification) { endEditing() }
 
     private func endEditing(cancel: Bool = false) {
+        freshCounter = nil
         guard let field = editor else { return }
         editor = nil
         field.delegate = nil

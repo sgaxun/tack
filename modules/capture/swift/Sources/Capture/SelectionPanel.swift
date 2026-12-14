@@ -111,6 +111,10 @@ final class SelectionPanel: NSPanel {
             makeKey()
             if event.clickCount == 2, surface.hitTest(event.locationInWindow) is NSClipView,
                session.doubleClickInEditor(event.locationInWindow) { return }
+            if event.clickCount == 2,
+               let textView = surface.hitTest(event.locationInWindow) as? NSTextView,
+               let canvas = textView.superview as? AnnotationCanvas,
+               canvas.doubleClickEmptyEditor(textView) { return }
             if session.space {
                 session.down(convertPoint(toScreen: event.locationInWindow), clicks: 1)
                 return
