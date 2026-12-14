@@ -177,19 +177,20 @@ func TestNativeButtonConfigAndSummary(t *testing.T) {
 	a.load()
 
 	native := a.toNativeGestureConfig(a.cfg.Gesture)
-	if !native.ButtonsEnabled || !native.InterceptMiddle || !native.InterceptBack || !native.InterceptForward || !native.DivertLogiModeShift {
-		t.Fatalf("expected all button intercepts enabled by default, got %+v", native)
+	if native.ButtonsEnabled || native.InterceptMiddle || native.InterceptBack || native.InterceptForward || native.DivertLogiModeShift {
+		t.Fatalf("expected all button intercepts disabled by default, got %+v", native)
 	}
 
-	// Disable back button and verify native config reflects it.
+	// Enable buttons and verify native config reflects them.
+	a.cfg.Gesture.ButtonsEnabled = true
 	for i := range a.cfg.Gesture.Buttons {
-		if a.cfg.Gesture.Buttons[i].Button == gesture.ButtonBack {
-			a.cfg.Gesture.Buttons[i].Enabled = false
+		if a.cfg.Gesture.Buttons[i].Button != gesture.ButtonBack {
+			a.cfg.Gesture.Buttons[i].Enabled = true
 		}
 	}
 	native = a.toNativeGestureConfig(a.cfg.Gesture)
-	if native.InterceptBack {
-		t.Errorf("expected InterceptBack = false after disabling ButtonBack")
+	if !native.ButtonsEnabled || !native.InterceptMiddle || native.InterceptBack || !native.InterceptForward || !native.DivertLogiModeShift {
+		t.Errorf("expected enabled buttons except back in native config, got %+v", native)
 	}
 
 	if got := buttonActionSummary(gesture.ButtonRule{Action: gesture.ActionSystem, SystemAction: gesture.SystemSpaceLeft}); got != "桌面向左" {
@@ -197,6 +198,41 @@ func TestNativeButtonConfigAndSummary(t *testing.T) {
 	}
 	if got := buttonActionSummary(gesture.ButtonRule{Action: gesture.ActionShortcut, Shortcut: "F8"}); got != "F8" {
 		t.Errorf("buttonActionSummary(F8) = %q, want F8", got)
+	}
+
+	// Per-device mouse profiles bridge accurately to NativeConfig.
+	a.cfg.Gesture.MouseProfiles = []gesture.MouseProfile{
+		{
+			Product:        "MX Master 3S",
+			IsLogitech:     true,
+			ReverseScroll:  true,
+			ScrollSpeed:    2.0,
+			ButtonsEnabled: true,
+			Buttons: []gesture.ButtonRule{
+				{Button: gesture.ButtonMiddle, Enabled: true},
+				{Button: gesture.ButtonLogiModeShift, Enabled: true},
+				{Button: gesture.ButtonLogiGesture, Enabled: true},
+			},
+		},
+		{
+			Product:        "Keychron M3",
+			ReverseScroll:  false,
+			ScrollSpeed:    1.5,
+			ButtonsEnabled: true,
+			Buttons: []gesture.ButtonRule{
+				{Button: gesture.MouseButtonID("button_5"), Enabled: true},
+			},
+		},
+	}
+	native = a.toNativeGestureConfig(a.cfg.Gesture)
+	if len(native.MouseProfiles) != 2 {
+		t.Fatalf("len(native.MouseProfiles) = %d, want 2", len(native.MouseProfiles))
+	}
+	if native.MouseProfiles[0].Product != "MX Master 3S" || len(native.MouseProfiles[0].DivertLogiCIDs) != 2 {
+		t.Fatalf("unexpected Logitech native profile: %+v", native.MouseProfiles[0])
+	}
+	if native.MouseProfiles[1].Product != "Keychron M3" || len(native.MouseProfiles[1].InterceptButtons) != 1 || native.MouseProfiles[1].InterceptButtons[0] != 5 {
+		t.Fatalf("unexpected non-Logitech native profile: %+v", native.MouseProfiles[1])
 	}
 }
 

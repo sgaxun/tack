@@ -796,6 +796,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	screenRecInitial := false
 	logiStatusInitial := "未检测到罗技 HID++ 鼠标"
 	var runningInitial []gesturemod.AppInfo
+	var initialLiveMice []gesturemod.MouseDeviceInfo
 	if a.gestureSvc != nil {
 		trustedInitial = a.gestureSvc.IsTrusted()
 		inputTrustedInitial = a.gestureSvc.IsInputMonitoringTrusted()
@@ -804,6 +805,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			logiStatusInitial = st
 		}
 		runningInitial = a.gestureSvc.RunningApps()
+		initialLiveMice = a.gestureSvc.ConnectedMice()
 	}
 
 	iconCache := make(map[string]*ui.Bitmap)
@@ -868,6 +870,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	a.settingsInputTrusted = inputTrustedSig
 	logiStatusSig := ui.NewSignal(logiStatusInitial)
 	a.settingsLogiStatus = logiStatusSig
+	mouseLiveDevsSig := ui.NewSignalFunc(initialLiveMice, deepEqual)
+	a.settingsMouseDevices = mouseLiveDevsSig
 
 	tabSig := ui.NewSignal(initialTab)
 	a.settingsTabSig = tabSig
@@ -1215,51 +1219,74 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	}
 	pinnedAppsSig := ui.NewSignalFunc(clonePinned(cfg.PinnedApps), deepEqual)
 	buttonsSig := ui.NewSignalFunc(cloneButtonRules(cfg.Buttons), deepEqual)
-	type buttonEditSignals struct {
-		id        gesture.MouseButtonID
-		title     string
-		subtitle  string
-		enabled   *ui.Signal[bool]
-		actionIdx *ui.Signal[int]
-		shortcut  *ui.Signal[string]
-		sysLabel  *ui.Signal[string]
-		command   *ui.Signal[string]
+	mouseProfilesSig := ui.NewSignalFunc(gesture.CloneMouseProfiles(cfg.MouseProfiles), deepEqual)
+	initialSelectedMouse := ""
+	if len(initialLiveMice) > 0 {
+		initialSelectedMouse = initialLiveMice[0].Product
+	} else if len(cfg.MouseProfiles) > 0 {
+		initialSelectedMouse = cfg.MouseProfiles[0].Product
 	}
-	buttonSpecs := []struct {
-		id       gesture.MouseButtonID
-		title    string
-		subtitle string
-	}{
-		{gesture.ButtonMiddle, "滚轮中键", "标准中键（button 2）"},
-		{gesture.ButtonForward, "前侧键", "标准前侧键（button 4）"},
-		{gesture.ButtonBack, "后侧键", "标准后侧键（button 3）"},
-		{gesture.ButtonLogiModeShift, "模式切换键（罗技）", "罗技 HID++ 2.0（需退出 Logi Options+）"},
+	mouseSelectedKeySig := ui.NewSignal(initialSelectedMouse)
+
+	type mouseListItem struct {
+		Product         string
+		VendorID        int
+		ProductID       int
+		Transport       string
+		Online          bool
+		IsLogitech      bool
+		LogiHIDPPReady  bool
+		LogiPermDenied  bool
+		LogiSpecialCIDs []int
+		HasProfile      bool
 	}
-	buttonEditors := make([]buttonEditSignals, len(buttonSpecs))
-	for i, sp := range buttonSpecs {
-		r, _ := gesture.FindButtonRule(cfg.Buttons, sp.id)
-		actIdx := 0
-		switch r.Action {
-		case gesture.ActionSystem:
-			actIdx = 1
-		case gesture.ActionCommand:
-			actIdx = 2
+	mouseMergedDevsMemo := ui.NewMemoFunc(func() []mouseListItem {
+		live := mouseLiveDevsSig.Get()
+		saved := mouseProfilesSig.Get()
+		savedSet := make(map[string]gesture.MouseProfile, len(saved))
+		for _, p := range saved {
+			savedSet[strings.ToLower(strings.TrimSpace(p.Product))] = p
 		}
-		sysAct := r.SystemAction
-		if sysAct == "" {
-			sysAct = gesture.SystemQuitApp
+		seen := make(map[string]bool, len(live)+len(saved))
+		out := make([]mouseListItem, 0, len(live)+len(saved))
+		for _, m := range live {
+			key := strings.ToLower(strings.TrimSpace(m.Product))
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			_, hasProf := savedSet[key]
+			out = append(out, mouseListItem{
+				Product:         m.Product,
+				VendorID:        m.VendorID,
+				ProductID:       m.ProductID,
+				Transport:       m.Transport,
+				Online:          true,
+				IsLogitech:      m.IsLogitech,
+				LogiHIDPPReady:  m.LogiHIDPPReady,
+				LogiPermDenied:  m.LogiPermDenied,
+				LogiSpecialCIDs: append([]int(nil), m.LogiSpecialCIDs...),
+				HasProfile:      hasProf,
+			})
 		}
-		buttonEditors[i] = buttonEditSignals{
-			id:        sp.id,
-			title:     sp.title,
-			subtitle:  sp.subtitle,
-			enabled:   ui.NewSignal(r.Enabled),
-			actionIdx: ui.NewSignal(actIdx),
-			shortcut:  ui.NewSignal(r.Shortcut),
-			sysLabel:  ui.NewSignal(gesture.FormatSystemAction(sysAct)),
-			command:   ui.NewSignal(r.Command),
+		for _, p := range saved {
+			key := strings.ToLower(strings.TrimSpace(p.Product))
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, mouseListItem{
+				Product:    p.Product,
+				VendorID:   p.VendorID,
+				ProductID:  p.ProductID,
+				Transport:  p.Transport,
+				Online:     false,
+				IsLogitech: p.IsLogitech || p.VendorID == 0x046D,
+				HasProfile: true,
+			})
 		}
-	}
+		return out
+	}, deepEqual)
 
 	// Tab 2 state: general, import/export, exclusions, software update
 	enabledSig := ui.NewSignal(cfg.Enabled)
@@ -1515,31 +1542,6 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 	syncingEditor := false
 	syncingGeneral := false
-	syncingButtons := false
-
-	loadButtonsToSignals := func(buttons []gesture.ButtonRule) {
-		syncingButtons = true
-		defer func() { syncingButtons = false }()
-		for _, ed := range buttonEditors {
-			r, _ := gesture.FindButtonRule(buttons, ed.id)
-			ed.enabled.Set(r.Enabled)
-			switch r.Action {
-			case gesture.ActionSystem:
-				ed.actionIdx.Set(1)
-			case gesture.ActionCommand:
-				ed.actionIdx.Set(2)
-			default:
-				ed.actionIdx.Set(0)
-			}
-			sysAct := r.SystemAction
-			if sysAct == "" {
-				sysAct = gesture.SystemQuitApp
-			}
-			ed.sysLabel.Set(gesture.FormatSystemAction(sysAct))
-			ed.shortcut.Set(r.Shortcut)
-			ed.command.Set(r.Command)
-		}
-	}
 
 	persistConfig := func() {
 		next := gesture.Config{
@@ -1558,6 +1560,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			Buttons:              cloneButtonRules(buttonsSig.Peek()),
 			ReverseScroll:        reverseScrollSig.Peek(),
 			ScrollSpeed:          scrollSpeedOptions[scrollSpeedIdxSig.Peek()],
+			MouseProfiles:        gesture.CloneMouseProfiles(mouseProfilesSig.Peek()),
 			SwitcherShortcut:     switcherShortcutSig.Peek(),
 			SwitcherShortcutMode: switcherModeSig.Peek(),
 			PinnedApps:           clonePinned(pinnedAppsSig.Peek()),
@@ -1654,7 +1657,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		syncingGeneral = false
 
 		buttonsSig.Set(cloneButtonRules(next.Buttons))
-		loadButtonsToSignals(next.Buttons)
+		mouseProfilesSig.Set(gesture.CloneMouseProfiles(next.MouseProfiles))
 
 		rulesSig.Set(cloneRules(next.Rules))
 		scopeBundleSig.Set("")
@@ -1697,7 +1700,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		syncingGeneral = false
 
 		buttonsSig.Set(cloneButtonRules(next.Buttons))
-		loadButtonsToSignals(next.Buttons)
+		mouseProfilesSig.Set(gesture.CloneMouseProfiles(next.MouseProfiles))
 	}
 
 	a.settingsUpdateSync = func(ust updateState) {
@@ -1712,6 +1715,167 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		inputLockedIDSig.Set(lockedID)
 		inputCurrentSig.Set(current)
 		inputSourcesSig.Set(append([]tis.Source(nil), sources...))
+	}
+	findLiveMouse := func(product string) (mouseListItem, bool) {
+		want := strings.ToLower(strings.TrimSpace(product))
+		if want == "" {
+			return mouseListItem{}, false
+		}
+		for _, m := range mouseMergedDevsMemo.Get() {
+			if strings.ToLower(strings.TrimSpace(m.Product)) == want {
+				return m, true
+			}
+		}
+		return mouseListItem{}, false
+	}
+
+	resolveMouseUI := func(product string) (rev bool, speed float64, btnsEn bool, btns []gesture.ButtonRule, isCustom bool) {
+		if strings.TrimSpace(product) != "" {
+			if prof, ok := gesture.FindMouseProfile(mouseProfilesSig.Get(), product); ok {
+				sp := prof.ScrollSpeed
+				if sp <= 0 {
+					sp = 1.0
+				}
+				return prof.ReverseScroll, sp, prof.ButtonsEnabled, cloneButtonRules(prof.Buttons), true
+			}
+		}
+		return reverseScrollSig.Get(), scrollSpeedOptions[scrollSpeedIdxSig.Get()], buttonsEnabledSig.Get(), cloneButtonRules(buttonsSig.Get()), false
+	}
+
+	mutateSelectedMouse := func(product string, fn func(rev *bool, speed *float64, btnsEn *bool, btns *[]gesture.ButtonRule)) {
+		trimmed := strings.TrimSpace(product)
+		if trimmed == "" {
+			rev := reverseScrollSig.Peek()
+			sp := scrollSpeedOptions[scrollSpeedIdxSig.Peek()]
+			btnsEn := buttonsEnabledSig.Peek()
+			btns := cloneButtonRules(buttonsSig.Peek())
+			fn(&rev, &sp, &btnsEn, &btns)
+			syncingGeneral = true
+			reverseScrollSig.Set(rev)
+			scrollSpeedIdxSig.Set(scrollSpeedToIdx(sp))
+			buttonsEnabledSig.Set(btnsEn)
+			buttonsSig.Set(btns)
+			syncingGeneral = false
+			persistConfig()
+			return
+		}
+		list := gesture.CloneMouseProfiles(mouseProfilesSig.Peek())
+		idx := -1
+		for i := range list {
+			if strings.EqualFold(strings.TrimSpace(list[i].Product), trimmed) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			// Initialize new per-device profile from global defaults + device metadata
+			var liveInfo mouseListItem
+			for _, m := range mouseMergedDevsMemo.Peek() {
+				if strings.EqualFold(strings.TrimSpace(m.Product), trimmed) {
+					liveInfo = m
+					break
+				}
+			}
+			initBtns := gesture.DefaultStandardButtonRules()
+			if liveInfo.IsLogitech {
+				cids := liveInfo.LogiSpecialCIDs
+				if len(cids) == 0 {
+					cids = []int{0x00C4}
+				}
+				for _, cid := range cids {
+					initBtns = append(initBtns, gesture.DefaultButtonRuleForID(gesture.LogiCIDButtonID(cid)))
+				}
+			}
+			list = append(list, gesture.MouseProfile{
+				Product:        trimmed,
+				VendorID:       liveInfo.VendorID,
+				ProductID:      liveInfo.ProductID,
+				Transport:      liveInfo.Transport,
+				IsLogitech:     liveInfo.IsLogitech,
+				ReverseScroll:  reverseScrollSig.Peek(),
+				ScrollSpeed:    scrollSpeedOptions[scrollSpeedIdxSig.Peek()],
+				ButtonsEnabled: buttonsEnabledSig.Peek(),
+				Buttons:        initBtns,
+			})
+			idx = len(list) - 1
+		}
+		p := &list[idx]
+		if p.ScrollSpeed <= 0 {
+			p.ScrollSpeed = 1.0
+		}
+		btns := cloneButtonRules(p.Buttons)
+		fn(&p.ReverseScroll, &p.ScrollSpeed, &p.ButtonsEnabled, &btns)
+		p.Buttons = btns
+		mouseProfilesSig.Set(list)
+		persistConfig()
+	}
+
+	buildDisplayButtonsForMouse := func(sel string) []gesture.ButtonRule {
+		_, _, _, savedBtns, _ := resolveMouseUI(sel)
+		live, hasLive := findLiveMouse(sel)
+
+		byID := make(map[gesture.MouseButtonID]gesture.ButtonRule, len(savedBtns))
+		for _, r := range savedBtns {
+			byID[r.Button] = r
+		}
+		var out []gesture.ButtonRule
+		added := make(map[gesture.MouseButtonID]bool)
+		addID := func(id gesture.MouseButtonID) {
+			if id == "" || added[id] {
+				return
+			}
+			added[id] = true
+			if r, ok := byID[id]; ok {
+				out = append(out, r)
+			} else {
+				out = append(out, gesture.DefaultButtonRuleForID(id))
+			}
+		}
+
+		// 1. Always show standard 3 buttons
+		addID(gesture.ButtonMiddle)
+		addID(gesture.ButtonForward)
+		addID(gesture.ButtonBack)
+
+		// 2. Extra standard buttons recorded by the user (button_5 .. button_31)
+		for _, r := range savedBtns {
+			if n, ok := gesture.ParseStandardButtonNumber(r.Button); ok && n >= 5 {
+				addID(r.Button)
+			}
+		}
+
+		// 3. Logitech HID++ special buttons
+		if strings.TrimSpace(sel) == "" {
+			// Global default profile
+			addID(gesture.ButtonLogiModeShift)
+			for _, r := range savedBtns {
+				if gesture.IsLogiButtonID(r.Button) {
+					addID(r.Button)
+				}
+			}
+		} else if hasLive && live.IsLogitech {
+			if len(live.LogiSpecialCIDs) > 0 {
+				for _, cid := range live.LogiSpecialCIDs {
+					addID(gesture.LogiCIDButtonID(cid))
+				}
+			} else {
+				// HID++ enumeration pending or Input Monitoring not yet granted
+				addID(gesture.ButtonLogiModeShift)
+				for _, r := range savedBtns {
+					if gesture.IsLogiButtonID(r.Button) {
+						addID(r.Button)
+					}
+				}
+			}
+		} else if !hasLive {
+			// Offline saved profile: show any Logitech buttons already saved in it
+			for _, r := range savedBtns {
+				if gesture.IsLogiButtonID(r.Button) {
+					addID(r.Button)
+				}
+			}
+		}
+		return out
 	}
 
 	scopeLabelsMemo := ui.NewMemoFunc(func() []string {
@@ -2027,14 +2191,24 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 					})
 
 					ui.Show(func() bool {
-						if !buttonsEnabledSig.Get() {
+						if inputTrustedSig.Get() {
 							return false
 						}
-						r, ok := gesture.FindButtonRule(buttonsSig.Get(), gesture.ButtonLogiModeShift)
-						if !ok || !r.Enabled {
+						var logiProducts []string
+						for _, m := range mouseLiveDevsSig.Get() {
+							if m.IsLogitech && m.Product != "" {
+								logiProducts = append(logiProducts, m.Product)
+							}
+						}
+						if len(logiProducts) == 0 {
 							return false
 						}
-						return !inputTrustedSig.Get() || strings.Contains(logiStatusSig.Get(), "需输入监控权限")
+						tmpCfg := gesture.Config{
+							ButtonsEnabled: buttonsEnabledSig.Get(),
+							Buttons:        buttonsSig.Get(),
+							MouseProfiles:  mouseProfilesSig.Get(),
+						}
+						return gesture.ConfigNeedsLogiInputMonitoring(tmpCfg, logiProducts)
 					}, func() {
 						ui.Row().Style(
 							s.Width(s.Fill),
@@ -3714,193 +3888,501 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							})
 						},
 
-					// Tab 1: Mouse & Scroll Wheel
+					// Tab 1: Mouse & Scroll Wheel (Per-Device Master-Detail)
 					func() {
-						initBtnMasterEffect := true
-						ui.Effect(func() {
-							buttonsEnabledSig.Get()
-							reverseScrollSig.Get()
-							scrollSpeedIdxSig.Get()
-							if initBtnMasterEffect {
-								initBtnMasterEffect = false
-								return
-							}
-							if syncingGeneral {
-								return
-							}
-							persistConfig()
-						})
+						mouseDisplayButtonsMemo := ui.NewMemoFunc(func() []gesture.ButtonRule {
+							return buildDisplayButtonsForMouse(mouseSelectedKeySig.Get())
+						}, deepEqual)
 
-						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-								pageHeader("鼠标与滚轮", "自定义外接鼠标按键映射、独立滚轮方向与速度倍率")
-								// Compact scroll wheel card
-								ui.Column().Style(
-									s.Width(s.Fill),
-									s.Background(s.Palette.Surface),
-									s.BorderWidth(1),
-									s.BorderColor(s.Palette.Border),
-									s.Radius(10),
-									s.Padding(10, 14),
-									s.Gap(8),
-								).Children(func() {
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-											ui.Text("反转鼠标滚轮方向").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-											ui.Text("仅外接鼠标，不影响触控板").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-										})
-										ui.Switch(reverseScrollSig, "").Label("反转鼠标滚轮方向")
-									})
-
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Text("滚轮速度").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
-										ui.Segmented(scrollSpeedIdxSig, "0.5×", "1.0×", "1.5×", "2.0×", "3.0×").Label("滚轮速度")
-									})
+						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Gap(10)).Children(func() {
+							// Top header row with refresh button
+							ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+								ui.Column().Style(s.Grow(1), s.Gap(2), s.Padding(0, 2, 4, 2)).Children(func() {
+									ui.Text("鼠标与滚轮").Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+									ui.Text("为不同鼠标独立配置滚轮方向、速度倍率与按键映射（支持罗技 HID++ 动态识别）").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 								})
-
-								// Compact mouse buttons master & Logitech status card
-								ui.Column().Style(
-									s.Width(s.Fill),
-									s.Background(s.Palette.Surface),
-									s.BorderWidth(1),
-									s.BorderColor(s.Palette.Border),
-									s.Radius(10),
-									s.Padding(10, 14),
-									s.Gap(6),
-								).Children(func() {
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Text("启用鼠标按键自定义").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-										ui.Switch(buttonsEnabledSig, "").Label("启用鼠标按键自定义")
-									})
-
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-										ui.Text(func() string {
-											return "罗技 HID++：" + logiStatusSig.Get()
-										}).Style(s.Grow(1), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-										ui.Button("刷新").OnClick(func() {
-											if a.gestureSvc == nil {
-												return
-											}
-											go func() {
-												a.gestureSvc.ReconnectLogiDevices()
-												time.Sleep(250 * time.Millisecond)
-												status := a.gestureSvc.LogiDeviceStatus()
-												trusted := a.gestureSvc.IsInputMonitoringTrusted()
-												if w := a.settingsWin; w != nil {
-													w.Update(func() {
-														logiStatusSig.Set(status)
-														inputTrustedSig.Set(trusted)
-													})
-												}
-											}()
-										})
-									})
-								})
-
-								// 4 customizable button cards (dimmed & disabled when master switch is off)
-								ui.Column().Style(
-									s.Width(s.Fill),
-									s.Gap(10),
-									s.When(func() bool { return !buttonsEnabledSig.Get() }, s.Opacity(0.45)),
-								).Children(func() {
-									for _, ed := range buttonEditors {
-										ed := ed
-										initEdEffect := true
-										ui.Effect(func() {
-											en := ed.enabled.Get()
-											actIdx := ed.actionIdx.Get()
-											sc := ed.shortcut.Get()
-											sysLabel := ed.sysLabel.Get()
-											cmd := ed.command.Get()
-											if initEdEffect {
-												initEdEffect = false
-												return
-											}
-											if syncingButtons {
-												return
-											}
-											list := cloneButtonRules(buttonsSig.Peek())
-											updated := false
-											for i := range list {
-												if list[i].Button == ed.id {
-													list[i].Enabled = en
-													switch actIdx {
-													case 1:
-														list[i].Action = gesture.ActionSystem
-													case 2:
-														list[i].Action = gesture.ActionCommand
-													default:
-														list[i].Action = gesture.ActionShortcut
-													}
-													list[i].Shortcut = sc
-													list[i].SystemAction = gesture.ParseSystemActionLabel(sysLabel)
-													list[i].Command = cmd
-													updated = true
-													break
-												}
-											}
-											if !updated {
-												act := gesture.ActionShortcut
-												switch actIdx {
-												case 1:
-													act = gesture.ActionSystem
-												case 2:
-													act = gesture.ActionCommand
-												}
-												list = append(list, gesture.ButtonRule{
-													Button:       ed.id,
-													Name:         ed.title,
-													Enabled:      en,
-													Action:       act,
-													Shortcut:     sc,
-													SystemAction: gesture.ParseSystemActionLabel(sysLabel),
-													Command:      cmd,
-												})
-											}
-											buttonsSig.Set(list)
-											persistConfig()
-										})
-
-										ui.Column().Style(
-											s.Width(s.Fill),
-											s.Background(s.Palette.Surface),
-											s.BorderWidth(1),
-											s.BorderColor(s.Palette.Border),
-											s.Radius(10),
-											s.Padding(10, 12),
-											s.Gap(8),
-										).Children(func() {
-											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(0), s.Grow(1)).Children(func() {
-													ui.Text(ed.title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.NoShrink(true))
-													ui.Text(ed.subtitle).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
-												})
-												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-													ui.Segmented(ed.actionIdx, "快捷键", "系统动作", "命令").Label(ed.title + "动作类型").Disabled(func() bool { return !buttonsEnabledSig.Get() })
-													ui.Switch(ed.enabled, "").Label(ed.title).Disabled(func() bool { return !buttonsEnabledSig.Get() })
-												})
-											})
-
-											ui.Dynamic(func() {
-												switch ed.actionIdx.Get() {
-												case 0:
-													shortcutRecorderField(ed.shortcut)
-												case 1:
-													ui.Select(ed.sysLabel, gesture.SystemActionLabels()).Label(ed.title + "系统动作").Style(s.Width(s.Fill)).Disabled(func() bool { return !buttonsEnabledSig.Get() })
-												default:
-													ui.TextInput(ed.command).Placeholder("例如：https://... 或 /Applications/Safari.app 或 shell 命令").Style(s.Width(s.Fill)).Disabled(func() bool { return !buttonsEnabledSig.Get() })
-												}
-											})
-										})
+								ui.Button("刷新设备").OnClick(func() {
+									if a.gestureSvc == nil {
+										return
 									}
+									go func() {
+										a.gestureSvc.RefreshMice()
+										time.Sleep(300 * time.Millisecond)
+										mice := a.gestureSvc.ConnectedMice()
+										status := a.gestureSvc.LogiDeviceStatus()
+										trusted := a.gestureSvc.IsInputMonitoringTrusted()
+										if w := a.settingsWin; w != nil {
+											w.Update(func() {
+												mouseLiveDevsSig.Set(mice)
+												logiStatusSig.Set(status)
+												inputTrustedSig.Set(trusted)
+												if mouseSelectedKeySig.Peek() == "" && len(mice) > 0 {
+													mouseSelectedKeySig.Set(mice[0].Product)
+												}
+											})
+										}
+									}()
+								})
+							})
 
-									// Bottom reset button
-									ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
-										ui.Button("恢复默认按键").Disabled(func() bool { return !buttonsEnabledSig.Get() }).OnClick(func() {
-											defs := gesture.DefaultButtonRules()
-											buttonsSig.Set(defs)
-											loadButtonsToSignals(defs)
-											persistConfig()
+							// Master-Detail Surface
+							ui.Column().Style(
+								s.Width(s.Fill),
+								s.Height(0),
+								s.Grow(1),
+								s.MinHeight(0),
+								s.Background(s.Palette.Surface),
+								s.BorderWidth(1),
+								s.BorderColor(s.Palette.Border),
+								s.Radius(10),
+							).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch)).Children(func() {
+									// Left Pane: Connected & Saved Mice + Global Default
+									ui.Column().Style(
+										s.Width(216),
+										s.Height(s.Fill),
+										s.MinHeight(0),
+										s.NoShrink(true),
+										s.Padding(10, 8),
+										s.Gap(6),
+									).Children(func() {
+										ui.ScrollView().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0)).Children(func() {
+											ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
+												ui.Show(func() bool { return len(mouseMergedDevsMemo.Get()) == 0 }, func() {
+													ui.Text("未检测到外接鼠标").Style(
+														s.FontSize(11.5),
+														s.TextColor(s.Palette.TextMuted),
+														s.Padding(8, 10),
+													)
+												})
+												ui.For(mouseMergedDevsMemo, func(m mouseListItem) string { return m.Product }, func(m mouseListItem) {
+													prod := m.Product
+													statusSub := func() string {
+														var cur mouseListItem
+														found := false
+														for _, item := range mouseMergedDevsMemo.Get() {
+															if strings.EqualFold(item.Product, prod) {
+																cur = item
+																found = true
+																break
+															}
+														}
+														if !found || !cur.Online {
+															return "离线 · 独立配置"
+														}
+														tr := "外接"
+														tl := strings.ToLower(cur.Transport)
+														if strings.Contains(tl, "bluetooth") {
+															tr = "蓝牙"
+														} else if strings.Contains(tl, "usb") {
+															tr = "USB"
+														}
+														if cur.IsLogitech {
+															if cur.LogiHIDPPReady {
+																return tr + " · 罗技 HID++"
+															}
+															return tr + " · 罗技"
+														}
+														return tr + " · 已连接"
+													}
+													ui.Row().Style(
+														s.Width(s.Fill),
+														s.Padding(8, 10),
+														s.Radius(8),
+														s.Align(s.Center),
+														s.Justify(s.SpaceBetween),
+														s.Gap(6),
+														s.Hover(s.Background(s.Palette.SurfaceHover)),
+														s.When(func() bool { return strings.EqualFold(mouseSelectedKeySig.Get(), prod) },
+															s.Background(s.RGBA(56, 189, 248, 0.14)),
+														),
+													).Children(func() {
+														ui.Column().Style(
+															s.Width(0),
+															s.Grow(1),
+															s.Gap(2),
+															s.Cursor(s.CursorPointer),
+														).OnClick(func() {
+															mouseSelectedKeySig.Set(prod)
+														}).Children(func() {
+															ui.Text(prod).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1))
+															ui.Text(statusSub).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+														})
+														ui.Show(func() bool {
+															for _, item := range mouseMergedDevsMemo.Get() {
+																if strings.EqualFold(item.Product, prod) {
+																	return !item.Online && item.HasProfile
+																}
+															}
+															return false
+														}, func() {
+															ui.Box().Style(
+																s.Width(20),
+																s.Height(20),
+																s.Radius(6),
+																s.Align(s.Center),
+																s.Justify(s.Center),
+																s.Cursor(s.CursorPointer),
+																s.Hover(s.Background(s.Palette.SurfaceHover)),
+															).OnClick(func() {
+																list := gesture.CloneMouseProfiles(mouseProfilesSig.Peek())
+																next := make([]gesture.MouseProfile, 0, len(list))
+																for _, p := range list {
+																	if !strings.EqualFold(p.Product, prod) {
+																		next = append(next, p)
+																	}
+																}
+																mouseProfilesSig.Set(next)
+																if strings.EqualFold(mouseSelectedKeySig.Peek(), prod) {
+																	mouseSelectedKeySig.Set("")
+																}
+																persistConfig()
+															}).Children(func() {
+																ui.Text("×").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+															})
+														})
+													})
+												})
+											})
+										})
+
+										hairline()
+
+										// Pinned Global Default item
+										ui.Row().Style(
+											s.Width(s.Fill),
+											s.Padding(8, 10),
+											s.Radius(8),
+											s.Align(s.Center),
+											s.Cursor(s.CursorPointer),
+											s.Hover(s.Background(s.Palette.SurfaceHover)),
+											s.When(func() bool { return mouseSelectedKeySig.Get() == "" },
+												s.Background(s.RGBA(56, 189, 248, 0.14)),
+											),
+										).OnClick(func() {
+											mouseSelectedKeySig.Set("")
+										}).Children(func() {
+											ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+												ui.Text("通用默认").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+												ui.Text("未单独配置的鼠标").Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+											})
+										})
+									})
+
+									// Vertical Hairline
+									ui.Box().Style(s.Width(1), s.Height(s.Fill), s.NoShrink(true), s.Background(s.Palette.Border))
+
+									// Right Pane: Selected Mouse Settings
+									ui.ScrollView().Style(s.Width(0), s.Grow(1), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
+										ui.Column().Style(s.Width(s.Fill), s.Padding(12, 14), s.Gap(10)).Children(func() {
+											// Selected Device Header
+											ui.Dynamic(func() {
+												sel := mouseSelectedKeySig.Get()
+												live, hasLive := findLiveMouse(sel)
+												_, _, _, _, isCustom := resolveMouseUI(sel)
+												title := sel
+												subtitle := ""
+												if sel == "" {
+													title = "通用默认"
+													subtitle = "当外接鼠标没有独立配置时使用此设置"
+												} else if hasLive && live.Online {
+													if live.IsLogitech {
+														if live.LogiHIDPPReady {
+															subtitle = fmt.Sprintf("罗技 HID++ 2.0 已就绪（检测到 %d 个可扩展键）", len(live.LogiSpecialCIDs))
+														} else if live.LogiPermDenied || !inputTrustedSig.Get() {
+															subtitle = "罗技鼠标（如需映射模式切换键/拇指键，请开启输入监控权限）"
+														} else {
+															subtitle = "罗技鼠标"
+														}
+													} else {
+														subtitle = "标准 HID 鼠标 · 独立配置"
+													}
+												} else {
+													subtitle = "已保存的离线配置"
+												}
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+													ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+														ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.MaxLines(1))
+														ui.Text(subtitle).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+													})
+													if sel != "" && isCustom {
+														ui.Text("独立配置").Style(
+															s.FontSize(10.5),
+															s.TextColor(s.Palette.Accent),
+															s.Padding(3, 8),
+															s.Radius(6),
+															s.Background(s.RGBA(56, 189, 248, 0.14)),
+														)
+													} else if sel != "" {
+														ui.Text("继承通用默认").Style(
+															s.FontSize(10.5),
+															s.TextColor(s.Palette.TextMuted),
+															s.Padding(3, 8),
+															s.Radius(6),
+															s.Background(s.Palette.SurfaceHover),
+														)
+													}
+												})
+											})
+
+											// Scroll wheel card
+											revSig := ui.NewSignal(false)
+											speedIdxSig := ui.NewSignal(1)
+											btnsEnSig := ui.NewSignal(true)
+											syncingRightPane := false
+
+											ui.Effect(func() {
+												sel := mouseSelectedKeySig.Get()
+												rev, sp, btnsEn, _, _ := resolveMouseUI(sel)
+												syncingRightPane = true
+												revSig.Set(rev)
+												speedIdxSig.Set(scrollSpeedToIdx(sp))
+												btnsEnSig.Set(btnsEn)
+												syncingRightPane = false
+											})
+
+											ui.Column().Style(
+												s.Width(s.Fill),
+												s.Background(s.Palette.Background),
+												s.BorderWidth(1),
+												s.BorderColor(s.Palette.Border),
+												s.Radius(10),
+												s.Padding(10, 14),
+												s.Gap(8),
+											).Children(func() {
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+													ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+														ui.Text("反转鼠标滚轮方向").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+														ui.Text("仅外接鼠标，不影响触控板").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+													})
+													ui.Switch(revSig, "").Label("反转鼠标滚轮方向").OnChange(func() {
+														if syncingRightPane {
+															return
+														}
+														want := revSig.Peek()
+														mutateSelectedMouse(mouseSelectedKeySig.Peek(), func(rev *bool, _ *float64, _ *bool, _ *[]gesture.ButtonRule) {
+															*rev = want
+														})
+													})
+												})
+
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+													ui.Text("滚轮速度").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+													ui.Segmented(speedIdxSig, "0.5×", "1.0×", "1.5×", "2.0×", "3.0×").Label("滚轮速度").OnChange(func() {
+														if syncingRightPane {
+															return
+														}
+														idx := speedIdxSig.Peek()
+														if idx < 0 || idx >= len(scrollSpeedOptions) {
+															idx = 1
+														}
+														want := scrollSpeedOptions[idx]
+														mutateSelectedMouse(mouseSelectedKeySig.Peek(), func(_ *bool, sp *float64, _ *bool, _ *[]gesture.ButtonRule) {
+															*sp = want
+														})
+													})
+												})
+											})
+
+											// Mouse buttons master card
+											ui.Row().Style(
+												s.Width(s.Fill),
+												s.Background(s.Palette.Background),
+												s.BorderWidth(1),
+												s.BorderColor(s.Palette.Border),
+												s.Radius(10),
+												s.Padding(10, 14),
+												s.Align(s.Center),
+												s.Justify(s.SpaceBetween),
+											).Children(func() {
+												ui.Text("启用鼠标按键自定义").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+												ui.Switch(btnsEnSig, "").Label("启用鼠标按键自定义").OnChange(func() {
+													if syncingRightPane {
+														return
+													}
+													want := btnsEnSig.Peek()
+													mutateSelectedMouse(mouseSelectedKeySig.Peek(), func(_ *bool, _ *float64, btnsEn *bool, _ *[]gesture.ButtonRule) {
+														*btnsEn = want
+													})
+												})
+											})
+
+											// Dynamic Button Cards
+											ui.Column().Style(
+												s.Width(s.Fill),
+												s.Gap(8),
+												s.When(func() bool { return !btnsEnSig.Get() }, s.Opacity(0.45)),
+											).Children(func() {
+												ui.For(mouseDisplayButtonsMemo, func(r gesture.ButtonRule) string {
+													return mouseSelectedKeySig.Get() + "|" + string(r.Button)
+												}, func(r gesture.ButtonRule) {
+													btnID := r.Button
+													title, subtitle := gesture.ButtonDisplayMeta(btnID)
+													_, isExtraStd := gesture.ParseStandardButtonNumber(btnID)
+													isDeletable := isExtraStd && btnID != gesture.ButtonMiddle && btnID != gesture.ButtonForward && btnID != gesture.ButtonBack
+
+													initActIdx := 0
+													switch r.Action {
+													case gesture.ActionSystem:
+														initActIdx = 1
+													case gesture.ActionCommand:
+														initActIdx = 2
+													}
+													initSys := r.SystemAction
+													if initSys == "" {
+														initSys = gesture.SystemQuitApp
+													}
+													edEn := ui.NewSignal(r.Enabled)
+													edActIdx := ui.NewSignal(initActIdx)
+													edShortcut := ui.NewSignal(r.Shortcut)
+													edSysLabel := ui.NewSignal(gesture.FormatSystemAction(initSys))
+													edCommand := ui.NewSignal(r.Command)
+													syncingCard := false
+
+													ui.Effect(func() {
+														for _, cur := range mouseDisplayButtonsMemo.Get() {
+															if cur.Button == btnID {
+																syncingCard = true
+																edEn.Set(cur.Enabled)
+																actIdx := 0
+																switch cur.Action {
+																case gesture.ActionSystem:
+																	actIdx = 1
+																case gesture.ActionCommand:
+																	actIdx = 2
+																}
+																edActIdx.Set(actIdx)
+																sysAct := cur.SystemAction
+																if sysAct == "" {
+																	sysAct = gesture.SystemQuitApp
+																}
+																edSysLabel.Set(gesture.FormatSystemAction(sysAct))
+																edShortcut.Set(cur.Shortcut)
+																edCommand.Set(cur.Command)
+																syncingCard = false
+																break
+															}
+														}
+													})
+
+													initCardEffect := true
+													ui.Effect(func() {
+														en := edEn.Get()
+														actIdx := edActIdx.Get()
+														sc := edShortcut.Get()
+														sysLbl := edSysLabel.Get()
+														cmd := edCommand.Get()
+														if initCardEffect {
+															initCardEffect = false
+															return
+														}
+														if syncingCard {
+															return
+														}
+														mutateSelectedMouse(mouseSelectedKeySig.Peek(), func(_ *bool, _ *float64, _ *bool, btns *[]gesture.ButtonRule) {
+															act := gesture.ActionShortcut
+															switch actIdx {
+															case 1:
+																act = gesture.ActionSystem
+															case 2:
+																act = gesture.ActionCommand
+															}
+															sysAct := gesture.ParseSystemActionLabel(sysLbl)
+															for i := range *btns {
+																if (*btns)[i].Button == btnID {
+																	(*btns)[i].Enabled = en
+																	(*btns)[i].Action = act
+																	(*btns)[i].Shortcut = sc
+																	(*btns)[i].SystemAction = sysAct
+																	(*btns)[i].Command = cmd
+																	return
+																}
+															}
+															*btns = append(*btns, gesture.ButtonRule{
+																Button:       btnID,
+																Name:         title,
+																Enabled:      en,
+																Action:       act,
+																Shortcut:     sc,
+																SystemAction: sysAct,
+																Command:      cmd,
+															})
+														})
+													})
+
+													ui.Column().Style(
+														s.Width(s.Fill),
+														s.Background(s.Palette.Background),
+														s.BorderWidth(1),
+														s.BorderColor(s.Palette.Border),
+														s.Radius(10),
+														s.Padding(10, 12),
+														s.Gap(8),
+													).Children(func() {
+														ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+															ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(0), s.Grow(1)).Children(func() {
+																ui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.NoShrink(true))
+																ui.Text(subtitle).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+															})
+															ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+																if isDeletable {
+																	ui.Button("删除").OnClick(func() {
+																		mutateSelectedMouse(mouseSelectedKeySig.Peek(), func(_ *bool, _ *float64, _ *bool, btns *[]gesture.ButtonRule) {
+																			next := make([]gesture.ButtonRule, 0, len(*btns))
+																			for _, item := range *btns {
+																				if item.Button != btnID {
+																					next = append(next, item)
+																				}
+																			}
+																			*btns = next
+																		})
+																	})
+																}
+																ui.Segmented(edActIdx, "快捷键", "系统动作", "命令").Label(title + "动作类型").Disabled(func() bool { return !btnsEnSig.Get() })
+																ui.Switch(edEn, "").Label(title).Disabled(func() bool { return !btnsEnSig.Get() })
+															})
+														})
+
+														ui.Dynamic(func() {
+															switch edActIdx.Get() {
+															case 0:
+																shortcutRecorderField(edShortcut)
+															case 1:
+																ui.Select(edSysLabel, gesture.SystemActionLabels()).Label(title + "系统动作").Style(s.Width(s.Fill)).Disabled(func() bool { return !btnsEnSig.Get() })
+															default:
+																ui.TextInput(edCommand).Placeholder("例如：https://... 或 /Applications/Safari.app 或 shell 命令").Style(s.Width(s.Fill)).Disabled(func() bool { return !btnsEnSig.Get() })
+															}
+														})
+													})
+												})
+
+												// Bottom reset button
+												ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
+													ui.Button(func() string {
+														if mouseSelectedKeySig.Get() == "" {
+															return "恢复默认按键"
+														}
+														return "移除独立配置（恢复通用默认）"
+													}).OnClick(func() {
+														sel := mouseSelectedKeySig.Peek()
+														if sel == "" {
+															defs := gesture.DefaultButtonRules()
+															buttonsSig.Set(defs)
+															persistConfig()
+															return
+														}
+														list := gesture.CloneMouseProfiles(mouseProfilesSig.Peek())
+														next := make([]gesture.MouseProfile, 0, len(list))
+														for _, p := range list {
+															if !strings.EqualFold(strings.TrimSpace(p.Product), strings.TrimSpace(sel)) {
+																next = append(next, p)
+															}
+														}
+														mouseProfilesSig.Set(next)
+														persistConfig()
+													})
+												})
+											})
 										})
 									})
 								})
@@ -6224,6 +6706,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		a.settingsTrusted = nil
 		a.settingsInputTrusted = nil
 		a.settingsLogiStatus = nil
+		a.settingsMouseDevices = nil
 		a.settingsTabSig = nil
 		a.settingsSync = nil
 		a.settingsUpdateSync = nil

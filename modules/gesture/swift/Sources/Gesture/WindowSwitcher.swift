@@ -151,8 +151,41 @@ final class WindowSwitcherController: @unchecked Sendable {
     private let cardGap: CGFloat = 10
     private let outerPad: CGFloat = 18
 
+    struct MRUCandidate: Equatable {
+        let bundleID: String
+        let isRegular: Bool
+        let isTerminated: Bool
+    }
+
+    static func selectPreviousBundleID(
+        mru: [String],
+        running: [MRUCandidate],
+        frontBundleID: String?,
+        selfBundleID: String?
+    ) -> String? {
+        let regular = Set(
+            running
+                .filter { $0.isRegular && !$0.isTerminated && !$0.bundleID.isEmpty && $0.bundleID != selfBundleID }
+                .map(\.bundleID)
+        )
+        for bid in mru where bid != frontBundleID && regular.contains(bid) {
+            return bid
+        }
+        for candidate in running where candidate.isRegular && !candidate.isTerminated {
+            if !candidate.bundleID.isEmpty && candidate.bundleID != frontBundleID && candidate.bundleID != selfBundleID {
+                return candidate.bundleID
+            }
+        }
+        return nil
+    }
+
     init() {
-        if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, !frontID.isEmpty {
+        let selfID = Bundle.main.bundleIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.activationPolicy == .regular,
+           let frontID = front.bundleIdentifier,
+           !frontID.isEmpty,
+           frontID != selfID {
             MainActor.assumeIsolated {
                 mruBundleIDs = [frontID]
             }
@@ -164,7 +197,10 @@ final class WindowSwitcherController: @unchecked Sendable {
         ) { [weak self] note in
             guard let self else { return }
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  let bid = app.bundleIdentifier, !bid.isEmpty else { return }
+                  app.activationPolicy == .regular,
+                  let bid = app.bundleIdentifier,
+                  !bid.isEmpty,
+                  bid != Bundle.main.bundleIdentifier else { return }
             MainActor.assumeIsolated {
                 self.recordActivatedBundle(bid)
             }
@@ -192,19 +228,24 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
-    private func previousActiveBundleID() -> String? {
-        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-        for bid in mruBundleIDs where bid != front {
-            if !NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty {
-                return bid
-            }
+    private func previousActiveApp() -> NSRunningApplication? {
+        let running = NSWorkspace.shared.runningApplications
+        let candidates = running.map {
+            MRUCandidate(
+                bundleID: $0.bundleIdentifier ?? "",
+                isRegular: $0.activationPolicy == .regular,
+                isTerminated: $0.isTerminated
+            )
         }
-        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
-            if let bid = app.bundleIdentifier, !bid.isEmpty, bid != front {
-                return bid
-            }
+        guard let bid = Self.selectPreviousBundleID(
+            mru: mruBundleIDs,
+            running: candidates,
+            frontBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+            selfBundleID: Bundle.main.bundleIdentifier
+        ) else { return nil }
+        return running.first {
+            $0.bundleIdentifier == bid && !$0.isTerminated && $0.activationPolicy == .regular
         }
-        return nil
     }
 
     @MainActor
@@ -212,6 +253,8 @@ final class WindowSwitcherController: @unchecked Sendable {
         pinnedApps: [AppInfo],
         runningAppOrder: [String],
         backward: Bool,
+        holdModifiers: CGEventFlags = [],
+        onAutoCommit: (() -> Void)? = nil,
         onPinAction: @escaping (String, String, String) -> Void
     ) {
         self.pinnedApps = pinnedApps
@@ -225,6 +268,11 @@ final class WindowSwitcherController: @unchecked Sendable {
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.isHoldSession else { return }
                 self.pendingHoldShowWork = nil
+                if !holdModifiers.isEmpty && !CGEventSource.flagsState(.combinedSessionState).contains(holdModifiers) {
+                    onAutoCommit?()
+                    self.commitHoldSessionOnModifierRelease()
+                    return
+                }
                 self.showCompactMRU(initialBackward: backward)
             }
             pendingHoldShowWork = work
@@ -256,12 +304,17 @@ final class WindowSwitcherController: @unchecked Sendable {
             work.cancel()
             pendingHoldShowWork = nil
             isHoldSession = false
-            if let prevID = previousActiveBundleID(),
-               let app = NSRunningApplication.runningApplications(withBundleIdentifier: prevID).first {
+            if let app = previousActiveApp() {
                 if app.isHidden {
                     app.unhide()
                 }
-                app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                let activated = app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                if !activated || !app.isActive,
+                   let url = app.bundleURL ?? app.bundleIdentifier.flatMap({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }) {
+                    let cfg = NSWorkspace.OpenConfiguration()
+                    cfg.activates = true
+                    NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+                }
             }
             return
         }
@@ -1190,6 +1243,8 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor
     private func showSubPanel(for entry: AppEntry, anchorCard: NSView?) {
+        guard panel != nil || dockAnchor != nil else { return }
+        if subPanel == nil || panel == nil { ensurePanel() }
         guard let panel, let subPanel else { return }
         if hoveredBundleID == entry.bundleID && subPanel.isVisible {
             return

@@ -509,17 +509,11 @@ func TestMouseButtonsAndV2ToV3Migration(t *testing.T) {
 	if len(defs) != 4 {
 		t.Fatalf("DefaultButtonRules len = %d, want 4", len(defs))
 	}
-	if r, ok := FindButtonRule(defs, ButtonMiddle); !ok || !r.Enabled || r.Action != ActionShortcut || r.Shortcut != "F8" {
-		t.Fatalf("ButtonMiddle = (%+v, %v)", r, ok)
-	}
-	if r, ok := FindButtonRule(defs, ButtonForward); !ok || !r.Enabled || r.Action != ActionSystem || r.SystemAction != SystemSpaceLeft {
-		t.Fatalf("ButtonForward = (%+v, %v)", r, ok)
-	}
-	if r, ok := FindButtonRule(defs, ButtonBack); !ok || !r.Enabled || r.Action != ActionSystem || r.SystemAction != SystemSpaceRight {
-		t.Fatalf("ButtonBack = (%+v, %v)", r, ok)
-	}
-	if r, ok := FindButtonRule(defs, ButtonLogiModeShift); !ok || !r.Enabled || r.Action != ActionShortcut || r.Shortcut != "Control+Tab" {
-		t.Fatalf("ButtonLogiModeShift = (%+v, %v)", r, ok)
+	for _, id := range []MouseButtonID{ButtonMiddle, ButtonForward, ButtonBack, ButtonLogiModeShift} {
+		r, ok := FindButtonRule(defs, id)
+		if !ok || r.Enabled || r.Action != ActionShortcut || r.Shortcut != "" || r.SystemAction != "" || r.Command != "" {
+			t.Fatalf("%s = (%+v, %v), want disabled empty shortcut rule", id, r, ok)
+		}
 	}
 	if _, ok := FindButtonRule(defs, MouseButtonID("nonexistent")); ok {
 		t.Fatal("FindButtonRule unexpectedly matched nonexistent button")
@@ -539,7 +533,7 @@ func TestMouseButtonsAndV2ToV3Migration(t *testing.T) {
 		t.Fatalf("FormatShortcut(\"F8\") = %q, want \"F8\"", got)
 	}
 
-	// ConfigVersion 2 -> 3 migration populates Buttons and ButtonsEnabled when empty
+	// ConfigVersion 2 -> 3 migration populates Buttons (disabled by default) when empty
 	v2 := Config{
 		ConfigVersion: 2,
 		Enabled:       true,
@@ -547,7 +541,7 @@ func TestMouseButtonsAndV2ToV3Migration(t *testing.T) {
 		Rules:         DefaultRules(),
 	}
 	NormalizeConfig(&v2)
-	if v2.ConfigVersion != 3 || !v2.ButtonsEnabled || len(v2.Buttons) != 4 {
+	if v2.ConfigVersion != 3 || v2.ButtonsEnabled || len(v2.Buttons) != 4 {
 		t.Fatalf("v2 -> v3 migration failed: %+v", v2)
 	}
 

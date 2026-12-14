@@ -107,6 +107,7 @@ const (
 	ButtonForward       MouseButtonID = "forward"
 	ButtonBack          MouseButtonID = "back"
 	ButtonLogiModeShift MouseButtonID = "logi_mode_shift"
+	ButtonLogiGesture   MouseButtonID = "logi_gesture"
 )
 
 // ButtonRule maps a mouse button trigger to a shortcut, system action, or command.
@@ -215,10 +216,11 @@ type Config struct {
 	TrailColor     string        `json:"trailColor"`
 	TrailWidth     float64       `json:"trailWidth"`
 	Rules          []Rule        `json:"rules"`
-	ButtonsEnabled bool          `json:"buttonsEnabled"`
-	Buttons        []ButtonRule  `json:"buttons,omitempty"`
-	ReverseScroll        bool          `json:"reverseScroll,omitempty"`
-	ScrollSpeed          float64       `json:"scrollSpeed,omitempty"`
+	ButtonsEnabled       bool           `json:"buttonsEnabled"`
+	Buttons              []ButtonRule   `json:"buttons,omitempty"`
+	ReverseScroll        bool           `json:"reverseScroll,omitempty"`
+	ScrollSpeed          float64        `json:"scrollSpeed,omitempty"`
+	MouseProfiles        []MouseProfile `json:"mouseProfiles,omitempty"`
 	SwitcherShortcut     string        `json:"switcherShortcut,omitempty"`
 	SwitcherShortcutMode string        `json:"switcherShortcutMode,omitempty"`
 	Excluded             []ExcludedApp `json:"excluded"`
@@ -238,43 +240,39 @@ func DefaultConfig() Config {
 		TrailColor:     "#38BDF8",
 		TrailWidth:     3.5,
 		Rules:          DefaultRules(),
-		ButtonsEnabled: true,
+		ButtonsEnabled: false,
 		Buttons:        DefaultButtonRules(),
 		ReverseScroll:  false,
 		ScrollSpeed:    1.0,
 	}
 }
 
-// DefaultButtonRules returns the 4 built-in mouse button rules.
+// DefaultButtonRules returns the 4 built-in mouse button rules, all disabled and unmapped by default.
 func DefaultButtonRules() []ButtonRule {
 	return []ButtonRule{
 		{
-			Button:   ButtonMiddle,
-			Enabled:  true,
-			Name:     "滚轮中键",
-			Action:   ActionShortcut,
-			Shortcut: "F8",
+			Button:  ButtonMiddle,
+			Enabled: false,
+			Name:    "滚轮中键",
+			Action:  ActionShortcut,
 		},
 		{
-			Button:       ButtonForward,
-			Enabled:      true,
-			Name:         "前侧键",
-			Action:       ActionSystem,
-			SystemAction: SystemSpaceLeft,
+			Button:  ButtonForward,
+			Enabled: false,
+			Name:    "前侧键",
+			Action:  ActionShortcut,
 		},
 		{
-			Button:       ButtonBack,
-			Enabled:      true,
-			Name:         "后侧键",
-			Action:       ActionSystem,
-			SystemAction: SystemSpaceRight,
+			Button:  ButtonBack,
+			Enabled: false,
+			Name:    "后侧键",
+			Action:  ActionShortcut,
 		},
 		{
-			Button:   ButtonLogiModeShift,
-			Enabled:  true,
-			Name:     "模式切换键（罗技）",
-			Action:   ActionShortcut,
-			Shortcut: "Control+Tab",
+			Button:  ButtonLogiModeShift,
+			Enabled: false,
+			Name:    "模式切换键（罗技）",
+			Action:  ActionShortcut,
 		},
 	}
 }
@@ -387,11 +385,11 @@ func NormalizeConfig(c *Config) {
 	}
 	if c.ConfigVersion < 3 && len(c.Buttons) == 0 {
 		c.Buttons = DefaultButtonRules()
-		c.ButtonsEnabled = true
 	}
 	if c.IdleCancelMs < 0 {
 		c.IdleCancelMs = 0
 	}
+	normalizeMouseProfiles(&c.MouseProfiles)
 	c.ConfigVersion = currentConfigVersion
 }
 

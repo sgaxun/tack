@@ -8,6 +8,28 @@ type AppInfo struct {
 	Name     string
 }
 
+// MouseDeviceInfo describes a connected physical mouse detected by macOS IOHIDManager.
+type MouseDeviceInfo struct {
+	Product         string
+	VendorID        int
+	ProductID       int
+	Transport       string
+	IsLogitech      bool
+	LogiHIDPPReady  bool
+	LogiPermDenied  bool
+	LogiSpecialCIDs []int
+}
+
+// MouseProfileNative bridges per-device mouse scroll and button settings to Swift.
+type MouseProfileNative struct {
+	Product          string
+	ReverseScroll    bool
+	ScrollSpeed      float64
+	ButtonsEnabled   bool
+	InterceptButtons []int
+	DivertLogiCIDs   []int
+}
+
 // NativeConfig configures gesture capture and overlay rendering in Swift.
 type NativeConfig struct {
 	GesturesEnabled   bool
@@ -31,8 +53,11 @@ type NativeConfig struct {
 	InterceptBack       bool
 	InterceptForward    bool
 	DivertLogiModeShift bool
-	ReverseScroll       bool
-	ScrollSpeed         float64
+	ReverseScroll           bool
+	ScrollSpeed             float64
+	DefaultInterceptButtons []int
+	DefaultDivertLogiCIDs   []int
+	MouseProfiles           []MouseProfileNative
 	SwitcherHotkeyKey   string
 	SwitcherHotkeyCmd   bool
 	SwitcherHotkeyOpt   bool
@@ -85,6 +110,8 @@ type Service interface {
 	OpenDisplaySettings() error
 	LogiDeviceStatus() string
 	ReconnectLogiDevices()
+	ConnectedMice() []MouseDeviceInfo
+	RefreshMice()
 	FrontmostApp() AppInfo
 	RunningApps() []AppInfo
 	AppIconPNG(bundleID string) []byte

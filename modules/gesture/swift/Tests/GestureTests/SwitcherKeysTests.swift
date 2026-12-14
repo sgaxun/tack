@@ -65,4 +65,29 @@ final class SwitcherKeysTests: XCTestCase {
         XCTAssertEqual(route(48, up: true), .consume)
         XCTAssertEqual(route(48), .navigate)
     }
+
+    func testSelectPreviousBundleIDSkipsAccessoryTerminatedAndSelf() {
+        let running: [WindowSwitcherController.MRUCandidate] = [
+            .init(bundleID: "com.apple.Spotlight", isRegular: false, isTerminated: false),
+            .init(bundleID: "dev.sgaxun.tack", isRegular: true, isTerminated: false),
+            .init(bundleID: "com.apple.Terminal", isRegular: true, isTerminated: true),
+            .init(bundleID: "com.apple.Safari", isRegular: true, isTerminated: false),
+            .init(bundleID: "com.apple.Finder", isRegular: true, isTerminated: false)
+        ]
+        let picked = WindowSwitcherController.selectPreviousBundleID(
+            mru: ["com.apple.Spotlight", "dev.sgaxun.tack", "com.apple.Terminal", "com.apple.Safari", "com.apple.Finder"],
+            running: running,
+            frontBundleID: "com.apple.Safari",
+            selfBundleID: "dev.sgaxun.tack"
+        )
+        XCTAssertEqual(picked, "com.apple.Finder")
+
+        let fallback = WindowSwitcherController.selectPreviousBundleID(
+            mru: ["com.apple.Safari", "com.apple.Spotlight"],
+            running: running,
+            frontBundleID: "com.apple.Safari",
+            selfBundleID: "dev.sgaxun.tack"
+        )
+        XCTAssertEqual(fallback, "com.apple.Finder")
+    }
 }

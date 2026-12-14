@@ -95,6 +95,9 @@ final class MacGestureService: Service, @unchecked Sendable {
         divertLogiModeShift: false,
         reverseScroll: false,
         scrollSpeed: 1.0,
+        defaultInterceptButtons: [],
+        defaultDivertLogiCIDs: [],
+        mouseProfiles: [],
         switcherHotkeyKey: "",
         switcherHotkeyCmd: false,
         switcherHotkeyOpt: false,
@@ -139,6 +142,7 @@ final class MacGestureService: Service, @unchecked Sendable {
     private var downClickState: Int64 = 1
     private var idleWorkItem: DispatchWorkItem?
     private var swallowedOtherButtons = Set<Int64>()
+    private var mouseTracker: MouseDeviceTracker?
     private var logiController: LogiHIDPPController?
     private var switcherHoldModMask: CGEventFlags = []
 
@@ -254,6 +258,16 @@ final class MacGestureService: Service, @unchecked Sendable {
             self.lock.unlock()
             callback?(Event(kind: "input_source_changed", x: 0, y: 0, bundleID: "", extra: ""))
         }
+
+        let tracker = MouseDeviceTracker { [weak self] in
+            self?.notifyMouseDevicesChanged()
+        }
+        self.mouseTracker = tracker
+        tracker.start()
+
+        let logi = createLogiController(cfg: config)
+        self.logiController = logi
+        logi.start()
     }
 
     deinit {
@@ -264,6 +278,8 @@ final class MacGestureService: Service, @unchecked Sendable {
         if let inputObs = inputSourceObserver {
             DistributedNotificationCenter.default().removeObserver(inputObs)
         }
+        mouseTracker?.stop()
+        logiController?.stop()
         cleanLockController.stop()
         holdCombo.stop()
         stop()
@@ -340,10 +356,15 @@ final class MacGestureService: Service, @unchecked Sendable {
     func logiDeviceStatus() -> String {
         lock.lock()
         let controller = logiController
-        let divert = config.buttonsEnabled && config.divertLogiModeShift
+        let cfg = config
         lock.unlock()
         if let controller {
-            return controller.statusString(divertEnabled: divert, inputMonitoringTrusted: isInputMonitoringTrusted())
+            let (defaultCIDs, perDeviceCIDs) = buildLogiDivertConfig(cfg)
+            return controller.statusString(
+                defaultCIDs: defaultCIDs,
+                perDeviceCIDs: perDeviceCIDs,
+                inputMonitoringTrusted: isInputMonitoringTrusted()
+            )
         }
         return "未检测到罗技 HID++ 鼠标"
     }
@@ -352,20 +373,122 @@ final class MacGestureService: Service, @unchecked Sendable {
         lock.lock()
         let old = logiController
         let currentCfg = config
-        let hasCallback = onEvent != nil
         logiController = nil
         lock.unlock()
 
         old?.stop()
-        guard hasCallback else { return }
-
-        let controller = LogiHIDPPController(divert: currentCfg.buttonsEnabled && currentCfg.divertLogiModeShift) { [weak self] in
-            self?.handleLogiModeShift()
-        }
+        let controller = createLogiController(cfg: currentCfg)
         lock.lock()
         self.logiController = controller
         lock.unlock()
         controller.start()
+    }
+
+    func connectedMice() -> [MouseDeviceInfo] {
+        let tracked = mouseTracker?.connectedDevices() ?? []
+        lock.lock()
+        let logiStates = logiController?.deviceStates() ?? []
+        lock.unlock()
+
+        var byProduct: [String: MouseDeviceInfo] = [:]
+        var order: [String] = []
+
+        for dev in tracked {
+            let key = dev.product.lowercased()
+            if byProduct[key] == nil {
+                order.append(key)
+            }
+            byProduct[key] = MouseDeviceInfo(
+                product: dev.product,
+                vendorID: dev.vendorID,
+                productID: dev.productID,
+                transport: dev.transport,
+                isLogitech: dev.vendorID == 0x046D,
+                logiHIDPPReady: false,
+                logiPermDenied: false,
+                logiSpecialCIDs: []
+            )
+        }
+
+        for ls in logiStates {
+            let key = ls.product.lowercased()
+            if var existing = byProduct[key] {
+                existing.isLogitech = true
+                existing.logiHIDPPReady = ls.hidppReady
+                existing.logiPermDenied = ls.permDenied
+                existing.logiSpecialCIDs = ls.specialCIDs.map { Int($0) }
+                byProduct[key] = existing
+            } else {
+                // e.g. Unifying/Bolt receiver subdevice where HID++ product differs or mouse interface wasn't matched
+                order.append(key)
+                byProduct[key] = MouseDeviceInfo(
+                    product: ls.product,
+                    vendorID: 0x046D,
+                    productID: 0,
+                    transport: ls.transport,
+                    isLogitech: true,
+                    logiHIDPPReady: ls.hidppReady,
+                    logiPermDenied: ls.permDenied,
+                    logiSpecialCIDs: ls.specialCIDs.map { Int($0) }
+                )
+            }
+        }
+
+        return order.compactMap { byProduct[$0] }.sorted {
+            $0.product.localizedCaseInsensitiveCompare($1.product) == .orderedAscending
+        }
+    }
+
+    func refreshMice() {
+        mouseTracker?.refresh()
+        reconnectLogiDevices()
+        notifyMouseDevicesChanged()
+    }
+
+    private func notifyMouseDevicesChanged() {
+        lock.lock()
+        let callback = auxEventHandler ?? onEvent
+        lock.unlock()
+        callback?(Event(kind: "mouse_devices_changed", x: 0, y: 0, bundleID: "", extra: ""))
+    }
+
+    private func buildLogiDivertConfig(_ cfg: NativeConfig) -> (Set<UInt16>, [String: Set<UInt16>]) {
+        var defaultCIDs = Set<UInt16>()
+        if cfg.buttonsEnabled {
+            for cid in cfg.defaultDivertLogiCIDs where cid > 0 && cid <= 0xFFFF {
+                defaultCIDs.insert(UInt16(cid))
+            }
+            if cfg.divertLogiModeShift && defaultCIDs.isEmpty {
+                defaultCIDs.insert(0x00C4)
+            }
+        }
+        var perDevice: [String: Set<UInt16>] = [:]
+        for p in cfg.mouseProfiles {
+            let key = p.product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            var cids = Set<UInt16>()
+            if p.buttonsEnabled {
+                for cid in p.divertLogiCIDs where cid > 0 && cid <= 0xFFFF {
+                    cids.insert(UInt16(cid))
+                }
+            }
+            perDevice[key] = cids
+        }
+        return (defaultCIDs, perDevice)
+    }
+
+    private func createLogiController(cfg: NativeConfig) -> LogiHIDPPController {
+        let (defaultCIDs, perDeviceCIDs) = buildLogiDivertConfig(cfg)
+        return LogiHIDPPController(
+            defaultDivertCIDs: defaultCIDs,
+            perDeviceDivertCIDs: perDeviceCIDs,
+            onButtonPressed: { [weak self] product, cid in
+                self?.handleLogiButtonPressed(product: product, cid: cid)
+            },
+            onDevicesChanged: { [weak self] in
+                self?.notifyMouseDevicesChanged()
+            }
+        )
     }
 
     func frontmostApp() -> AppInfo {
@@ -616,7 +739,8 @@ final class MacGestureService: Service, @unchecked Sendable {
         let controller = logiController
         lock.unlock()
 
-        controller?.setDivert(cfg.buttonsEnabled && cfg.divertLogiModeShift)
+        let (defaultCIDs, perDeviceCIDs) = buildLogiDivertConfig(cfg)
+        controller?.setDivertConfig(defaultCIDs: defaultCIDs, perDeviceCIDs: perDeviceCIDs)
 
         Task { @MainActor [weak self] in
             self?.overlay.applyConfig(cfg)
@@ -709,14 +833,6 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         thread.start()
         ready.wait()
-
-        let controller = LogiHIDPPController(divert: currentCfg.buttonsEnabled && currentCfg.divertLogiModeShift) { [weak self] in
-            self?.handleLogiModeShift()
-        }
-        lock.lock()
-        self.logiController = controller
-        lock.unlock()
-        controller.start()
     }
 
     func stop() {
@@ -725,12 +841,10 @@ final class MacGestureService: Service, @unchecked Sendable {
         let source = runLoopSource
         let rl = tapRunLoop
         let work = idleWorkItem
-        let controller = logiController
         eventTap = nil
         runLoopSource = nil
         tapRunLoop = nil
         tapThread = nil
-        logiController = nil
         onEvent = nil
         isTracking = false
         isGestureActive = false
@@ -748,7 +862,6 @@ final class MacGestureService: Service, @unchecked Sendable {
         lock.unlock()
         switcher.resetKeys()
         work?.cancel()
-        controller?.stop()
 
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -1321,6 +1434,12 @@ final class MacGestureService: Service, @unchecked Sendable {
         }
     }
 
+    private func clearSwitcherHoldModMask() {
+        lock.lock()
+        switcherHoldModMask = []
+        lock.unlock()
+    }
+
     private func switchToPreviousApp() {
         let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let selfID = Bundle.main.bundleIdentifier
@@ -1444,8 +1563,11 @@ final class MacGestureService: Service, @unchecked Sendable {
         lock.lock()
         if type == .scrollWheel && usesMouseWheelPreferences(captureActive: captureActive, tracking: isTracking) {
             let cfg = config
+            let tracker = mouseTracker
             lock.unlock()
-            applyMouseWheelPreferences(event, reverse: cfg.reverseScroll, speed: cfg.scrollSpeed)
+            let activeProduct = tracker?.resolveActiveMouseProduct() ?? ""
+            let resolved = resolveMouseConfig(for: activeProduct, cfg: cfg)
+            applyMouseWheelPreferences(event, reverse: resolved.reverseScroll, speed: resolved.scrollSpeed)
             return Unmanaged.passUnretained(event)
         }
         if captureActive {
@@ -1489,11 +1611,11 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         if type == .flagsChanged {
             if !holdModMask.isEmpty && !event.flags.contains(holdModMask) {
-                lock.lock()
-                switcherHoldModMask = []
-                lock.unlock()
-                Task { @MainActor [weak self] in
-                    self?.switcher.commitHoldSessionOnModifierRelease()
+                clearSwitcherHoldModMask()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.switcher.commitHoldSessionOnModifierRelease()
+                    }
                 }
             }
             return Unmanaged.passUnretained(event)
@@ -1504,32 +1626,36 @@ final class MacGestureService: Service, @unchecked Sendable {
             switch keyCode {
             case 53: // Esc
                 switcher.captureShortcut(keyCode)
-                lock.lock()
-                switcherHoldModMask = []
-                lock.unlock()
-                Task { @MainActor [weak self] in
-                    self?.switcher.hide()
+                clearSwitcherHoldModMask()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.switcher.hide()
+                    }
                 }
                 return nil
             case 123: // Left
                 switcher.captureShortcut(keyCode)
-                Task { @MainActor [weak self] in
-                    self?.switcher.stepHoldSelection(backward: true)
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.switcher.stepHoldSelection(backward: true)
+                    }
                 }
                 return nil
             case 124: // Right
                 switcher.captureShortcut(keyCode)
-                Task { @MainActor [weak self] in
-                    self?.switcher.stepHoldSelection(backward: false)
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.switcher.stepHoldSelection(backward: false)
+                    }
                 }
                 return nil
             case 36, 76: // Return / Keypad Enter
                 switcher.captureShortcut(keyCode)
-                lock.lock()
-                switcherHoldModMask = []
-                lock.unlock()
-                Task { @MainActor [weak self] in
-                    self?.switcher.commitHoldSessionOnModifierRelease()
+                clearSwitcherHoldModMask()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.switcher.commitHoldSessionOnModifierRelease()
+                    }
                 }
                 return nil
             default:
@@ -1570,14 +1696,18 @@ final class MacGestureService: Service, @unchecked Sendable {
                         switcherHoldModMask = baseFlags
                         lock.unlock()
                         let backward = masked.contains(.maskShift) && !cfg.switcherHotkeyShift
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            self.switcher.beginOrStepHoldSession(
-                                pinnedApps: cfg.pinnedApps,
-                                runningAppOrder: cfg.runningAppOrder,
-                                backward: backward
-                            ) { kind, bid, extra in
-                                callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: extra))
+                        DispatchQueue.main.async { [weak self] in
+                            MainActor.assumeIsolated {
+                                guard let self else { return }
+                                self.switcher.beginOrStepHoldSession(
+                                    pinnedApps: cfg.pinnedApps,
+                                    runningAppOrder: cfg.runningAppOrder,
+                                    backward: backward,
+                                    holdModifiers: baseFlags,
+                                    onAutoCommit: { [weak self] in self?.clearSwitcherHoldModMask() }
+                                ) { kind, bid, extra in
+                                    callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: extra))
+                                }
                             }
                         }
                         return nil
@@ -1777,28 +1907,28 @@ final class MacGestureService: Service, @unchecked Sendable {
             return nil
 
         case .otherMouseDown:
-            guard cfg.buttonsEnabled else {
-                return Unmanaged.passUnretained(event)
-            }
             let btn = event.getIntegerValueField(.mouseEventButtonNumber)
-            let kind: String?
-            switch btn {
-            case 2 where cfg.interceptMiddle:
-                kind = "button_middle"
-            case 3 where cfg.interceptBack:
-                kind = "button_back"
-            case 4 where cfg.interceptForward:
-                kind = "button_forward"
-            default:
-                kind = nil
-            }
-            guard let kind else {
+            let activeProduct = mouseTracker?.resolveActiveMouseProduct() ?? ""
+
+            let resolved = resolveMouseConfig(for: activeProduct, cfg: cfg)
+            guard resolved.buttonsEnabled, resolved.interceptButtons.contains(btn) else {
                 return Unmanaged.passUnretained(event)
+            }
+            let btnID: String
+            switch btn {
+            case 2:
+                btnID = "middle"
+            case 3:
+                btnID = "back"
+            case 4:
+                btnID = "forward"
+            default:
+                btnID = "button_\(btn)"
             }
             lock.lock()
             swallowedOtherButtons.insert(btn)
             lock.unlock()
-            callback?(Event(kind: kind, x: Double(loc.x), y: Double(loc.y), bundleID: frontBundleID, extra: ""))
+            callback?(Event(kind: "mouse_button", x: Double(loc.x), y: Double(loc.y), bundleID: frontBundleID, extra: "\(btnID)|\(activeProduct)"))
             return nil
 
         case .otherMouseUp:
@@ -1876,18 +2006,71 @@ final class MacGestureService: Service, @unchecked Sendable {
         )
     }
 
-    private func handleLogiModeShift() {
+    private func resolveMouseConfig(for product: String, cfg: NativeConfig) -> (reverseScroll: Bool, scrollSpeed: Double, buttonsEnabled: Bool, interceptButtons: Set<Int64>) {
+        let key = product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !key.isEmpty {
+            for p in cfg.mouseProfiles {
+                if p.product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key {
+                    let btns = Set(p.interceptButtons.map { Int64($0) })
+                    return (p.reverseScroll, p.scrollSpeed, p.buttonsEnabled, btns)
+                }
+            }
+        }
+        var defaultBtns = Set(cfg.defaultInterceptButtons.map { Int64($0) })
+        if defaultBtns.isEmpty {
+            if cfg.interceptMiddle { defaultBtns.insert(2) }
+            if cfg.interceptBack { defaultBtns.insert(3) }
+            if cfg.interceptForward { defaultBtns.insert(4) }
+        }
+        return (cfg.reverseScroll, cfg.scrollSpeed, cfg.buttonsEnabled, defaultBtns)
+    }
+
+    private func handleLogiButtonPressed(product: String, cid: UInt16) {
         lock.lock()
         let cfg = config
         let callback = onEvent
         lock.unlock()
 
-        guard cfg.buttonsEnabled, cfg.divertLogiModeShift else { return }
+        let key = product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var matchedProfile: MouseProfileNative?
+        if !key.isEmpty {
+            for p in cfg.mouseProfiles {
+                if p.product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key {
+                    matchedProfile = p
+                    break
+                }
+            }
+        }
+
+        let buttonsEnabled: Bool
+        let allowedCIDs: Set<UInt16>
+        if let mp = matchedProfile {
+            buttonsEnabled = mp.buttonsEnabled
+            allowedCIDs = Set(mp.divertLogiCIDs.map { UInt16($0) })
+        } else {
+            buttonsEnabled = cfg.buttonsEnabled
+            var cids = Set(cfg.defaultDivertLogiCIDs.map { UInt16($0) })
+            if cfg.divertLogiModeShift && cids.isEmpty {
+                cids.insert(0x00C4)
+            }
+            allowedCIDs = cids
+        }
+
+        guard buttonsEnabled, allowedCIDs.contains(cid) else { return }
         let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         if !frontBundleID.isEmpty && cfg.excludedBundleIDs.contains(frontBundleID) {
             return
         }
-        callback?(Event(kind: "button_logi_mode_shift", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
+        let btnID: String
+        switch cid {
+        case 0x00C4:
+            btnID = "logi_mode_shift"
+        case 0x00C3:
+            btnID = "logi_gesture"
+        default:
+            btnID = String(format: "logi_cid_%04x", cid)
+        }
+        callback?(Event(kind: "mouse_button", x: 0, y: 0, bundleID: frontBundleID, extra: "\(btnID)|\(product)"))
     }
 
     private func replayRightClick(downAt: CGPoint, upAt: CGPoint, flags: CGEventFlags, clickState: Int64) {
@@ -2310,24 +2493,257 @@ private final class OverlayCanvasView: NSView {
     }
 }
 
-// MARK: - Logitech HID++ 2.0 Mode Shift Controller
+// MARK: - Universal HID Mouse Tracker
+
+private final class MouseDeviceTracker: @unchecked Sendable {
+    struct ConnectedDevice {
+        let product: String
+        let vendorID: Int
+        let productID: Int
+        let transport: String
+    }
+
+    private struct InterfaceEntry {
+        let device: IOHIDDevice
+        let product: String
+        let vendorID: Int
+        let productID: Int
+        let transport: String
+    }
+
+    private let lock = NSLock()
+    private let onDevicesChanged: @Sendable () -> Void
+    private var manager: IOHIDManager?
+    private var runLoop: CFRunLoop?
+    private var thread: Thread?
+
+    private var entries: [IOHIDDevice: InterfaceEntry] = [:]
+    private var lastConnectedProduct = ""
+    private var lastActiveProduct = ""
+
+    init(onDevicesChanged: @escaping @Sendable () -> Void) {
+        self.onDevicesChanged = onDevicesChanged
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        let ready = DispatchSemaphore(value: 0)
+        let t = Thread { [weak self] in
+            guard let self else {
+                ready.signal()
+                return
+            }
+            guard let rl = CFRunLoopGetCurrent() else {
+                ready.signal()
+                return
+            }
+            let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+            let matchDict: [String: Any] = [
+                kIOHIDDeviceUsagePageKey: 0x01,
+                kIOHIDDeviceUsageKey: 0x02
+            ]
+            IOHIDManagerSetDeviceMatching(mgr, matchDict as CFDictionary)
+
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            IOHIDManagerRegisterDeviceMatchingCallback(mgr, { ctx, _, _, device in
+                guard let ctx else { return }
+                let tracker = Unmanaged<MouseDeviceTracker>.fromOpaque(ctx).takeUnretainedValue()
+                tracker.deviceMatched(device)
+            }, ctx)
+            IOHIDManagerRegisterDeviceRemovalCallback(mgr, { ctx, _, _, device in
+                guard let ctx else { return }
+                let tracker = Unmanaged<MouseDeviceTracker>.fromOpaque(ctx).takeUnretainedValue()
+                tracker.deviceRemoved(device)
+            }, ctx)
+            IOHIDManagerRegisterInputValueCallback(mgr, { ctx, _, sender, _ in
+                guard let ctx, let sender else { return }
+                let tracker = Unmanaged<MouseDeviceTracker>.fromOpaque(ctx).takeUnretainedValue()
+                let device = Unmanaged<IOHIDDevice>.fromOpaque(sender).takeUnretainedValue()
+                tracker.handleInputValue(device)
+            }, ctx)
+
+            IOHIDManagerScheduleWithRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
+            IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+
+            self.lock.lock()
+            self.manager = mgr
+            self.runLoop = rl
+            self.lock.unlock()
+
+            ready.signal()
+            CFRunLoopRun()
+
+            self.lock.lock()
+            self.entries.removeAll()
+            self.lock.unlock()
+
+            IOHIDManagerUnscheduleFromRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
+            IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+        t.name = "tack.gesture.mousetracker"
+        t.qualityOfService = .utility
+
+        lock.lock()
+        self.thread = t
+        lock.unlock()
+
+        t.start()
+        ready.wait()
+    }
+
+    func stop() {
+        lock.lock()
+        let rl = runLoop
+        runLoop = nil
+        manager = nil
+        thread = nil
+        lock.unlock()
+
+        if let rl {
+            CFRunLoopStop(rl)
+        }
+    }
+
+    func refresh() {
+        stop()
+        start()
+    }
+
+    func connectedDevices() -> [ConnectedDevice] {
+        lock.lock()
+        let snapshot = Array(entries.values)
+        lock.unlock()
+
+        var seen = Set<String>()
+        var out: [ConnectedDevice] = []
+        for e in snapshot {
+            let key = e.product.lowercased()
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            out.append(ConnectedDevice(
+                product: e.product,
+                vendorID: e.vendorID,
+                productID: e.productID,
+                transport: e.transport
+            ))
+        }
+        return out
+    }
+
+    func resolveActiveMouseProduct() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let connected = Set(entries.values.map { $0.product })
+        if !lastActiveProduct.isEmpty && connected.contains(lastActiveProduct) {
+            return lastActiveProduct
+        }
+        if connected.count == 1, let only = connected.first {
+            return only
+        }
+        if !lastConnectedProduct.isEmpty && connected.contains(lastConnectedProduct) {
+            return lastConnectedProduct
+        }
+        return connected.first ?? ""
+    }
+
+    private func deviceMatched(_ device: IOHIDDevice) {
+        let builtIn = (IOHIDDeviceGetProperty(device, kIOHIDBuiltInKey as CFString) as? NSNumber)?.intValue ?? 0
+        if builtIn == 1 { return }
+
+        let primaryUsagePage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
+        let primaryUsage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsageKey as CFString) as? NSNumber)?.intValue ?? 0
+        guard primaryUsagePage == 0x01 && (primaryUsage == 0x02 || primaryUsage == 0x01) else {
+            return
+        }
+
+        let rawProduct = (IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String) ?? ""
+        let product = rawProduct.trimmingCharacters(in: .whitespacesAndNewlines)
+        if product.isEmpty || product == "(null)" { return }
+
+        let vid = (IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue ?? 0
+        let pid = (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? NSNumber)?.intValue ?? 0
+        let transport = (IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String) ?? ""
+
+        let entry = InterfaceEntry(
+            device: device,
+            product: product,
+            vendorID: vid,
+            productID: pid,
+            transport: transport
+        )
+
+        lock.lock()
+        let prevProducts = Set(entries.values.map { $0.product.lowercased() })
+        entries[device] = entry
+        lastConnectedProduct = product
+        let nowProducts = Set(entries.values.map { $0.product.lowercased() })
+        lock.unlock()
+
+        if prevProducts != nowProducts {
+            onDevicesChanged()
+        }
+    }
+
+    private func deviceRemoved(_ device: IOHIDDevice) {
+        lock.lock()
+        let prevProducts = Set(entries.values.map { $0.product.lowercased() })
+        let removed = entries.removeValue(forKey: device)
+        let nowProducts = Set(entries.values.map { $0.product.lowercased() })
+        if let rem = removed, !entries.values.contains(where: { $0.product == rem.product }) {
+            if lastActiveProduct == rem.product { lastActiveProduct = "" }
+            if lastConnectedProduct == rem.product { lastConnectedProduct = "" }
+        }
+        lock.unlock()
+
+        if removed != nil && prevProducts != nowProducts {
+            onDevicesChanged()
+        }
+    }
+
+    private func handleInputValue(_ device: IOHIDDevice) {
+        lock.lock()
+        if let entry = entries[device] {
+            lastActiveProduct = entry.product
+        }
+        lock.unlock()
+    }
+}
+
+// MARK: - Logitech HID++ 2.0 Dynamic Button Controller
 
 private final class LogiHIDPPController: @unchecked Sendable {
+    struct DeviceState {
+        let product: String
+        let transport: String
+        let hidppReady: Bool
+        let permDenied: Bool
+        let specialCIDs: [UInt16]
+    }
+
     private final class TrackedDevice {
         let device: IOHIDDevice
         let product: String
+        let transport: String
         let devIdx: UInt8
         let buffer: UnsafeMutablePointer<UInt8>
         let bufferSize: Int
         var isOpen = false
         var permissionDenied = false
         var reprogIdx: UInt8 = 0
-        var modeShiftPressed = false
+        var cidCount: Int = 0
+        var nextCidIndex: Int = 0
+        var enumDone = false
+        var specialCIDs: [UInt16] = []
+        var pressedCIDs = Set<UInt16>()
         weak var owner: LogiHIDPPController?
 
-        init(device: IOHIDDevice, product: String, devIdx: UInt8, bufferSize: Int, owner: LogiHIDPPController) {
+        init(device: IOHIDDevice, product: String, transport: String, devIdx: UInt8, bufferSize: Int, owner: LogiHIDPPController) {
             self.device = device
             self.product = product
+            self.transport = transport
             self.devIdx = devIdx
             self.bufferSize = max(bufferSize, 20)
             self.buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: self.bufferSize)
@@ -2340,18 +2756,32 @@ private final class LogiHIDPPController: @unchecked Sendable {
         }
     }
 
+    private static let ignoredButtonCIDs: Set<UInt16> = [
+        0x0050, 0x0051, 0x0052, 0x0053, 0x0056, // standard left/right/middle/back/forward
+        0x00D7,                                 // Easy-Switch / Switch Receivers
+    ]
+
     private let lock = NSLock()
-    private var divertEnabled: Bool
-    private let onModeShift: @Sendable () -> Void
+    private var defaultDivertCIDs: Set<UInt16>
+    private var perDeviceDivertCIDs: [String: Set<UInt16>]
+    private let onButtonPressed: @Sendable (String, UInt16) -> Void
+    private let onDevicesChanged: @Sendable () -> Void
 
     private var manager: IOHIDManager?
     private var runLoop: CFRunLoop?
     private var thread: Thread?
     private var devices: [IOHIDDevice: TrackedDevice] = [:]
 
-    init(divert: Bool, onModeShift: @escaping @Sendable () -> Void) {
-        self.divertEnabled = divert
-        self.onModeShift = onModeShift
+    init(
+        defaultDivertCIDs: Set<UInt16>,
+        perDeviceDivertCIDs: [String: Set<UInt16>],
+        onButtonPressed: @escaping @Sendable (String, UInt16) -> Void,
+        onDevicesChanged: @escaping @Sendable () -> Void
+    ) {
+        self.defaultDivertCIDs = defaultDivertCIDs
+        self.perDeviceDivertCIDs = perDeviceDivertCIDs
+        self.onButtonPressed = onButtonPressed
+        self.onDevicesChanged = onDevicesChanged
     }
 
     deinit {
@@ -2424,33 +2854,71 @@ private final class LogiHIDPPController: @unchecked Sendable {
         }
     }
 
-    func setDivert(_ enabled: Bool) {
+    func setDivertConfig(defaultCIDs: Set<UInt16>, perDeviceCIDs: [String: Set<UInt16>]) {
         lock.lock()
-        let changed = (divertEnabled != enabled)
-        divertEnabled = enabled
+        let changed = (defaultDivertCIDs != defaultCIDs) || (perDeviceDivertCIDs != perDeviceCIDs)
+        defaultDivertCIDs = defaultCIDs
+        perDeviceDivertCIDs = perDeviceCIDs
         let rl = runLoop
         lock.unlock()
 
         guard changed, let rl else { return }
         CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
-            self?.applyDivertToAll(enabled: enabled)
+            self?.applyDivertToAll()
         }
         CFRunLoopWakeUp(rl)
     }
 
-    func statusString(divertEnabled: Bool, inputMonitoringTrusted: Bool) -> String {
+    func deviceStates() -> [DeviceState] {
         lock.lock()
-        let trackedList = Array(devices.values)
+        let all = Array(devices.values)
         lock.unlock()
 
-        guard let primary = trackedList.first else {
+        var byProduct: [String: DeviceState] = [:]
+        for td in all {
+            let key = td.product.lowercased()
+            let ready = td.isOpen && td.reprogIdx != 0
+            let denied = td.permissionDenied && !td.isOpen
+            if let existing = byProduct[key] {
+                var mergedCIDs = existing.specialCIDs
+                for c in td.specialCIDs where !mergedCIDs.contains(c) {
+                    mergedCIDs.append(c)
+                }
+                byProduct[key] = DeviceState(
+                    product: existing.product,
+                    transport: existing.transport.isEmpty ? td.transport : existing.transport,
+                    hidppReady: existing.hidppReady || ready,
+                    permDenied: existing.permDenied || denied,
+                    specialCIDs: mergedCIDs
+                )
+            } else {
+                byProduct[key] = DeviceState(
+                    product: td.product,
+                    transport: td.transport,
+                    hidppReady: ready,
+                    permDenied: denied,
+                    specialCIDs: td.specialCIDs
+                )
+            }
+        }
+        return Array(byProduct.values)
+    }
+
+    func statusString(
+        defaultCIDs: Set<UInt16>,
+        perDeviceCIDs: [String: Set<UInt16>],
+        inputMonitoringTrusted: Bool
+    ) -> String {
+        let states = deviceStates()
+        guard let primary = states.first else {
             return "未检测到罗技 HID++ 鼠标"
         }
 
-        if !inputMonitoringTrusted || trackedList.contains(where: { $0.permissionDenied && !$0.isOpen }) {
+        if !inputMonitoringTrusted || states.contains(where: { $0.permDenied }) {
             return "已连接：\(primary.product)（需输入监控权限）"
         }
-        if divertEnabled && trackedList.contains(where: { $0.isOpen && $0.reprogIdx != 0 }) {
+        let targetCIDs = targetDivertCIDs(for: primary.product, defaultCIDs: defaultCIDs, perDeviceCIDs: perDeviceCIDs)
+        if !targetCIDs.isEmpty && primary.hidppReady {
             return "已连接：\(primary.product)（HID++ 已接管）"
         }
         return "已连接：\(primary.product)（未开启接管）"
@@ -2463,6 +2931,18 @@ private final class LogiHIDPPController: @unchecked Sendable {
         return denied
     }
 
+    private func targetDivertCIDs(
+        for product: String,
+        defaultCIDs: Set<UInt16>,
+        perDeviceCIDs: [String: Set<UInt16>]
+    ) -> Set<UInt16> {
+        let key = product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let specific = perDeviceCIDs[key] {
+            return specific
+        }
+        return defaultCIDs
+    }
+
     // MARK: - HID RunLoop Callbacks
 
     private func deviceMatched(_ device: IOHIDDevice) {
@@ -2473,10 +2953,18 @@ private final class LogiHIDPPController: @unchecked Sendable {
         }
 
         let transport = (IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String) ?? ""
-        let product = (IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String) ?? "Logitech HID++"
+        let rawProduct = (IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String) ?? "Logitech HID++"
+        let product = rawProduct.trimmingCharacters(in: .whitespacesAndNewlines)
         let devIdx: UInt8 = (usagePage == 0xFF43 || transport == "Bluetooth Low Energy") ? 0xFF : 0x01
 
-        let tracked = TrackedDevice(device: device, product: product, devIdx: devIdx, bufferSize: maxIn, owner: self)
+        let tracked = TrackedDevice(
+            device: device,
+            product: product.isEmpty ? "Logitech HID++" : product,
+            transport: transport,
+            devIdx: devIdx,
+            bufferSize: maxIn,
+            owner: self
+        )
         let openResult = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
         if openResult == kIOReturnSuccess {
             tracked.isOpen = true
@@ -2500,6 +2988,7 @@ private final class LogiHIDPPController: @unchecked Sendable {
         lock.lock()
         devices[device] = tracked
         lock.unlock()
+        onDevicesChanged()
     }
 
     private func deviceRemoved(_ device: IOHIDDevice) {
@@ -2511,6 +3000,9 @@ private final class LogiHIDPPController: @unchecked Sendable {
             IOHIDDeviceRegisterInputReportCallback(device, td.buffer, td.bufferSize, nil, nil)
             IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
         }
+        if removed != nil {
+            onDevicesChanged()
+        }
     }
 
     private func closeAllDevicesOnRunLoop() {
@@ -2521,23 +3013,45 @@ private final class LogiHIDPPController: @unchecked Sendable {
 
         for td in all where td.isOpen {
             if td.reprogIdx != 0 {
-                sendSetCidReporting(td: td, cid: 0x00C4, divert: false)
+                let cids = td.specialCIDs.isEmpty ? [UInt16(0x00C4)] : td.specialCIDs
+                for cid in cids {
+                    sendSetCidReporting(td: td, cid: cid, divert: false)
+                }
             }
             IOHIDDeviceRegisterInputReportCallback(td.device, td.buffer, td.bufferSize, nil, nil)
             IOHIDDeviceClose(td.device, IOOptionBits(kIOHIDOptionsTypeNone))
         }
     }
 
-    private func applyDivertToAll(enabled: Bool) {
+    private func applyDivertToAll() {
         lock.lock()
         let all = Array(devices.values)
+        let defCIDs = defaultDivertCIDs
+        let perDev = perDeviceDivertCIDs
         lock.unlock()
 
         for td in all where td.isOpen && td.reprogIdx != 0 {
-            sendSetCidReporting(td: td, cid: 0x0052, divert: false)
-            sendSetCidReporting(td: td, cid: 0x0053, divert: false)
-            sendSetCidReporting(td: td, cid: 0x0056, divert: false)
-            sendSetCidReporting(td: td, cid: 0x00C4, divert: enabled)
+            applyDivert(to: td, defaultCIDs: defCIDs, perDeviceCIDs: perDev)
+        }
+    }
+
+    private func applyDivert(
+        to td: TrackedDevice,
+        defaultCIDs: Set<UInt16>,
+        perDeviceCIDs: [String: Set<UInt16>]
+    ) {
+        sendSetCidReporting(td: td, cid: 0x0052, divert: false)
+        sendSetCidReporting(td: td, cid: 0x0053, divert: false)
+        sendSetCidReporting(td: td, cid: 0x0056, divert: false)
+
+        let target = targetDivertCIDs(for: td.product, defaultCIDs: defaultCIDs, perDeviceCIDs: perDeviceCIDs)
+        let candidateCIDs = td.specialCIDs.isEmpty ? [UInt16(0x00C4)] : td.specialCIDs
+        for cid in candidateCIDs {
+            sendSetCidReporting(td: td, cid: cid, divert: target.contains(cid))
+        }
+        // Also divert any explicitly requested CID even if not yet listed
+        for cid in target where !candidateCIDs.contains(cid) {
+            sendSetCidReporting(td: td, cid: cid, divert: true)
         }
     }
 
@@ -2549,6 +3063,33 @@ private final class LogiHIDPPController: @unchecked Sendable {
         packet[3] = 0x0F // getFeature | swID 0x0F
         packet[4] = 0x1B // 0x1B04
         packet[5] = 0x04
+        _ = packet.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return kIOReturnError }
+            return IOHIDDeviceSetReport(td.device, kIOHIDReportTypeOutput, 0x11, base, 20)
+        }
+    }
+
+    private func sendGetCount(td: TrackedDevice) {
+        guard td.reprogIdx != 0 else { return }
+        var packet = [UInt8](repeating: 0, count: 20)
+        packet[0] = 0x11
+        packet[1] = td.devIdx
+        packet[2] = td.reprogIdx
+        packet[3] = 0x0F // getCount (func 0) | swID 0x0F
+        _ = packet.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return kIOReturnError }
+            return IOHIDDeviceSetReport(td.device, kIOHIDReportTypeOutput, 0x11, base, 20)
+        }
+    }
+
+    private func sendGetCidInfo(td: TrackedDevice, index: Int) {
+        guard td.reprogIdx != 0, index >= 0 && index < 256 else { return }
+        var packet = [UInt8](repeating: 0, count: 20)
+        packet[0] = 0x11
+        packet[1] = td.devIdx
+        packet[2] = td.reprogIdx
+        packet[3] = 0x1F // getCidInfo (func 1) | swID 0x0F
+        packet[4] = UInt8(index)
         _ = packet.withUnsafeBufferPointer { ptr in
             guard let base = ptr.baseAddress else { return kIOReturnError }
             return IOHIDDeviceSetReport(td.device, kIOHIDReportTypeOutput, 0x11, base, 20)
@@ -2581,40 +3122,89 @@ private final class LogiHIDPPController: @unchecked Sendable {
             if featureIdx != 0 {
                 lock.lock()
                 td.reprogIdx = featureIdx
-                let shouldDivert = divertEnabled
+                td.cidCount = 0
+                td.nextCidIndex = 0
+                td.enumDone = false
+                td.specialCIDs = []
                 lock.unlock()
                 // Restore standard OS mouse button events for Middle (0x0052), Back (0x0053),
                 // and Forward (0x0056) in case Logi Options+ left them diverted in mouse RAM.
                 sendSetCidReporting(td: td, cid: 0x0052, divert: false)
                 sendSetCidReporting(td: td, cid: 0x0053, divert: false)
                 sendSetCidReporting(td: td, cid: 0x0056, divert: false)
-                sendSetCidReporting(td: td, cid: 0x00C4, divert: shouldDivert)
+                sendGetCount(td: td)
             }
             return
         }
 
-        // Diverted button notification from 0x1B04
         let reprogIdx = td.reprogIdx
-        if reprogIdx != 0 && report[2] == reprogIdx && (report[3] & 0xF0) == 0x00 {
-            var foundModeShift = false
+        guard reprogIdx != 0, report[2] == reprogIdx else { return }
+
+        // 0x1B04 getCount response (func 0, swID 0x0F)
+        if report[3] == 0x0F {
+            let count = min(Int(report[4]), 32)
+            lock.lock()
+            td.cidCount = count
+            td.nextCidIndex = 0
+            td.specialCIDs = []
+            td.enumDone = (count == 0)
+            let defCIDs = defaultDivertCIDs
+            let perDev = perDeviceDivertCIDs
+            lock.unlock()
+            if count > 0 {
+                sendGetCidInfo(td: td, index: 0)
+            } else {
+                applyDivert(to: td, defaultCIDs: defCIDs, perDeviceCIDs: perDev)
+                onDevicesChanged()
+            }
+            return
+        }
+
+        // 0x1B04 getCidInfo response (func 1, swID 0x0F)
+        if report[3] == 0x1F {
+            let cid = (UInt16(report[4]) << 8) | UInt16(report[5])
+            let flags1 = report[8]
+            let isDivertable = (flags1 & 0x20) != 0
+            let isVirtual = (flags1 & 0x80) != 0
+
+            lock.lock()
+            if cid != 0 && isDivertable && !isVirtual && !Self.ignoredButtonCIDs.contains(cid) && !td.specialCIDs.contains(cid) {
+                td.specialCIDs.append(cid)
+            }
+            td.nextCidIndex += 1
+            let nextIdx = td.nextCidIndex
+            let total = td.cidCount
+            if nextIdx >= total {
+                td.enumDone = true
+            }
+            let defCIDs = defaultDivertCIDs
+            let perDev = perDeviceDivertCIDs
+            lock.unlock()
+
+            if nextIdx < total {
+                sendGetCidInfo(td: td, index: nextIdx)
+            } else {
+                applyDivert(to: td, defaultCIDs: defCIDs, perDeviceCIDs: perDev)
+                onDevicesChanged()
+            }
+            return
+        }
+
+        // Diverted button notification from 0x1B04 (event 0, swID 0x00)
+        if report[3] == 0x00 {
+            var nowPressed = Set<UInt16>()
             var i = 4
             while i + 1 <= 11 {
                 let cid = (UInt16(report[i]) << 8) | UInt16(report[i + 1])
-                if cid == 0x00C4 {
-                    foundModeShift = true
-                    break
-                }
-                if cid == 0 {
-                    break
-                }
+                if cid == 0 { break }
+                nowPressed.insert(cid)
                 i += 2
             }
 
-            if foundModeShift && !td.modeShiftPressed {
-                td.modeShiftPressed = true
-                onModeShift()
-            } else if !foundModeShift {
-                td.modeShiftPressed = false
+            let newlyPressed = nowPressed.subtracting(td.pressedCIDs)
+            td.pressedCIDs = nowPressed
+            for cid in newlyPressed {
+                onButtonPressed(td.product, cid)
             }
         }
     }

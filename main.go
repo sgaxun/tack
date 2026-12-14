@@ -184,9 +184,10 @@ type app struct {
 	logiStatus           string
 	lastFrontApp         gesturemod.AppInfo
 	settingsWin          *mygo.Window
-	settingsTrusted      *ui.Signal[bool]
-	settingsInputTrusted *ui.Signal[bool]
+	settingsTrusted       *ui.Signal[bool]
+	settingsInputTrusted  *ui.Signal[bool]
 	settingsLogiStatus   *ui.Signal[string]
+	settingsMouseDevices *ui.Signal[[]gesturemod.MouseDeviceInfo]
 	settingsTabSig       *ui.Signal[int]
 	settingsSync         func(gesture.Config)
 	settingsUpdateSync   func(updateState)
@@ -554,6 +555,7 @@ func (a *app) update() {
 	a.mu.Lock()
 	trusted := a.trusted
 	inputTrusted := a.inputTrusted
+	svc := a.gestureSvc
 	a.mu.Unlock()
 	a.updateMu.Lock()
 	updateVer := ""
@@ -561,8 +563,15 @@ func (a *app) update() {
 		updateVer = a.updateState.release.Version
 	}
 	a.updateMu.Unlock()
-	logiRule, logiOK := gesture.FindButtonRule(st.cfg.Gesture.Buttons, gesture.ButtonLogiModeShift)
-	needInputPerm := st.cfg.Gesture.ButtonsEnabled && logiOK && logiRule.Enabled && !inputTrusted
+	var logiProducts []string
+	if svc != nil {
+		for _, m := range svc.ConnectedMice() {
+			if m.IsLogitech && m.Product != "" {
+				logiProducts = append(logiProducts, m.Product)
+			}
+		}
+	}
+	needInputPerm := !inputTrusted && gesture.ConfigNeedsLogiInputMonitoring(st.cfg.Gesture, logiProducts)
 	key := fmt.Sprintf("%v|%s|%s|%s|%v|%v|%v|%s",
 		st.cfg.Locked, st.cfg.LockedID, st.current, st.err,
 		st.cfg.Gesture.Enabled, trusted, needInputPerm, updateVer)
@@ -812,6 +821,32 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 	backRule, backOK := gesture.FindButtonRule(cfg.Buttons, gesture.ButtonBack)
 	fwdRule, fwdOK := gesture.FindButtonRule(cfg.Buttons, gesture.ButtonForward)
 	logiRule, logiOK := gesture.FindButtonRule(cfg.Buttons, gesture.ButtonLogiModeShift)
+	collectButtonTargets := func(rules []gesture.ButtonRule) (stdBtns []int, logiCIDs []int) {
+		for _, r := range rules {
+			if !r.Enabled {
+				continue
+			}
+			if btnNum, ok := gesture.ParseStandardButtonNumber(r.Button); ok {
+				stdBtns = append(stdBtns, btnNum)
+			} else if cid, ok := gesture.ParseLogiCID(r.Button); ok {
+				logiCIDs = append(logiCIDs, cid)
+			}
+		}
+		return stdBtns, logiCIDs
+	}
+	defStdBtns, defLogiCIDs := collectButtonTargets(cfg.Buttons)
+	nativeMouseProfiles := make([]gesturemod.MouseProfileNative, 0, len(cfg.MouseProfiles))
+	for _, mp := range cfg.MouseProfiles {
+		stdBtns, logiCIDs := collectButtonTargets(mp.Buttons)
+		nativeMouseProfiles = append(nativeMouseProfiles, gesturemod.MouseProfileNative{
+			Product:          mp.Product,
+			ReverseScroll:    mp.ReverseScroll,
+			ScrollSpeed:      mp.ScrollSpeed,
+			ButtonsEnabled:   mp.ButtonsEnabled,
+			InterceptButtons: stdBtns,
+			DivertLogiCIDs:   logiCIDs,
+		})
+	}
 	pinned := make([]gesturemod.AppInfo, 0, len(cfg.PinnedApps))
 	for _, p := range cfg.PinnedApps {
 		if p.BundleID != "" {
@@ -889,6 +924,9 @@ func (a *app) toNativeGestureConfig(cfg gesture.Config) gesturemod.NativeConfig 
 		DivertLogiModeShift:          logiOK && logiRule.Enabled,
 		ReverseScroll:                cfg.ReverseScroll,
 		ScrollSpeed:                  cfg.ScrollSpeed,
+		DefaultInterceptButtons:      defStdBtns,
+		DefaultDivertLogiCIDs:        defLogiCIDs,
+		MouseProfiles:                nativeMouseProfiles,
 		SwitcherHotkeyKey:            hotkeyKey,
 		SwitcherHotkeyCmd:            hotkeyCmd,
 		SwitcherHotkeyOpt:            hotkeyOpt,
@@ -952,7 +990,7 @@ func (a *app) initGesture() {
 	a.restoreKeepAwake(svc)
 	a.applyAutoDisconnectBuiltIn()
 	a.syncControlCenter()
-	needTap := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(dispCfg.KeyboardBacklightShortcut) != "" || strings.TrimSpace(a.cfg.ScreenCleanShortcut) != "" || strings.TrimSpace(a.cfg.KeyboardLockShortcut) != ""
+	needTap := cfg.Enabled || gesture.ConfigNeedsMouseTap(cfg) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(dispCfg.KeyboardBacklightShortcut) != "" || strings.TrimSpace(a.cfg.ScreenCleanShortcut) != "" || strings.TrimSpace(a.cfg.KeyboardLockShortcut) != ""
 	if (needTap || cfg.Layout.NeedsEventTap()) && trusted {
 		if err := svc.Start(a.handleGestureEvent); err == nil {
 			a.mu.Lock()
@@ -968,7 +1006,7 @@ func (a *app) syncGestureTap() {
 	a.mu.Lock()
 	svc := a.gestureSvc
 	cfg := a.cfg.Gesture
-	enabled := cfg.Enabled || cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(a.cfg.Display.KeyboardBacklightShortcut) != "" || strings.TrimSpace(a.cfg.ScreenCleanShortcut) != "" || strings.TrimSpace(a.cfg.KeyboardLockShortcut) != "" || a.cfg.Keymap.HasEnabledHoldCombo()
+	enabled := cfg.Enabled || gesture.ConfigNeedsMouseTap(cfg) || strings.TrimSpace(cfg.SwitcherShortcut) != "" || strings.TrimSpace(a.cfg.Display.KeyboardBacklightShortcut) != "" || strings.TrimSpace(a.cfg.ScreenCleanShortcut) != "" || strings.TrimSpace(a.cfg.KeyboardLockShortcut) != "" || a.cfg.Keymap.HasEnabledHoldCombo()
 	trusted := a.trusted
 	running := a.tapRunning
 	a.mu.Unlock()
@@ -1200,6 +1238,64 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 			svc.FlashHUD(rule.Name, ruleActionSummary(rule), true)
 		}
 		a.executeGestureRule(rule, svc)
+
+	case "mouse_button":
+		parts := strings.SplitN(ev.Extra, "|", 2)
+		btnID := gesture.MouseButtonID(parts[0])
+		product := ""
+		if len(parts) > 1 {
+			product = parts[1]
+		}
+		a.mu.Lock()
+		cfg := a.cfg.Gesture
+		svc := a.gestureSvc
+		a.mu.Unlock()
+
+		_, _, buttonsEnabled, buttons := gesture.ResolveMouseSettings(cfg, product)
+		if !buttonsEnabled {
+			return
+		}
+		btnRule, ok := gesture.FindButtonRule(buttons, btnID)
+		if !ok || !btnRule.Enabled {
+			return
+		}
+		if svc != nil && cfg.ShowHUD {
+			svc.FlashHUD(btnRule.Name, buttonActionSummary(btnRule), true)
+		}
+		a.executeGestureRule(gesture.Rule{
+			Name:         btnRule.Name,
+			Enabled:      btnRule.Enabled,
+			Action:       btnRule.Action,
+			Shortcut:     btnRule.Shortcut,
+			SystemAction: btnRule.SystemAction,
+			Command:      btnRule.Command,
+		}, svc)
+
+	case "mouse_devices_changed":
+		go func() {
+			a.mu.Lock()
+			svc := a.gestureSvc
+			win := a.settingsWin
+			miceSig := a.settingsMouseDevices
+			logiSig := a.settingsLogiStatus
+			a.mu.Unlock()
+			if svc == nil {
+				return
+			}
+			mice := svc.ConnectedMice()
+			logiStatus := svc.LogiDeviceStatus()
+			if win != nil {
+				win.Update(func() {
+					if miceSig != nil {
+						miceSig.Set(mice)
+					}
+					if logiSig != nil {
+						logiSig.Set(logiStatus)
+					}
+				})
+			}
+			mygo.RunOnMain(a.update)
+		}()
 
 	case "button_middle", "button_back", "button_forward", "button_logi_mode_shift":
 		var btnID gesture.MouseButtonID
