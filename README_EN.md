@@ -18,6 +18,60 @@ Built with Go and Swift ([MyGo](https://mygo.run) `v1.0.0-beta.9`) — zero cgo,
 
 ---
 
+## Screenshots
+
+### Control Center & System Monitor
+Click the menu bar pin to toggle Bluetooth Unlock, pin/switch input sources, enable gestures, or switch to System Monitor for CPU/memory pressure and process controls:
+
+<p align="center">
+  <img src="docs/screenshots/control-center.png" alt="Control Center Popover" width="300" />
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/screenshots/system-monitor.png" alt="System Monitor Popover" width="300" />
+</p>
+
+### App & Window Switcher
+Two switcher styles, both supporting live multi-window hover previews and single-window close:
+
+- **Fixed Grid Panel**: Pin favorite apps, drag to reorder, jump with `1–9`, and launch unrunning pinned apps on click.
+
+![Fixed Grid Window Switcher](docs/screenshots/window-switcher-grid.png)
+
+- **Compact Horizontal Bar**: Ordered by most recently used — tap to quick-switch to the previous app, or hold and press `Tab / ⇧Tab` and release to switch.
+
+![Compact Horizontal Window Switcher](docs/screenshots/window-switcher.png)
+
+### Right-Click Gestures (Animated Trail)
+Animated gesture previews, live trail recorder, and per-app rules:
+
+![Gesture Settings Demo](docs/screenshots/settings-gestures.gif)
+
+### Window Layout (Live Demo)
+Hover any option on the left to preview the top layout bar, edge snapping, shake-to-focus, and Dock previews:
+
+![Window Layout Live Demo](docs/screenshots/settings-layout.gif)
+
+<details>
+<summary>More Settings (Mouse & Scroll / Screenshots & Pins / Bluetooth)</summary>
+
+#### Mouse & Scroll
+Per-device external mouse scroll tuning, button mapping, and Logitech HID++ 2.0 support:
+
+![Mouse & Scroll Settings](docs/screenshots/settings-mouse.png)
+
+#### Screenshots & Pins
+Customize double-left, single-right, and double-right click actions alongside pins and the shelf:
+
+![Screenshot & Pin Settings](docs/screenshots/settings-capture.png)
+
+#### Bluetooth & Auto-Unlock
+Monitor device batteries, view connection HUDs, and bind nearby BLE devices for proximity lock/unlock:
+
+![Bluetooth Unlock Settings](docs/screenshots/settings-ble.png)
+
+</details>
+
+---
+
 ## Features
 
 ### 1. Control Center-Style Menu Bar Popover
@@ -88,35 +142,6 @@ Built with Go and Swift ([MyGo](https://mygo.run) `v1.0.0-beta.9`) — zero cgo,
 - Drag pins to move, scroll to zoom, or hold Command while scrolling to adjust opacity. Swap the two gestures in Settings. Press S to toggle thumbnail size or Z for original size. Right-click to rotate or flip. Option-click to restore mouse input on a click-through pin.
 - The temporary shelf is off by default on new installations. Choose hanging, compact or preview mode to enable it. Compact and preview shelves can dock in any corner, with the top right as the default. Drag a single preview directly or hover to reveal its controls. Command-click or Shift-click to drag several images together. Older images can be evicted to limit memory. Disabling the shelf or quitting clears its contents.
 - Scan QR codes locally from a selection, clipboard image, pin or shelf. Compare the result with the image, edit the text, rescan or choose a copy format. The gear menu enables optional automatic copying for single codes. Links open only on request.
-
----
-
-## Screenshots
-
-### Control Center Menu Bar Popover
-Click the menu bar pin to toggle Bluetooth Unlock, lock or switch input sources, and enable/disable gestures:
-
-<img src="docs/screenshots/control-center.png" alt="Control Center Popover" width="360" />
-
-### App & Window Switcher
-Pin apps, drag to reorder, jump with keys `1–9`, hover multi-window apps for live previews, and close individual windows:
-
-![App & Window Switcher](docs/screenshots/window-switcher.png)
-
-### Gesture Settings (Trail Recorder & Per-App Rules)
-Manage all modules from a unified sidebar with animated gesture previews and a live trail recorder:
-
-![Gesture Settings](docs/screenshots/settings-gestures.png)
-
-### Mouse & Scroll Settings (Independent Scroll & Logitech HID++)
-Independent external-mouse scroll reversal/speed plus Middle, Side, and Logitech Mode Shift button customization:
-
-![Mouse & Scroll Settings](docs/screenshots/settings-mouse.png)
-
-### Bluetooth Unlock Settings (Proximity Auto-Lock & Unlock)
-Bind nearby BLE devices, tune Lock/Unlock RSSI thresholds and no-signal timeout, and store your login password in Keychain:
-
-![Bluetooth Unlock Settings](docs/screenshots/settings-ble.png)
 
 ---
 
