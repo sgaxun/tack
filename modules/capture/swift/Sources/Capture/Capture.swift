@@ -36,6 +36,9 @@ final class CaptureService: Service {
         guard !stopped else { return }
         options = o
         selection.border = o.border
+        selection.doubleLeftAction = o.doubleLeftAction
+        selection.singleRightAction = o.singleRightAction
+        selection.doubleRightAction = o.doubleRightAction
         pins.configure(scale: o.scale, opacity: o.opacity, border: o.pinBorder, shadow: o.pinShadow,
                        rounded: o.rounded, doubleClose: o.doubleClose, restore: o.restore, reverse: o.reverse)
         shelf.configure(mode: o.shelfMode, display: o.shelfDisplay, corner: o.shelfCorner, hover: o.hover,
@@ -71,8 +74,7 @@ final class CaptureService: Service {
             DispatchQueue.main.asyncAfter(deadline: .now() + (needsDismissal ? 0.12 : 0)) { [weak self] in
                 guard let self, !self.stopped, self.active else { return }
                 self.selection.start(cursor: o.cursor, crosshair: o.crosshair, magnifier: o.magnifier,
-                                     hint: o.hint, shadow: o.shadow, doubleRight: o.doubleRight,
-                                     disableRight: o.disableRight, qrOnly: action.hasPrefix("qr"), excluding: shelfIDs)
+                                     hint: o.hint, shadow: o.shadow, qrOnly: action.hasPrefix("qr"), excluding: shelfIDs)
             }
         case "pin", "clipboardQR":
             guard let image = ImageExporter.clipboardImage() else { report("剪贴板中没有图片"); return }
@@ -101,8 +103,7 @@ final class CaptureService: Service {
                 guard let self, !self.stopped else { return }
                 if next == "back" {
                     self.selection.start(cursor: o.cursor, crosshair: o.crosshair, magnifier: o.magnifier,
-                                         hint: o.hint, shadow: o.shadow, doubleRight: o.doubleRight,
-                                         disableRight: o.disableRight, restoring: rect)
+                                         hint: o.hint, shadow: o.shadow, restoring: rect)
                 } else if let longImage, next == "edit" {
                     self.selection.edit(longImage)
                 } else {
@@ -118,8 +119,18 @@ final class CaptureService: Service {
             return
         }
         if action == "qr" { active = false; perform("qr", output); return }
-        let finishing = action == "doubleClick" || action == "finish"
-        if action == "pin" || (finishing && o.doublePin) {
+        let resolved: String
+        if action == "finish" {
+            switch o.doubleLeftAction {
+            case "copy", "save", "copySave", "pin":
+                resolved = o.doubleLeftAction
+            default:
+                resolved = "copy"
+            }
+        } else {
+            resolved = action
+        }
+        if resolved == "pin" {
             pins.add(output, at: rect, document: document)
         }
         // Add while suspended so resuming shows only the final shelf.
@@ -131,14 +142,11 @@ final class CaptureService: Service {
                 self.captureSound?.play()
             }
         }
-        if action == "fullScreen" {
+        if resolved == "fullScreen" || resolved == "copySave" {
             perform("copy", output)
             perform("save", output)
-        } else if finishing {
-            if o.doubleCopy { perform("copy", output) }
-            if o.doubleSave { perform("save", output) }
-        } else if action != "pin" {
-            perform(action, output)
+        } else if resolved != "pin" {
+            perform(resolved, output)
         }
     }
 

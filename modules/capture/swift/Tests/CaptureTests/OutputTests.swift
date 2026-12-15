@@ -81,8 +81,8 @@ final class OutputTests: XCTestCase {
         let date = Date()
         var config = Options(directory: dir.path, format: "png", prefix: "测试", shelfMode: "off",
                              shelfDisplay: "", shelfCorner: "topRight", quality: 95, scale: 100, opacity: 100, duration: 60,
-                             capacity: 5, border: true, sound: false, doubleCopy: true, doubleSave: false,
-                             doublePin: false, doubleRight: true, disableRight: false, crosshair: true, magnifier: true,
+                             capacity: 5, border: true, sound: false, doubleLeftAction: "copy", singleRightAction: "none",
+                             doubleRightAction: "cancel", crosshair: true, magnifier: true,
                              cursor: false, hint: true, shadow: false, pinBorder: true, pinShadow: false,
                              rounded: false, doubleClose: true, restore: false, reverse: false, hover: false,
                              removeOnDrop: false)

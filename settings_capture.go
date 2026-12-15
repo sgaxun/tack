@@ -95,25 +95,15 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 				captureNote(conflict, s.Palette.Warning)
 			})
 		}
-		check := func(label string, dst *bool, stacked bool) {
-			value := ui.NewSignal(*dst)
-			var box ui.Element
-			if stacked {
-				box = ui.Checkbox(value, label)
-			} else {
-				box = ui.Switch(value, "")
-			}
-			box.Label(label).OnChange(func() {
-				*dst = value.Peek()
-				if stacked && !c.DoubleCopy && !c.DoubleSave && !c.DoublePin {
-					*dst = true
-					value.Set(true)
-					return
-				}
-				save()
+		toggle := func(label string, dst *bool) {
+			captureField(label, func() {
+				value := ui.NewSignal(*dst)
+				ui.Switch(value, "").Label(label).OnChange(func() {
+					*dst = value.Peek()
+					save()
+				})
 			})
 		}
-		toggle := func(label string, dst *bool) { captureField(label, func() { check(label, dst, false) }) }
 		number := func(label string, dst *int, lo, hi float64) {
 			value := ui.NewSignal(float64(*dst))
 			captureField(label, func() {
@@ -225,29 +215,41 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 					})
 				})
 				captureCard("截图偏好", func() {
-					exits := []string{"无", "单击鼠标右键", "双击鼠标右键"}
-					exitLabel := exits[1]
-					if c.DisableRight {
-						exitLabel = exits[0]
-					} else if c.DoubleRight {
-						exitLabel = exits[2]
+					type mouseOption struct{ id, label string }
+					options := []mouseOption{
+						{"none", "无"},
+						{"copy", "拷贝"},
+						{"save", "保存"},
+						{"copySave", "拷贝并保存"},
+						{"pin", "钉至桌面"},
+						{"cancel", "退出截屏"},
 					}
-					exit := ui.NewSignal(exitLabel)
-					captureField("退出截屏", func() {
-						ui.Select(exit, exits).Label("退出截屏").OnChange(func() {
-							c.DisableRight = exit.Peek() == exits[0]
-							c.DoubleRight = exit.Peek() == exits[2]
-							save()
+					labels := make([]string, len(options))
+					for i, o := range options {
+						labels[i] = o.label
+					}
+					mouseAction := func(title string, dst *string) {
+						current := options[0].label
+						for _, o := range options {
+							if o.id == *dst {
+								current = o.label
+								break
+							}
+						}
+						sig := ui.NewSignal(current)
+						captureField(title, func() {
+							ui.Select(sig, labels).Label(title).OnChange(func() {
+								if i := slices.Index(labels, sig.Peek()); i >= 0 {
+									*dst = options[i].id
+									save()
+								}
+							})
 						})
-					})
-					captureField("双击左键", func() {
-						ui.Row().Style(s.Align(s.Center), s.Gap(14)).Children(func() {
-							check("拷贝", &c.DoubleCopy, true)
-							check("保存", &c.DoubleSave, true)
-							check("钉至桌面", &c.DoublePin, true)
-						})
-					})
-					captureNote(func() string { return "完成截图时也会执行所选操作，至少保留一项" }, s.Palette.TextMuted)
+					}
+					mouseAction("双击左键", &c.DoubleLeftAction)
+					mouseAction("单击右键", &c.SingleRightAction)
+					mouseAction("双击右键", &c.DoubleRightAction)
+					captureNote(func() string { return "拷贝、保存和贴图需先框选区域；按回车默认完成截图" }, s.Palette.TextMuted)
 					toggle("显示十字线", &c.Crosshair)
 					toggle("显示光标预览框", &c.Magnifier)
 					toggle("截取光标", &c.Cursor)

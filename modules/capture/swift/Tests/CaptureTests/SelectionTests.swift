@@ -200,4 +200,44 @@ final class SelectionTests: XCTestCase {
         XCTAssertEqual(shadow.width, 228)
         XCTAssertEqual(shadow.height, 208)
     }
+
+    @MainActor func testMouseActions() async throws {
+        _ = NSApplication.shared
+        var actions = [String]()
+        let session = SelectionSession()
+        session.onAction = { action, _, _, _ in actions.append(action) }
+
+        session.doubleLeftAction = "cancel"
+        session.action("doubleClick")
+        XCTAssertEqual(actions, ["cancel"])
+
+        actions.removeAll()
+        session.doubleLeftAction = "none"
+        session.action("doubleClick")
+        XCTAssertTrue(actions.isEmpty)
+
+        actions.removeAll()
+        session.singleRightAction = "cancel"
+        session.doubleRightAction = "none"
+        session.rightClick(1)
+        XCTAssertEqual(actions, ["cancel"])
+
+        actions.removeAll()
+        session.singleRightAction = "none"
+        session.doubleRightAction = "cancel"
+        session.rightClick(1)
+        XCTAssertTrue(actions.isEmpty)
+        session.rightClick(2)
+        XCTAssertEqual(actions, ["cancel"])
+
+        actions.removeAll()
+        session.singleRightAction = "cancel"
+        session.doubleRightAction = "cancel"
+        session.rightClick(1)
+        session.cancelPendingRightClick()
+        session.rightClick(2)
+        XCTAssertEqual(actions, ["cancel"])
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertEqual(actions, ["cancel"])
+    }
 }

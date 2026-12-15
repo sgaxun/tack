@@ -132,22 +132,18 @@ func TestCaptureSettingsEdits(t *testing.T) {
 	if cfg.Prefix != "Shot" || !tt.HasText("仍使用上次有效值") {
 		t.Fatal("invalid prefix should keep the last valid value")
 	}
-	if !tt.HasText(cfg.Directory) || !tt.HasText("双击左键") {
-		t.Fatalf("missing save location or double-click group: %v", tt.Texts())
+	if !tt.HasText(cfg.Directory) || !tt.HasText("双击左键") || !tt.HasText("单击右键") || !tt.HasText("双击右键") {
+		t.Fatalf("missing save location or mouse action group: %v", tt.Texts())
 	}
-	click("拷贝")
-	if !cfg.DoubleCopy {
-		t.Fatal("disabled the last double-click action")
-	}
+	click("双击左键")
+	click("退出截屏")
+	click("单击右键")
 	click("钉至桌面")
-	click("拷贝")
-	if !cfg.DoublePin || cfg.DoubleCopy {
-		t.Fatalf("double-click actions: %+v", cfg)
-	}
-	click("保存")
+	click("双击右键")
+	click("拷贝并保存")
 	click("显示十字线")
-	if !cfg.DoublePin || !cfg.DoubleSave || cfg.Crosshair {
-		t.Fatalf("independent checkbox edits: %+v", cfg)
+	if cfg.DoubleLeftAction != "cancel" || cfg.SingleRightAction != "pin" || cfg.DoubleRightAction != "copySave" || cfg.Crosshair {
+		t.Fatalf("mouse action edits: %+v", cfg)
 	}
 }
 

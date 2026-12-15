@@ -13,8 +13,10 @@ final class SelectionSession {
     private var deferredAction: String?
     private var screenObserver: NSObjectProtocol?
     private var cursor = false
-    private var doubleRight = false
-    private var disableRight = false
+    var doubleLeftAction = "copy"
+    var singleRightAction = "none"
+    var doubleRightAction = "cancel"
+    private var pendingRightClick: DispatchWorkItem?
     private var qrOnly = false
     private var shadow = false
     private var windowSelected = false
@@ -46,12 +48,9 @@ final class SelectionSession {
     init() {}
 
     func start(cursor: Bool, crosshair: Bool, magnifier: Bool, hint: Bool,
-               shadow: Bool, doubleRight: Bool, disableRight: Bool = false,
-               qrOnly: Bool = false, restoring rect: CGRect? = nil, excluding shelfIDs: Set<CGWindowID> = []) {
+               shadow: Bool, qrOnly: Bool = false, restoring rect: CGRect? = nil, excluding shelfIDs: Set<CGWindowID> = []) {
         close()
         self.cursor = cursor
-        self.doubleRight = doubleRight
-        self.disableRight = disableRight
         self.shadow = shadow
         self.qrOnly = qrOnly
         observeScreens()
@@ -161,7 +160,7 @@ final class SelectionSession {
         space = false
         saveOnSpaceUp = false
         qrOnly = false
-        doubleRight = false
+        cancelPendingRightClick()
         drag = nil
         hover = nil
     }
@@ -191,6 +190,10 @@ final class SelectionSession {
     }
 
     func action(_ name: String) {
+        if name == "doubleClick" {
+            performMouseAction(doubleLeftAction)
+            return
+        }
         if name == "cancel" || name == "error" { end(name); return }
         if name.hasPrefix("radius:"), let value = Double(name.dropFirst(7)) {
             setRadius(CGFloat(value))
@@ -290,10 +293,11 @@ final class SelectionSession {
     }
 
     func down(_ point: CGPoint, clicks: Int) {
+        cancelPendingRightClick()
         saveOnSpaceUp = false
         panAnchor = nil
         if editing {
-            if clicks == 2 && selection.contains(point) { action("doubleClick") }
+            if clicks == 2 && selection.contains(point) { performMouseAction(doubleLeftAction) }
             return
         }
         let original = selection
@@ -306,7 +310,10 @@ final class SelectionSession {
         }) {
             mode = .resize(handle)
         } else if selection.contains(point) && !selection.isEmpty {
-            if clicks == 2 { action("doubleClick"); return }
+            if clicks == 2 && doubleLeftAction != "none" && !doubleLeftAction.isEmpty {
+                performMouseAction(doubleLeftAction)
+                return
+            }
             mode = .move
         } else {
             mode = .fresh
@@ -464,23 +471,65 @@ final class SelectionSession {
         return true
     }
 
+    func cancelPendingRightClick() {
+        pendingRightClick?.cancel()
+        pendingRightClick = nil
+    }
+
+    private func performMouseAction(_ mouseAction: String) {
+        switch mouseAction {
+        case "", "none":
+            return
+        case "cancel":
+            end("cancel")
+        case "copy", "save", "copySave", "pin":
+            action(mouseAction)
+        default:
+            return
+        }
+    }
+
     func rightClick(_ clicks: Int) {
-        guard !disableRight else { return }
-        if doubleRight && clicks < 2 {
-            if !editing && !selection.isEmpty {
+        cancelPendingRightClick()
+        let hasSingle = singleRightAction != "none" && !singleRightAction.isEmpty
+        let hasDouble = doubleRightAction != "none" && !doubleRightAction.isEmpty
+        guard hasSingle || hasDouble else { return }
+        if clicks >= 2 {
+            if hasDouble {
+                performMouseAction(doubleRightAction)
+            } else if hasSingle {
+                performMouseAction(singleRightAction)
+            }
+            return
+        }
+        if !hasSingle {
+            if doubleRightAction == "cancel" && !editing && !selection.isEmpty {
                 drag = nil
                 clearSelection()
                 moved(NSEvent.mouseLocation)
             }
             return
         }
-        end("cancel")
+        if !hasDouble {
+            performMouseAction(singleRightAction)
+            return
+        }
+        let actionToRun = singleRightAction
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingRightClick = nil
+            self.performMouseAction(actionToRun)
+        }
+        pendingRightClick = work
+        let delay = min(max(NSEvent.doubleClickInterval, 0.15), 0.4)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func doubleClickInEditor(_ point: CGPoint) -> Bool {
-        guard editing, let scroll = canvas?.enclosingScrollView, scroll.frame.contains(point),
+        guard editing, doubleLeftAction != "none", !doubleLeftAction.isEmpty,
+              let scroll = canvas?.enclosingScrollView, scroll.frame.contains(point),
               canvas?.isDrawing == false else { return false }
-        action("doubleClick")
+        performMouseAction(doubleLeftAction)
         return true
     }
 

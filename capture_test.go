@@ -62,8 +62,9 @@ func TestCaptureShelfStartsOff(t *testing.T) {
 func TestCapturePreferences(t *testing.T) {
 	c := capture.DefaultConfig()
 	c.Hover = true
-	c.DoubleCopy = false
-	c.DoublePin = true
+	c.DoubleLeftAction = "pin"
+	c.SingleRightAction = "save"
+	c.DoubleRightAction = "copySave"
 	c.Shortcut = "Ctrl+Super+F1"
 	c.ShelfMode = "mini"
 	c.ShelfCorner = "bottomLeft"
@@ -84,8 +85,22 @@ func TestCapturePreferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := captureOptions(cfg.Capture)
-	if o.Capacity != 1 || o.Prefix != "Tack" || o.Scale != 400 || o.ShelfMode != "off" || o.ShelfCorner != "topRight" || !o.DoubleCopy {
+	if o.Capacity != 1 || o.Prefix != "Tack" || o.Scale != 400 || o.ShelfMode != "off" || o.ShelfCorner != "topRight" || o.DoubleLeftAction != "copy" || o.SingleRightAction != "none" || o.DoubleRightAction != "cancel" {
 		t.Fatalf("unsafe settings: %+v", o)
+	}
+	migratedPin, err := importFullConfigJSON([]byte(`{"gesture":{},"capture":{"doubleCopy":false,"doublePin":true,"disableRight":false,"doubleRight":false}}`), config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migratedPin.Capture.DoubleLeftAction != "pin" || migratedPin.Capture.SingleRightAction != "cancel" || migratedPin.Capture.DoubleRightAction != "none" {
+		t.Fatalf("legacy migration (pin + single right): %+v", migratedPin.Capture)
+	}
+	migratedCopySave, err := importFullConfigJSON([]byte(`{"gesture":{},"capture":{"doubleCopy":true,"doubleSave":true,"disableRight":true}}`), config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migratedCopySave.Capture.DoubleLeftAction != "copySave" || migratedCopySave.Capture.SingleRightAction != "none" || migratedCopySave.Capture.DoubleRightAction != "none" {
+		t.Fatalf("legacy migration (copySave + disable right): %+v", migratedCopySave.Capture)
 	}
 }
 

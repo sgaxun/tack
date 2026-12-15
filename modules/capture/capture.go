@@ -13,14 +13,12 @@ type Options struct {
 	Opacity      int
 	Duration     int
 	Capacity     int
-	Border       bool
-	Sound        bool
-	DoubleCopy   bool
-	DoubleSave   bool
-	DoublePin    bool
-	DoubleRight  bool
-	DisableRight bool
-	Crosshair    bool
+	Border            bool
+	Sound             bool
+	DoubleLeftAction  string
+	SingleRightAction string
+	DoubleRightAction string
+	Crosshair         bool
 	Magnifier    bool
 	Cursor       bool
 	Hint         bool

@@ -84,6 +84,7 @@ final class SelectionPanel: NSPanel {
         case .scrollWheel:
             if session.scrollRadius(event) { return }
         case .rightMouseDown:
+            session.cancelPendingRightClick()
             rightStart = convertPoint(toScreen: event.locationInWindow)
             rightDrag = false
             return
