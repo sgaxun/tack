@@ -1508,7 +1508,16 @@ final class WindowSwitcherController: @unchecked Sendable {
             if window.minimized {
                 AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             }
-            app.activate()
+            let focusedSingle = id.map { SingleWindowActivator.focus(pid: pid, windowID: $0) } ?? false
+            if !focusedSingle {
+                let activated = app.activate(options: .activateIgnoringOtherApps)
+                if !activated || !app.isActive,
+                   let url = app.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.bundleID) {
+                    let cfg = NSWorkspace.OpenConfiguration()
+                    cfg.activates = true
+                    NSWorkspace.shared.openApplication(at: url, configuration: cfg, completionHandler: nil)
+                }
+            }
             let owner = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(owner, 0.05)
             // Activation can restore the previous main window after the first raise.
@@ -2838,6 +2847,53 @@ final class WindowSwitcherController: @unchecked Sendable {
                 onClick()
             }
         }
+    }
+}
+
+@MainActor
+private enum SingleWindowActivator {
+    private struct CPSProcessSerialNumber {
+        var highLongOfPSN: UInt32 = 0
+        var lowLongOfPSN: UInt32 = 0
+    }
+
+    private typealias GetProcessForPIDFn = @convention(c) (pid_t, UnsafeMutableRawPointer) -> OSStatus
+    private typealias SLPSSetFrontProcessWithOptionsFn = @convention(c) (UnsafeMutableRawPointer, CGWindowID, UInt32) -> CGError
+    private typealias SLPSPostEventRecordToFn = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<UInt8>) -> CGError
+
+    private static let appServicesHandle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY)
+    private static let skyLightHandle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+
+    private static let getProcessForPID: GetProcessForPIDFn? = appServicesHandle
+        .flatMap { dlsym($0, "GetProcessForPID") }
+        .map { unsafeBitCast($0, to: GetProcessForPIDFn.self) }
+    private static let setFrontProcessWithOptions: SLPSSetFrontProcessWithOptionsFn? = skyLightHandle
+        .flatMap { dlsym($0, "_SLPSSetFrontProcessWithOptions") }
+        .map { unsafeBitCast($0, to: SLPSSetFrontProcessWithOptionsFn.self) }
+    private static let postEventRecordTo: SLPSPostEventRecordToFn? = skyLightHandle
+        .flatMap { dlsym($0, "SLPSPostEventRecordTo") }
+        .map { unsafeBitCast($0, to: SLPSPostEventRecordToFn.self) }
+
+    /// Activates the owning process while bringing only `windowID` forward.
+    static func focus(pid: pid_t, windowID: CGWindowID) -> Bool {
+        guard let getProcessForPID, let setFrontProcessWithOptions else { return false }
+        var psn = CPSProcessSerialNumber()
+        guard getProcessForPID(pid, &psn) == noErr else { return false }
+        let kCPSUserGenerated: UInt32 = 0x200
+        guard setFrontProcessWithOptions(&psn, windowID, kCPSUserGenerated) == .success else { return false }
+        if let postEventRecordTo {
+            var bytes = [UInt8](repeating: 0, count: 0xf8)
+            bytes[0x04] = 0xf8
+            bytes[0x3a] = 0x10
+            var wid = windowID
+            memcpy(&bytes[0x3c], &wid, MemoryLayout<UInt32>.size)
+            memset(&bytes[0x20], 0xff, 0x10)
+            bytes[0x08] = 0x01
+            _ = postEventRecordTo(&psn, &bytes)
+            bytes[0x08] = 0x02
+            _ = postEventRecordTo(&psn, &bytes)
+        }
+        return true
     }
 }
 
