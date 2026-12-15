@@ -13,6 +13,7 @@ var menuIntervals = []int{1, 2, 5}
 
 type menuBarSettings struct {
 	show                     *ui.Signal[bool]
+	batteryPresent           *ui.Signal[bool]
 	layout, interval, clicks *ui.Signal[int]
 	shortcut                 *ui.Signal[string]
 	items                    *ui.Signal[[]string]
@@ -22,7 +23,7 @@ type menuBarSettings struct {
 }
 
 func newMenuBarSettings(m menuBarConfig, save func(menuBarConfig)) *menuBarSettings {
-	p := &menuBarSettings{show: ui.NewSignal(true), layout: ui.NewSignal(0), interval: ui.NewSignal(1), clicks: ui.NewSignal(0),
+	p := &menuBarSettings{show: ui.NewSignal(true), batteryPresent: ui.NewSignal(true), layout: ui.NewSignal(0), interval: ui.NewSignal(1), clicks: ui.NewSignal(0),
 		preview: ui.NewSignal[*menuPreview](nil), zoom: ui.NewSignal(false),
 		shortcut: ui.NewSignal(""), items: ui.NewSignalFunc([]string(nil), slices.Equal[[]string]), save: save}
 	p.load(m)
@@ -75,29 +76,57 @@ func (p *menuBarSettings) move(source, target string) {
 	}
 }
 
+func isBatteryMenuItem(key string) bool {
+	return key == "battery" || key == "percent"
+}
+
+func (p *menuBarSettings) visibleSelectedItems() []string {
+	items := p.items.Get()
+	if p.batteryPresent.Get() {
+		return items
+	}
+	var filtered []string
+	for _, key := range items {
+		if !isBatteryMenuItem(key) {
+			filtered = append(filtered, key)
+		}
+	}
+	if len(filtered) == 0 {
+		return []string{"icon"}
+	}
+	return filtered
+}
+
 func (p *menuBarSettings) picker() {
 	captureField("添加内容", func() {
 		ui.Text("再次点击已添加项即可移除，至少保留一项").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 	})
 	ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(7), s.Align(s.Center)).Children(func() {
 		for _, item := range menuItems {
-			added := func() bool { return slices.Contains(p.items.Get(), item.key) }
-			ui.ButtonBase().Label("添加"+item.label).Checked(added).
-				Disabled(func() bool { return added() && len(p.items.Get()) == 1 }).
-				Style(s.Width(116), s.Height(32), s.NoShrink(true), s.Radius(7), s.BorderWidth(1),
-					s.Cursor(s.CursorPointer),
-					s.BorderColor(s.Palette.BorderStrong), s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
-					s.Hover(s.Background(s.Palette.SurfaceHover)),
-					s.When(added, s.Background(s.RGBA(56, 189, 248, 0.12)), s.BorderColor(s.RGBA(56, 189, 248, 0.35)))).
-				OnClick(func() { p.edit(item.key, 0) }).Children(func() {
-				ui.Show(func() bool { return !added() }, func() {
-					ui.Text("＋").Style(s.FontSize(13))
+			renderBtn := func() {
+				added := func() bool { return slices.Contains(p.items.Get(), item.key) }
+				ui.ButtonBase().Label("添加"+item.label).Checked(added).
+					Disabled(func() bool { return added() && len(p.visibleSelectedItems()) == 1 }).
+					Style(s.Width(116), s.Height(32), s.NoShrink(true), s.Radius(7), s.BorderWidth(1),
+						s.Cursor(s.CursorPointer),
+						s.BorderColor(s.Palette.BorderStrong), s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
+						s.Hover(s.Background(s.Palette.SurfaceHover)),
+						s.When(added, s.Background(s.RGBA(56, 189, 248, 0.12)), s.BorderColor(s.RGBA(56, 189, 248, 0.35)))).
+					OnClick(func() { p.edit(item.key, 0) }).Children(func() {
+					ui.Show(func() bool { return !added() }, func() {
+						ui.Text("＋").Style(s.FontSize(13))
+					})
+					ui.Text(item.label).Style(s.FontSize(12), s.FontWeight(s.Medium))
+					ui.Show(added, func() {
+						ui.Text("✓ 已添加").Style(s.FontSize(10.5), s.TextColor(s.Palette.Accent))
+					})
 				})
-				ui.Text(item.label).Style(s.FontSize(12), s.FontWeight(s.Medium))
-				ui.Show(added, func() {
-					ui.Text("✓ 已添加").Style(s.FontSize(10.5), s.TextColor(s.Palette.Accent))
-				})
-			})
+			}
+			if isBatteryMenuItem(item.key) {
+				ui.Show(p.batteryPresent.Get, renderBtn)
+			} else {
+				renderBtn()
+			}
 		}
 	})
 }
@@ -112,8 +141,8 @@ func (p *menuBarSettings) editor(monitor *ui.Signal[bool]) {
 	})
 	// Keep the picker stationary even when the selected items overflow.
 	ui.Row().Style(s.Width(s.Fill), s.Height(38), s.Overflow(s.ScrollX), s.Gap(7), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-		ui.DynamicOn(func() string { return strings.Join(p.items.Get(), ",") }, func(_ string) {
-			items := p.items.Peek()
+		ui.DynamicOn(func() string { return strings.Join(p.visibleSelectedItems(), ",") }, func(_ string) {
+			items := p.visibleSelectedItems()
 			for i, key := range items {
 				name := menuTitle(key)
 				ui.Row().Label("已选"+name).Drag(key).OnDrop(func(source string, _ ui.Point) {

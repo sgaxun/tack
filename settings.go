@@ -894,6 +894,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	inputSourcesSig := ui.NewSignalFunc(append([]tis.Source(nil), st.sources...), deepEqual)
 	loginEnabledSig := ui.NewSignal(a.loginNow())
 	menuPage := newMenuBarSettings(st.cfg.MenuBar, a.setMenuBar)
+	menuPage.batteryPresent.Set(st.batteryInfo.Present)
 	refreshMenuPreview := func() {
 		if tabSig.Peek() == 11 {
 			menuPage.updatePreview(a.menuBarFrame, a.tray != nil && a.tray.Dark())
@@ -1401,6 +1402,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	refreshBatteryUI := func() {
 		cur := a.state()
 		batInfoSig.Set(cur.batteryInfo)
+		menuPage.batteryPresent.Set(cur.batteryInfo.Present)
 		batHelperOKSig.Set(cur.batteryHelperOK)
 		batDaemonStatusSig.Set(cur.batteryDaemonStatus)
 		batBackendSig.Set(cur.batteryBackend)
@@ -6025,6 +6027,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 					// Tab 6: Battery Control & Calibration
 					func() {
+						noBattery := func() bool { return !batInfoSig.Get().Present }
 						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 								pageHeader("电池", "80% 充电上限、航行模式、自动放电、电池校准与菜单栏显示")
@@ -6051,7 +6054,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											ui.Text(func() string {
 												info := batInfoSig.Get()
 												if !info.Present {
-													return ""
+													return "当前设备无内置电池，以下设置已禁用"
 												}
 												if phase := batCalPhaseSig.Get(); phase != "" && phase != battery.CalIdle {
 													return battery.CalibrationPhaseLabel(phase)
@@ -6112,6 +6115,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Radius(10),
 									s.Padding(12, 14),
 									s.Gap(8),
+									s.When(noBattery, s.Opacity(0.55)),
 								).Children(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
@@ -6140,7 +6144,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											ui.Show(func() bool {
 												return !batHelperOKSig.Get() && batDaemonStatusSig.Get() != "requires_approval"
 											}, func() {
-												ui.PrimaryButton("启用助手").Disabled(func() bool { return batHelperBusySig.Get() }).OnClick(func() {
+												ui.PrimaryButton("启用助手").Disabled(func() bool { return noBattery() || batHelperBusySig.Get() }).OnClick(func() {
 													batHelperBusySig.Set(true)
 													batHelperErrSig.Set("")
 													go func() {
@@ -6160,15 +6164,15 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											ui.Show(func() bool {
 												return !batHelperOKSig.Get() && batDaemonStatusSig.Get() == "requires_approval"
 											}, func() {
-												ui.PrimaryButton("打开登录项设置").OnClick(func() {
+												ui.PrimaryButton("打开登录项设置").Disabled(noBattery).OnClick(func() {
 													a.openLoginItemsSettings()
 												})
-												ui.Button("刷新状态").OnClick(func() {
+												ui.Button("刷新状态").Disabled(noBattery).OnClick(func() {
 													a.refreshBatteryNow()
 												})
 											})
 											ui.Show(func() bool { return batHelperOKSig.Get() }, func() {
-												ui.Button("卸载助手").Disabled(func() bool { return batHelperBusySig.Get() }).OnClick(func() {
+												ui.Button("卸载助手").Disabled(func() bool { return noBattery() || batHelperBusySig.Get() }).OnClick(func() {
 													batHelperBusySig.Set(true)
 													batHelperErrSig.Set("")
 													go func() {
@@ -6193,13 +6197,13 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											ui.Text("启用充电上限").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text("达到设定电量后暂停充电，改由外接电源直接供电").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
-										ui.Switch(batEnabledSig, "").Label("启用充电上限").OnChange(func() {
+										ui.Switch(batEnabledSig, "").Label("启用充电上限").Disabled(noBattery).OnChange(func() {
 											persistBatteryConfig()
 										})
 									})
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 										ui.Text("充电上限").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-										ui.Segmented(batLimitIdxSig, "80%", "85%", "90%", "95%", "100%").Label("充电上限").OnChange(func() {
+										ui.Segmented(batLimitIdxSig, "80%", "85%", "90%", "95%", "100%").Label("充电上限").Disabled(noBattery).OnChange(func() {
 											persistBatteryConfig()
 										})
 										ui.Button(func() string {
@@ -6207,7 +6211,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												return "恢复限充"
 											}
 											return "临时充满"
-										}).OnClick(func() {
+										}).Disabled(noBattery).OnClick(func() {
 											go a.toggleBatteryTopUp()
 										})
 									})
@@ -6221,13 +6225,13 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												return fmt.Sprintf("到达 %d%% 后暂停，电量降至 %d%% 以下再恢复充电", lim, max(10, lim-delta))
 											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
-										ui.Switch(batSailingEnabledSig, "").Label("航行模式").OnChange(func() {
+										ui.Switch(batSailingEnabledSig, "").Label("航行模式").Disabled(noBattery).OnChange(func() {
 											persistBatteryConfig()
 										})
 									})
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 										ui.Text("航行差异值").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-										ui.Segmented(batSailingIdxSig, "3%", "5%", "10%").Label("航行差异值").OnChange(func() {
+										ui.Segmented(batSailingIdxSig, "3%", "5%", "10%").Label("航行差异值").Disabled(noBattery).OnChange(func() {
 											persistBatteryConfig()
 										})
 									})
@@ -6237,7 +6241,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											ui.Text("自动放电").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text("插电且当前电量高于上限时，自动切换电池供电放回上限").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
-										ui.Switch(batAutoDischargeSig, "").Label("自动放电").OnChange(func() {
+										ui.Switch(batAutoDischargeSig, "").Label("自动放电").Disabled(noBattery).OnChange(func() {
 											persistBatteryConfig()
 										})
 									})
@@ -6252,6 +6256,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Radius(10),
 									s.Padding(12, 14),
 									s.Gap(8),
+									s.When(noBattery, s.Opacity(0.55)),
 								).Children(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
@@ -6267,7 +6272,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												p := batCalPhaseSig.Get()
 												return p == "" || p == battery.CalIdle
 											}, func() {
-												ui.PrimaryButton("开始校准").Disabled(func() bool { return !batHelperOKSig.Get() }).OnClick(func() {
+												ui.PrimaryButton("开始校准").Disabled(func() bool { return noBattery() || !batHelperOKSig.Get() }).OnClick(func() {
 													go a.startBatteryCalibration()
 												})
 											})
@@ -6275,7 +6280,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												p := batCalPhaseSig.Get()
 												return p != "" && p != battery.CalIdle
 											}, func() {
-												ui.Button("停止校准").OnClick(func() {
+												ui.Button("停止校准").Disabled(noBattery).OnClick(func() {
 													go a.stopBatteryCalibration()
 												})
 											})
@@ -6284,7 +6289,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									hairline()
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 										ui.Text("校准最低放电电量").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-										ui.Segmented(batCalMinIdxSig, "10%", "15%", "20%").Label("校准最低放电电量").OnChange(func() {
+										ui.Segmented(batCalMinIdxSig, "10%", "15%", "20%").Label("校准最低放电电量").Disabled(noBattery).OnChange(func() {
 											persistBatteryConfig()
 										})
 									})
@@ -6304,8 +6309,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 								})
 
-								captureField("电池图标与数字电量", func() {
-									ui.Button("前往菜单栏设置").OnClick(func() { tabSig.Set(11) })
+								ui.Show(func() bool { return batInfoSig.Get().Present }, func() {
+									captureField("电池图标与数字电量", func() {
+										ui.Button("前往菜单栏设置").OnClick(func() { tabSig.Set(11) })
+									})
 								})
 							})
 						})

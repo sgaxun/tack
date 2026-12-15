@@ -37,12 +37,6 @@ import (
 //go:embed resources/tray.png
 var trayPNG []byte
 
-// trayStruckPNG is the same pin, switched off: the lock is paused, and the
-// icon in the menu bar says so before the menu is opened.
-//
-//go:embed resources/tray-struck.png
-var trayStruckPNG []byte
-
 //go:embed mygo.json
 var mygoManifest []byte
 

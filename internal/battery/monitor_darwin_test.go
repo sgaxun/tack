@@ -38,3 +38,15 @@ func TestReadBatteryPlistIOKit(t *testing.T) {
 		t.Fatalf("unexpected battery info: %+v", info)
 	}
 }
+
+func TestIsBatteryInstalled(t *testing.T) {
+	if isBatteryInstalled(map[string]any{"BatteryInstalled": false}) {
+		t.Fatal("expected BatteryInstalled=false to return false")
+	}
+	if !isBatteryInstalled(map[string]any{"BatteryInstalled": true}) {
+		t.Fatal("expected BatteryInstalled=true to return true")
+	}
+	if !isBatteryInstalled(map[string]any{"CurrentCapacity": 80}) {
+		t.Fatal("expected missing BatteryInstalled to default to true")
+	}
+}

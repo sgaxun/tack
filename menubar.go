@@ -133,7 +133,7 @@ func (m menuBarConfig) visibleItems(disabled, present bool) []string {
 type menuBarRenderKey struct {
 	order, state     string
 	percent, seconds int
-	compact, locked  bool
+	compact          bool
 }
 
 // Both the tray and its listeners belong to the main thread. Rebuilding the
@@ -245,9 +245,6 @@ func (a *app) syncMenuData() {
 		items = nil
 	}
 	key := menuBarRenderKey{order: strings.Join(items, ","), compact: m.Compact, seconds: m.Seconds}
-	if slices.Contains(items, "icon") {
-		key.locked = st.cfg.Locked
-	}
 	if slices.Contains(items, "percent") || slices.Contains(items, "battery") {
 		key.percent = info.Percent
 	}
@@ -274,10 +271,7 @@ func (a *app) syncMenuData() {
 		opts.Seconds = m.Seconds
 	}
 	if slices.Contains(items, "icon") || svc == nil {
-		opts.Icon = trayStruckPNG
-		if st.cfg.Locked {
-			opts.Icon = trayPNG
-		}
+		opts.Icon = trayPNG
 	}
 	if slices.Contains(items, "percent") {
 		opts.Percent = fmt.Sprintf("%d%%", info.Percent)

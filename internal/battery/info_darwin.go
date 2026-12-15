@@ -98,6 +98,13 @@ func readBatteryPlistIOKit() ([]byte, error) {
 }
 
 // ReadLiveInfo reads current battery and adapter telemetry via IOKit + AppleSMC.
+func isBatteryInstalled(d map[string]any) bool {
+	if raw, ok := d["BatteryInstalled"]; ok {
+		return asBool(raw)
+	}
+	return true
+}
+
 func ReadLiveInfo() (LiveInfo, error) {
 	out, err := readBatteryPlistIOKit()
 	if err == nil && len(out) == 0 {
@@ -128,6 +135,9 @@ func ReadLiveInfo() (LiveInfo, error) {
 			return LiveInfo{Present: false}, nil
 		}
 	default:
+		return LiveInfo{Present: false}, nil
+	}
+	if !isBatteryInstalled(d) {
 		return LiveInfo{Present: false}, nil
 	}
 

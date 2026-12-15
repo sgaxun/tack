@@ -300,3 +300,24 @@ func TestMenuBarMigration(t *testing.T) {
 		}
 	}
 }
+
+func TestMenuBarSettingsHidesBatteryItemsWithoutBattery(t *testing.T) {
+	page := newMenuBarSettings(menuBarConfig{Items: []string{"battery"}}, func(menuBarConfig) {})
+	page.batteryPresent.Set(false)
+	enabled := ui.NewSignal(true)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { page.view(enabled) })
+	}, 900, 720)
+	defer tt.Close()
+	tt.Frame()
+
+	if _, ok := tt.Find("添加电池图标"); ok {
+		t.Fatal("battery item should be hidden when no battery is present")
+	}
+	if _, ok := tt.Find("添加数字电量"); ok {
+		t.Fatal("percent item should be hidden when no battery is present")
+	}
+	if _, ok := tt.Find("已选应用图标"); !ok {
+		t.Fatal("expected icon fallback pill when only battery was selected without battery")
+	}
+}
