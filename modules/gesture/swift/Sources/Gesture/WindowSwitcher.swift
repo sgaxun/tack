@@ -1783,10 +1783,13 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor
     private func refreshDockBadgesAsync(expectedGen: UInt64) {
+        guard let dockPID = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.dock" })?.processIdentifier else {
+            return
+        }
         Task.detached(priority: .userInitiated) { [weak self] in
-            let badges = Self.collectDockBadges()
+            let badges = Self.collectDockBadges(dockPID: dockPID)
             await MainActor.run { [weak self] in
-                guard let self, self.axRefreshGen == expectedGen, self.panel?.isVisible == true else { return }
+                guard let self, self.axRefreshGen == expectedGen, self.panel?.isVisible == true, let badges else { return }
                 self.badgeCacheByBundle = badges
                 for (bid, view) in self.badgeViewsByBundle {
                     view.setUnreadBadge(badges[bid])
@@ -1795,18 +1798,16 @@ final class WindowSwitcherController: @unchecked Sendable {
         }
     }
 
-    private static func collectDockBadges() -> [String: String] {
-        guard let dock = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.dock" }) else {
-            return [:]
-        }
-        let dockEl = AXUIElementCreateApplication(dock.processIdentifier)
-        AXUIElementSetMessagingTimeout(dockEl, 0.08)
+    private static func collectDockBadges(dockPID: pid_t) -> [String: String]? {
+        let dockEl = AXUIElementCreateApplication(dockPID)
+        AXUIElementSetMessagingTimeout(dockEl, 0.5)
         var childrenVal: CFTypeRef?
         guard AXUIElementCopyAttributeValue(dockEl, kAXChildrenAttribute as CFString, &childrenVal) == .success,
               let children = childrenVal as? [AXUIElement] else {
-            return [:]
+            return nil
         }
         var result: [String: String] = [:]
+        var readAnyList = false
         for child in children {
             var roleVal: CFTypeRef?
             guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleVal) == .success,
@@ -1818,6 +1819,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                   let items = itemsVal as? [AXUIElement] else {
                 continue
             }
+            readAnyList = true
             for item in items {
                 var statusVal: CFTypeRef?
                 guard AXUIElementCopyAttributeValue(item, "AXStatusLabel" as CFString, &statusVal) == .success,
@@ -1835,7 +1837,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                 }
             }
         }
-        return result
+        return readAnyList ? result : nil
     }
 
     struct CGWinInfo: Sendable {

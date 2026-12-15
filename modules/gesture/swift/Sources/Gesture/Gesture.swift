@@ -140,6 +140,9 @@ final class MacGestureService: Service, @unchecked Sendable {
     private var lastIdleResetPoint = CGPoint.zero
     private var downFlags: CGEventFlags = []
     private var downClickState: Int64 = 1
+    private var replayBypassUntil: CFAbsoluteTime = 0
+    private var replayBypassDown: Int = 0
+    private var replayBypassUp: Int = 0
     private var idleWorkItem: DispatchWorkItem?
     private var swallowedOtherButtons = Set<Int64>()
     private var mouseTracker: MouseDeviceTracker?
@@ -856,6 +859,9 @@ final class MacGestureService: Service, @unchecked Sendable {
         lastIdleResetPoint = .zero
         downFlags = []
         downClickState = 1
+        replayBypassUntil = 0
+        replayBypassDown = 0
+        replayBypassUp = 0
         idleWorkItem = nil
         swallowedOtherButtons.removeAll()
         switcherHoldModMask = []
@@ -1557,6 +1563,15 @@ final class MacGestureService: Service, @unchecked Sendable {
         }
 
         if event.getIntegerValueField(.eventSourceUserData) == kTackSyntheticTag {
+            if type == .rightMouseDown || type == .rightMouseUp {
+                lock.lock()
+                if type == .rightMouseDown && replayBypassDown > 0 {
+                    replayBypassDown -= 1
+                } else if type == .rightMouseUp && replayBypassUp > 0 {
+                    replayBypassUp -= 1
+                }
+                lock.unlock()
+            }
             return Unmanaged.passUnretained(event)
         }
 
@@ -1783,6 +1798,11 @@ final class MacGestureService: Service, @unchecked Sendable {
                 return Unmanaged.passUnretained(event)
             }
             lock.lock()
+            if CFAbsoluteTimeGetCurrent() <= replayBypassUntil && replayBypassDown > 0 {
+                replayBypassDown -= 1
+                lock.unlock()
+                return Unmanaged.passUnretained(event)
+            }
             idleWorkItem?.cancel()
             idleWorkItem = nil
             isTracking = true
@@ -1847,6 +1867,11 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         case .rightMouseUp:
             guard tracking else {
+                lock.lock()
+                if CFAbsoluteTimeGetCurrent() <= replayBypassUntil && replayBypassUp > 0 {
+                    replayBypassUp -= 1
+                }
+                lock.unlock()
                 return Unmanaged.passUnretained(event)
             }
 
@@ -2076,17 +2101,22 @@ final class MacGestureService: Service, @unchecked Sendable {
     private func replayRightClick(downAt: CGPoint, upAt: CGPoint, flags: CGEventFlags, clickState: Int64) {
         let source = CGEventSource(stateID: .hidSystemState)
         let state = max(1, clickState)
+        lock.lock()
+        replayBypassUntil = CFAbsoluteTimeGetCurrent() + 0.25
+        replayBypassDown += 1
+        replayBypassUp += 1
+        lock.unlock()
         if let down = CGEvent(mouseEventSource: source, mouseType: .rightMouseDown, mouseCursorPosition: downAt, mouseButton: .right) {
             down.flags = flags
             down.setIntegerValueField(.mouseEventClickState, value: state)
             down.setIntegerValueField(.eventSourceUserData, value: kTackSyntheticTag)
-            down.post(tap: .cghidEventTap)
+            down.post(tap: .cgSessionEventTap)
         }
         if let up = CGEvent(mouseEventSource: source, mouseType: .rightMouseUp, mouseCursorPosition: upAt, mouseButton: .right) {
             up.flags = flags
             up.setIntegerValueField(.mouseEventClickState, value: state)
             up.setIntegerValueField(.eventSourceUserData, value: kTackSyntheticTag)
-            up.post(tap: .cghidEventTap)
+            up.post(tap: .cgSessionEventTap)
         }
     }
 
@@ -2558,10 +2588,17 @@ private final class MouseDeviceTracker: @unchecked Sendable {
                 let tracker = Unmanaged<MouseDeviceTracker>.fromOpaque(ctx).takeUnretainedValue()
                 tracker.deviceRemoved(device)
             }, ctx)
-            IOHIDManagerRegisterInputValueCallback(mgr, { ctx, _, sender, _ in
-                guard let ctx, let sender else { return }
+            IOHIDManagerRegisterInputValueCallback(mgr, { ctx, _, _, value in
+                guard let ctx else { return }
                 let tracker = Unmanaged<MouseDeviceTracker>.fromOpaque(ctx).takeUnretainedValue()
-                let device = Unmanaged<IOHIDDevice>.fromOpaque(sender).takeUnretainedValue()
+                let element = IOHIDValueGetElement(value)
+                let usagePage = IOHIDElementGetUsagePage(element)
+                let usage = IOHIDElementGetUsage(element)
+                let intVal = IOHIDValueGetIntegerValue(value)
+                let isPointerOrWheel = (usagePage == 0x01) && (usage == 0x30 || usage == 0x31 || usage == 0x38 || usage == 0x3C) && (intVal != 0)
+                let isButtonPress = (usagePage == 0x09) && (intVal != 0)
+                guard isPointerOrWheel || isButtonPress else { return }
+                let device = IOHIDElementGetDevice(element)
                 tracker.handleInputValue(device)
             }, ctx)
 
@@ -2584,7 +2621,7 @@ private final class MouseDeviceTracker: @unchecked Sendable {
             IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
         }
         t.name = "tack.gesture.mousetracker"
-        t.qualityOfService = .utility
+        t.qualityOfService = .userInteractive
 
         lock.lock()
         self.thread = t
@@ -2653,15 +2690,25 @@ private final class MouseDeviceTracker: @unchecked Sendable {
         let builtIn = (IOHIDDeviceGetProperty(device, kIOHIDBuiltInKey as CFString) as? NSNumber)?.intValue ?? 0
         if builtIn == 1 { return }
 
-        let primaryUsagePage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
-        let primaryUsage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsageKey as CFString) as? NSNumber)?.intValue ?? 0
-        guard primaryUsagePage == 0x01 && (primaryUsage == 0x02 || primaryUsage == 0x01) else {
-            return
-        }
-
         let rawProduct = (IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String) ?? ""
         let product = rawProduct.trimmingCharacters(in: .whitespacesAndNewlines)
         if product.isEmpty || product == "(null)" { return }
+
+        let primaryUsagePage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
+        let primaryUsage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsageKey as CFString) as? NSNumber)?.intValue ?? 0
+        let isStandardMouse = (primaryUsagePage == 0x01 && (primaryUsage == 0x02 || primaryUsage == 0x01))
+        var isComboMouse = false
+        if !isStandardMouse && IOHIDDeviceConformsTo(device, 0x01, 0x02) {
+            let lower = product.lowercased()
+            let kbdKeywords = ["keyboard", "hhkb", "keys", "keychron", "nuphy", "realforce", "leopold", "filco", "k380", "k580", "k860"]
+            let mouseKeywords = ["mouse", "master", "anywhere", "vertical", "ergo", "lift", "trackball", "viper", "deathadder", "basilisk", "superlight", "pro x", "mx "]
+            let looksLikeKbd = kbdKeywords.contains { lower.contains($0) }
+            let looksLikeMouse = mouseKeywords.contains { lower.contains($0) } || IOHIDDeviceConformsTo(device, 0xFF43, 0x0202)
+            isComboMouse = !looksLikeKbd && looksLikeMouse
+        }
+        guard isStandardMouse || isComboMouse else {
+            return
+        }
 
         let vid = (IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue ?? 0
         let pid = (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? NSNumber)?.intValue ?? 0

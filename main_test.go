@@ -5,6 +5,8 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"tack/internal/gesture"
@@ -316,5 +318,22 @@ func TestCleanLockShortcutsRoundTrip(t *testing.T) {
 	}
 	if native.KeyboardLockHotkeyKey != "L" || native.KeyboardLockHotkeyCmd || !native.KeyboardLockHotkeyOpt || !native.KeyboardLockHotkeyCtrl || native.KeyboardLockHotkeyShift {
 		t.Errorf("unexpected native keyboard lock hotkey: %+v", native)
+	}
+}
+
+func TestParseConflictingMouseApps(t *testing.T) {
+	ps := strings.Join([]string{
+		"/Applications/Tack.app/Contents/MacOS/Tack",
+		"/usr/libexec/cosmos",
+		"/Library/Application Support/Logitech.localized/LogiOptionsPlus/logioptionsplus_agent.app/Contents/MacOS/logioptionsplus_agent",
+		"/Applications/logioptionsplus.app/Contents/MacOS/logioptionsplus",
+		"/Applications/BetterMouse.app/Contents/MacOS/BetterMouse",
+		"/Applications/Mos.app/Contents/MacOS/Mos",
+	}, "\n")
+
+	got := parseConflictingMouseApps(ps)
+	want := []string{"Logi Options+", "BetterMouse", "Mos"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parseConflictingMouseApps() = %v, want %v", got, want)
 	}
 }

@@ -41,7 +41,8 @@ final class CleanLockController: @unchecked Sendable {
     private var screenObserver: NSObjectProtocol?
     private var fadeWorkItem: DispatchWorkItem?
     private var escHoldWorkItem: DispatchWorkItem?
-    private var cursorHidden = false
+    private var cursorDisassociated = false
+    private var savedCursorLocation: CGPoint?
 
     var onStatusChange: (() -> Void)?
 
@@ -256,6 +257,10 @@ final class CleanLockController: @unchecked Sendable {
                 self.screenObserver = nil
             }
 
+            if !self.overlayWindows.isEmpty {
+                NSCursor.arrow.set()
+            }
+
             for w in self.overlayWindows {
                 w.orderOut(nil)
                 w.close()
@@ -268,9 +273,14 @@ final class CleanLockController: @unchecked Sendable {
                 self.lockPanel = nil
             }
 
-            if self.cursorHidden {
-                NSCursor.unhide()
-                self.cursorHidden = false
+            if self.cursorDisassociated {
+                if let pos = self.savedCursorLocation {
+                    _ = CGWarpMouseCursorPosition(pos)
+                }
+                _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+                NSCursor.arrow.set()
+                self.savedCursorLocation = nil
+                self.cursorDisassociated = false
             }
         }
 
@@ -375,9 +385,10 @@ final class CleanLockController: @unchecked Sendable {
 
         rebuildScreenCleanWindows(hotkeyLabel: hotkeyLabel)
 
-        if !cursorHidden {
-            NSCursor.hide()
-            cursorHidden = true
+        if !cursorDisassociated {
+            savedCursorLocation = CGEvent(source: nil)?.location
+            _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+            cursorDisassociated = true
         }
     }
 
@@ -405,6 +416,7 @@ final class CleanLockController: @unchecked Sendable {
                 defer: false
             )
             win.setFrame(screen.frame, display: false)
+            win.isReleasedWhenClosed = false
             win.backgroundColor = .black
             win.isOpaque = true
             win.hasShadow = false
@@ -412,11 +424,9 @@ final class CleanLockController: @unchecked Sendable {
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             win.ignoresMouseEvents = false
 
-            if screen == primaryScreen {
-                let container = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
-                container.wantsLayer = true
-                container.layer?.backgroundColor = NSColor.black.cgColor
+            let container = BlankCursorView(frame: NSRect(origin: .zero, size: screen.frame.size))
 
+            if screen == primaryScreen {
                 let stack = NSStackView()
                 stack.orientation = .vertical
                 stack.alignment = .centerX
@@ -457,11 +467,13 @@ final class CleanLockController: @unchecked Sendable {
                     stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
                 ])
 
-                win.contentView = container
                 hintStackRef = stack
             }
 
+            win.contentView = container
             win.orderFrontRegardless()
+            win.invalidateCursorRects(for: container)
+            BlankCursorView.blankCursor.set()
             overlayWindows.append(win)
         }
 
@@ -494,6 +506,7 @@ final class CleanLockController: @unchecked Sendable {
             defer: false
         )
         panel.level = .floating
+        panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.isOpaque = false
@@ -578,5 +591,44 @@ final class CleanLockController: @unchecked Sendable {
 
     @objc private func onUnlockClicked() {
         stop()
+    }
+}
+
+private final class BlankCursorView: NSView {
+    static let blankCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero)
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.cursorUpdate, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: Self.blankCursor)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        Self.blankCursor.set()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        Self.blankCursor.set()
     }
 }

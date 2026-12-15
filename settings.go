@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -872,6 +874,15 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	a.settingsLogiStatus = logiStatusSig
 	mouseLiveDevsSig := ui.NewSignalFunc(initialLiveMice, deepEqual)
 	a.settingsMouseDevices = mouseLiveDevsSig
+	mouseConflictAppsSig := ui.NewSignalFunc([]string(nil), deepEqual)
+	go func() {
+		conflicts := detectConflictingMouseApps()
+		if w := a.settingsWin; w != nil {
+			w.Update(func() {
+				mouseConflictAppsSig.Set(conflicts)
+			})
+		}
+	}()
 
 	tabSig := ui.NewSignal(initialTab)
 	a.settingsTabSig = tabSig
@@ -3911,17 +3922,44 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										mice := a.gestureSvc.ConnectedMice()
 										status := a.gestureSvc.LogiDeviceStatus()
 										trusted := a.gestureSvc.IsInputMonitoringTrusted()
+										conflicts := detectConflictingMouseApps()
 										if w := a.settingsWin; w != nil {
 											w.Update(func() {
 												mouseLiveDevsSig.Set(mice)
 												logiStatusSig.Set(status)
 												inputTrustedSig.Set(trusted)
+												mouseConflictAppsSig.Set(conflicts)
 												if mouseSelectedKeySig.Peek() == "" && len(mice) > 0 {
 													mouseSelectedKeySig.Set(mice[0].Product)
 												}
 											})
 										}
 									}()
+								})
+							})
+
+							// Third-party mouse utility conflict warning banner
+							ui.Show(func() bool { return len(mouseConflictAppsSig.Get()) > 0 }, func() {
+								ui.Row().Style(
+									s.Width(s.Fill),
+									s.NoShrink(true),
+									s.Align(s.Center),
+									s.Gap(10),
+									s.Padding(8, 12),
+									s.Radius(8),
+									s.Background(s.RGBA(245, 158, 11, 0.14)),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Warning),
+								).Children(func() {
+									ui.Text(func() string {
+										apps := mouseConflictAppsSig.Get()
+										return fmt.Sprintf("检测到 %s 正在运行：与 Tack 同时开启鼠标按键自定义或滚轮反转可能导致按键冲突、双重触发或滚轮方向抵消，建议二选一。", strings.Join(apps, "、"))
+									}).Style(
+										s.Grow(1),
+										s.FontSize(12),
+										s.FontWeight(s.Semibold),
+										s.TextColor(s.Palette.Text),
+									)
 								})
 							})
 
@@ -6929,4 +6967,51 @@ func absInt(v int) int {
 		return -v
 	}
 	return v
+}
+
+var conflictingMouseProcessMap = map[string]string{
+	"logioptionsplus_agent": "Logi Options+",
+	"logioptionsplus":       "Logi Options+",
+	"logimgrdaemon":         "Logitech Options",
+	"logi options":          "Logitech Options",
+	"logitech options":      "Logitech Options",
+	"lghub_agent":           "Logitech G HUB",
+	"lghub":                 "Logitech G HUB",
+	"mac mouse fix helper":  "Mac Mouse Fix",
+	"mac mouse fix":         "Mac Mouse Fix",
+	"bettermouse":           "BetterMouse",
+	"linearmouse":           "LinearMouse",
+	"mos":                   "Mos",
+	"steermouse":            "SteerMouse",
+	"steermousemanager":     "SteerMouse",
+	"bettertouchtool":       "BetterTouchTool",
+	"karabiner_grabber":     "Karabiner-Elements",
+	"karabiner-elements":    "Karabiner-Elements",
+}
+
+func parseConflictingMouseApps(psOutput string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, rawLine := range strings.Split(psOutput, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		base := strings.ToLower(filepath.Base(line))
+		if name, ok := conflictingMouseProcessMap[base]; ok && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func detectConflictingMouseApps() []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-Axo", "comm=").Output()
+	if err != nil {
+		return nil
+	}
+	return parseConflictingMouseApps(string(out))
 }

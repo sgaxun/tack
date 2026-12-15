@@ -767,13 +767,30 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard error == nil, let chars = service.characteristics else { return }
         for ch in chars where ch.uuid == CBUUID(string: "2A19") {
-            peripheral.readValue(for: ch)
+            if let cached = ch.value {
+                recordGATTBattery(for: peripheral, data: cached)
+            }
+            if ch.properties.contains(.notify) && !ch.isNotifying {
+                peripheral.setNotifyValue(true, for: ch)
+            }
+            if ch.properties.contains(.read) {
+                peripheral.readValue(for: ch)
+            }
         }
     }
 
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard error == nil, characteristic.uuid == CBUUID(string: "2A19") else { return }
+        recordGATTBattery(for: peripheral, data: characteristic.value)
+    }
+
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard error == nil, characteristic.uuid == CBUUID(string: "2A19"),
-              let data = characteristic.value, let first = data.first else { return }
+        guard error == nil, characteristic.uuid == CBUUID(string: "2A19") else { return }
+        recordGATTBattery(for: peripheral, data: characteristic.value)
+    }
+
+    private func recordGATTBattery(for peripheral: CBPeripheral, data: Data?) {
+        guard let first = data?.first else { return }
         let pct = max(0, min(100, Int(first)))
         let pName = (peripheral.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let pUUID = peripheral.identifier.uuidString.uppercased()
