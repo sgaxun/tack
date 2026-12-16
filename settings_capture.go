@@ -67,36 +67,38 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 			if id == "shelf" {
 				title = "显示/隐藏悬挂架"
 			}
-			captureRow(func() {
-				ui.Text(title).Style(s.Width(146), s.FontSize(12.5), s.FontWeight(s.Medium))
-				ui.Row().Style(s.Width(0), s.Grow(1)).Children(func() {
-					shortcutRecorderField(key.key).Label(key.label + "快捷键")
+			ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2)).Children(func() {
+				captureRow(func() {
+					ui.Text(title).Style(s.Width(146), s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+					ui.Row().Style(s.Width(0), s.Grow(1)).Children(func() {
+						shortcutRecorderField(key.key).Label(key.label + "快捷键")
+					})
+					ui.Button("执行").Label("执行" + key.label).OnClick(func() { p.run(id) })
 				})
-				ui.Button("执行").Label("执行" + key.label).OnClick(func() { p.run(id) })
-			})
-			ui.Watch(key.key.Get, func(v, _ string) {
-				if v != *dst {
-					*dst = v
-					save()
-				}
-			})
-			conflict := func() string {
-				value := gesture.FormatShortcut(key.key.Get())
-				if value != "" {
-					for _, other := range allKeys {
-						if key.key != other.key && strings.EqualFold(value, gesture.FormatShortcut(other.key.Get())) {
-							return "快捷键与「" + other.label + "」重复，请重新录制"
+				ui.Watch(key.key.Get, func(v, _ string) {
+					if v != *dst {
+						*dst = v
+						save()
+					}
+				})
+				conflict := func() string {
+					value := gesture.FormatShortcut(key.key.Get())
+					if value != "" {
+						for _, other := range allKeys {
+							if key.key != other.key && strings.EqualFold(value, gesture.FormatShortcut(other.key.Get())) {
+								return "快捷键与「" + other.label + "」重复，请重新录制"
+							}
 						}
 					}
+					return ""
 				}
-				return ""
-			}
-			ui.Show(func() bool { return conflict() != "" }, func() {
-				captureNote(conflict, s.Palette.Warning)
+				ui.Show(func() bool { return conflict() != "" }, func() {
+					captureNote(conflict, s.Palette.Warning)
+				})
 			})
 		}
 		toggle := func(label string, dst *bool) {
-			captureField(label, func() {
+			settingsRow(label, "", func() {
 				value := ui.NewSignal(*dst)
 				ui.Switch(value, "").Label(label).OnChange(func() {
 					*dst = value.Peek()
@@ -106,7 +108,7 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 		}
 		number := func(label string, dst *int, lo, hi float64) {
 			value := ui.NewSignal(float64(*dst))
-			captureField(label, func() {
+			settingsRow(label, "", func() {
 				ui.NumberInput(value, lo, hi, 1).Label(label).OnChange(func() {
 					*dst = int(value.Peek())
 					save()
@@ -115,106 +117,118 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 		}
 		ui.TabPanels(section, func() {
 			captureScroll(func() {
-				captureCard("快捷键与操作", func() {
+				settingsCard("快捷键与操作", func() {
 					ui.Show(func() bool { return !trusted.Get() }, func() {
-						captureRow(func() {
-							ui.Text("截图和框选识别需要「屏幕录制」权限").Style(s.Grow(1), s.FontSize(12), s.TextColor(s.Palette.Warning))
+						settingsWarningBanner("截图和框选识别需要「屏幕录制」权限", func() {
 							ui.Button("前往开启").OnClick(open)
 							ui.Button("刷新").OnClick(refresh)
 						})
 					})
 
 					action(0, "capture", &c.Shortcut)
+					settingsHairline()
 					action(1, "qr", &c.QRShortcut)
+					settingsHairline()
 					ui.Button("识别剪贴板图片二维码").Style(s.Width(s.Fill)).OnClick(func() { p.run("clipboardQR") })
 				})
-				captureCard("保存图片", func() {
+				settingsCard("保存图片", func() {
 					dir := ui.NewSignal(c.Directory)
-					captureField("保存位置", func() {
-						ui.Button(func() string { return filepath.Base(dir.Get()) + "…" }).Label("选择目录…").Style(s.MaxWidth(240)).OnClick(func() {
-							go func() {
-								paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-									Parent: win, Title: "选择截图保存目录", Directory: true, CreateDirectories: true,
-								})
-								if err == nil && len(paths) > 0 {
-									win.Update(func() {
-										if revision == p.revision.Peek() {
-											c.Directory = paths[0]
-											dir.Set(c.Directory)
-											save()
-										}
+					ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2)).Children(func() {
+						settingsRow("保存位置", "", func() {
+							ui.Button(func() string { return filepath.Base(dir.Get()) + "…" }).Label("选择目录…").Style(s.MaxWidth(240)).OnClick(func() {
+								go func() {
+									paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+										Parent: win, Title: "选择截图保存目录", Directory: true, CreateDirectories: true,
 									})
-								}
-							}()
+									if err == nil && len(paths) > 0 {
+										win.Update(func() {
+											if revision == p.revision.Peek() {
+												c.Directory = paths[0]
+												dir.Set(c.Directory)
+												save()
+											}
+										})
+									}
+								}()
 
+							})
 						})
+						capturePathNote(dir.Get)
 					})
-					captureNote(dir.Get, s.Palette.TextMuted)
+					settingsHairline()
 					prefix := ui.NewSignal(c.Prefix)
 					invalid := func() bool {
 						return strings.TrimSpace(prefix.Get()) == "" || strings.ContainsAny(prefix.Get(), "/:\x00")
 					}
 					format := ui.NewSignal(strings.ToUpper(c.Format))
-					captureField("保存格式", func() {
-						ui.Select(format, []string{"PNG", "JPEG"}).Label("图片格式").OnChange(func() {
-							c.Format = strings.ToLower(format.Peek())
-							save()
-						})
-					})
-					captureNote(func() string {
-						if format.Get() == "JPEG" {
-							return "文件体积小，透明区域使用白色背景"
-						}
-						return "文件体积大、支持阴影"
-					}, s.Palette.TextMuted)
-					ui.Show(func() bool { return format.Get() == "JPEG" }, func() {
-						number("JPEG 质量", &c.Quality, 1, 100)
-					})
-					editingPrefix := ui.NewSignal(false)
-					captureField("文件名称", func() {
-						ui.Button(func() string {
-							if editingPrefix.Get() {
-								return "完成"
-							}
-							return "编辑"
-						}).Label("编辑文件名称").OnClick(func() {
-							if editingPrefix.Peek() && invalid() {
-								return
-							}
-							editingPrefix.Set(!editingPrefix.Peek())
-						})
-						ui.Show(editingPrefix.Get, func() {
-							ui.TextInput(prefix).Label("文件名前缀").Style(s.Width(160), s.Height(24)).OnChange(func() {
-								if !invalid() {
-									c.Prefix = strings.TrimSpace(prefix.Peek())
-									save()
-								}
+					ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2)).Children(func() {
+						settingsRow("保存格式", "", func() {
+							ui.Select(format, []string{"PNG", "JPEG"}).Label("图片格式").OnChange(func() {
+								c.Format = strings.ToLower(format.Peek())
+								save()
 							})
 						})
-					})
-					stamp := time.Now().Format("2006-01-02_15.04.05")
-					ui.Show(func() bool { return !invalid() }, func() {
 						captureNote(func() string {
-							return strings.TrimSpace(prefix.Get()) + "_" + stamp
+							if format.Get() == "JPEG" {
+								return "文件体积小，透明区域使用白色背景"
+							}
+							return "文件体积大、支持阴影"
 						}, s.Palette.TextMuted)
 					})
-					ui.Show(invalid, func() {
-						captureNote(func() string { return "前缀不能为空或包含 / 和冒号，仍使用上次有效值" }, s.Palette.Warning)
+					ui.Show(func() bool { return format.Get() == "JPEG" }, func() {
+						settingsHairline()
+						number("JPEG 质量", &c.Quality, 1, 100)
 					})
+					settingsHairline()
+					editingPrefix := ui.NewSignal(false)
+					ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2)).Children(func() {
+						settingsRow("文件名称", "", func() {
+							ui.Button(func() string {
+								if editingPrefix.Get() {
+									return "完成"
+								}
+								return "编辑"
+							}).Label("编辑文件名称").OnClick(func() {
+								if editingPrefix.Peek() && invalid() {
+									return
+								}
+								editingPrefix.Set(!editingPrefix.Peek())
+							})
+							ui.Show(editingPrefix.Get, func() {
+								ui.TextInput(prefix).Label("文件名前缀").Style(s.Width(160), s.Height(24)).OnChange(func() {
+									if !invalid() {
+										c.Prefix = strings.TrimSpace(prefix.Peek())
+										save()
+									}
+								})
+							})
+						})
+						stamp := time.Now().Format("2006-01-02_15.04.05")
+						ui.Show(func() bool { return !invalid() }, func() {
+							captureNote(func() string {
+								return strings.TrimSpace(prefix.Get()) + "_" + stamp
+							}, s.Palette.TextMuted)
+						})
+						ui.Show(invalid, func() {
+							captureNote(func() string { return "前缀不能为空或包含 / 和冒号，仍使用上次有效值" }, s.Palette.Warning)
+						})
+					})
+					settingsHairline()
 					toggle("添加 1 px 边框", &c.Border)
+					settingsHairline()
 					soundLabel := "关闭"
 					if c.Sound {
 						soundLabel = "声音"
 					}
 					sound := ui.NewSignal(soundLabel)
-					captureField("截图音效", func() {
+					settingsRow("截图音效", "", func() {
 						ui.Select(sound, []string{"声音", "关闭"}).Label("截图音效").OnChange(func() {
 							c.Sound = sound.Peek() == "声音"
 							save()
 						})
 					})
 				})
-				captureCard("截图偏好", func() {
+				settingsCard("截图偏好", func() {
 					type mouseOption struct{ id, label string }
 					options := []mouseOption{
 						{"none", "无"},
@@ -237,7 +251,7 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 							}
 						}
 						sig := ui.NewSignal(current)
-						captureField(title, func() {
+						settingsRow(title, "", func() {
 							ui.Select(sig, labels).Label(title).OnChange(func() {
 								if i := slices.Index(labels, sig.Peek()); i >= 0 {
 									*dst = options[i].id
@@ -247,60 +261,78 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 						})
 					}
 					mouseAction("双击左键", &c.DoubleLeftAction)
+					settingsHairline()
 					mouseAction("单击右键", &c.SingleRightAction)
-					mouseAction("双击右键", &c.DoubleRightAction)
-					captureNote(func() string { return "拷贝、保存和贴图需先框选区域；按回车默认完成截图" }, s.Palette.TextMuted)
+					settingsHairline()
+					ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2)).Children(func() {
+						mouseAction("双击右键", &c.DoubleRightAction)
+						captureNote(func() string { return "拷贝、保存和贴图需先框选区域；按回车默认完成截图" }, s.Palette.TextMuted)
+					})
+					settingsHairline()
 					toggle("显示十字线", &c.Crosshair)
+					settingsHairline()
 					toggle("显示光标预览框", &c.Magnifier)
+					settingsHairline()
 					toggle("截取光标", &c.Cursor)
+					settingsHairline()
 					toggle("显示截图提示", &c.Hint)
+					settingsHairline()
 					toggle("保留窗口阴影", &c.Shadow)
 				})
 			})
 		}, func() {
 			captureScroll(func() {
-				captureCard("快捷键", func() {
+				settingsCard("快捷键", func() {
 					action(2, "pin", &c.PinShortcut)
+					settingsHairline()
 					action(3, "toggle", &c.ToggleShortcut)
 				})
-				captureCard("贴图外观", func() {
+				settingsCard("贴图外观", func() {
 					number("初始缩放（%）", &c.Scale, 10, 400)
+					settingsHairline()
 					number("初始不透明度（%）", &c.Opacity, 10, 100)
+					settingsHairline()
 					toggle("边框", &c.PinBorder)
+					settingsHairline()
 					toggle("阴影", &c.PinShadow)
+					settingsHairline()
 					toggle("圆角", &c.Rounded)
 				})
-				captureCard("贴图操作", func() {
+				settingsCard("贴图操作", func() {
 					methods := []string{"鼠标滚轮", "⌘ + 鼠标滚轮"}
 					methodLabel := methods[0]
 					if c.Reverse {
 						methodLabel = methods[1]
 					}
 					method := ui.NewSignal(methodLabel)
-					captureField("钉图缩放", func() {
-						ui.Select(method, methods).Label("钉图缩放").OnChange(func() {
-							c.Reverse = method.Peek() == methods[1]
-							save()
+					ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2)).Children(func() {
+						settingsRow("钉图缩放", "", func() {
+							ui.Select(method, methods).Label("钉图缩放").OnChange(func() {
+								c.Reverse = method.Peek() == methods[1]
+								save()
+							})
 						})
+						captureNote(func() string {
+							if method.Get() == methods[1] {
+								return "鼠标滚轮调整不透明度"
+							}
+							return "⌘ + 鼠标滚轮调整不透明度"
+						}, s.Palette.TextMuted)
 					})
-					captureNote(func() string {
-						if method.Get() == methods[1] {
-							return "鼠标滚轮调整不透明度"
-						}
-						return "⌘ + 鼠标滚轮调整不透明度"
-					}, s.Palette.TextMuted)
+					settingsHairline()
 					toggle("双击关闭贴图", &c.DoubleClose)
+					settingsHairline()
 					toggle("启动时恢复贴图", &c.Restore)
 				})
 			})
 		}, func() {
 			mode := ui.NewSignal(c.ShelfMode)
 			captureScroll(func() {
-				captureCard("显示方式", func() {
+				settingsCard("显示方式", func() {
 					captureModes(mode, func(id string) { c.ShelfMode = id; save() })
 				})
 				ui.Show(func() bool { return mode.Get() != "off" }, func() {
-					captureCard("显示与操作", func() {
+					settingsCard("显示与操作", func() {
 						const mainScreen = "默认（主屏幕）"
 						options := func() []string {
 							names := []string{mainScreen}
@@ -313,7 +345,7 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 						}
 						list := ui.NewSignalFunc(options(), slices.Equal[[]string])
 						display := ui.NewSignal(cmp.Or(c.ShelfDisplay, mainScreen))
-						captureField("显示屏幕", func() {
+						settingsRow("显示屏幕", "", func() {
 							ui.Select(display, list).Label("拖放架显示器").Style(s.MaxWidth(240)).OnChange(func() {
 								c.ShelfDisplay = display.Peek()
 								if c.ShelfDisplay == mainScreen {
@@ -324,6 +356,7 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 							ui.Button("刷新显示器").OnClick(func() { list.Set(options()) })
 						})
 						ui.Show(func() bool { return mode.Get() == "mini" || mode.Get() == "preview" }, func() {
+							settingsHairline()
 							keys := []string{"topLeft", "bottomLeft", "bottomRight", "topRight"}
 							labels := []string{"左上角", "左下角", "右下角", "右上角"}
 							i := slices.Index(keys, c.ShelfCorner)
@@ -331,7 +364,7 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 								i = 3
 							}
 							corner := ui.NewSignal(labels[i])
-							captureField("默认位置", func() {
+							settingsRow("默认位置", "", func() {
 								ui.Select(corner, labels).Label("默认位置").OnChange(func() {
 									if index := slices.Index(labels, corner.Peek()); index >= 0 {
 										c.ShelfCorner = keys[index]
@@ -341,12 +374,19 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 							})
 						})
 						ui.Show(func() bool { return mode.Get() == "hanging" }, func() {
+							settingsHairline()
 							action(4, "shelf", &c.ShelfShortcut)
-							toggle("鼠标悬停屏幕顶边时显示", &c.Hover)
-							captureNote(func() string { return "离开后自动收起，保留暂存内容" }, s.Palette.TextMuted)
+							settingsHairline()
+							settingsRow("鼠标悬停屏幕顶边时显示", "离开后自动收起，保留暂存内容", func() {
+								value := ui.NewSignal(c.Hover)
+								ui.Switch(value, "").Label("鼠标悬停屏幕顶边时显示").OnChange(func() {
+									c.Hover = value.Peek()
+									save()
+								})
+							})
 						})
 					})
-					captureCard("暂存图片", func() {
+					settingsCard("暂存图片", func() {
 						seconds := []int{3, 5, 10, 15, 20, 30, 60, 120, 300, 600, 1200, 0}
 						if !slices.Contains(seconds, c.Duration) {
 							seconds = append(seconds, c.Duration)
@@ -363,7 +403,7 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 							}
 						}
 						duration := ui.NewSignal(durations[slices.Index(seconds, c.Duration)])
-						captureField("持续时间", func() {
+						settingsRow("持续时间", "", func() {
 							ui.Select(duration, durations).Label("持续时间").OnChange(func() {
 								if i := slices.Index(durations, duration.Peek()); i >= 0 {
 									c.Duration = seconds[i]
@@ -371,7 +411,9 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 								}
 							})
 						})
+						settingsHairline()
 						number("最多保留图片数", &c.Capacity, 1, 50)
+						settingsHairline()
 						toggle("拖放成功后移除图片", &c.RemoveOnDrop)
 					})
 				})
@@ -445,16 +487,13 @@ func captureField(label string, content func()) {
 	})
 }
 func captureNote(text func() string, color s.Color) {
-	ui.Text(text).Style(s.Width(s.Fill), s.FontSize(11.5), s.TextColor(color), s.NoWrap(true)).TruncateMiddle().TooltipTruncated()
+	ui.Text(text).Style(s.Width(s.Fill), s.FontSize(11), s.TextColor(color))
 }
-func captureCard(title string, content func()) {
-	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(10), s.Padding(12, 14), s.Gap(10)).Children(func() {
-		ui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Semibold))
-		content()
-	})
+func capturePathNote(text func() string) {
+	ui.Text(text).Style(s.Width(s.Fill), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true)).TruncateMiddle().TooltipTruncated()
 }
 func captureScroll(content func()) {
 	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(content)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(0, 0, 12, 0)).Children(content)
 	})
 }

@@ -84,10 +84,8 @@ func gesturePreviewArea(content func()) {
 }
 
 func gestureRuleEditor(content func()) {
-	const border = 1
 	editor := ui.ScrollView().Style(
-		s.Width(0), s.Grow(1), s.Height(s.Fill), s.MinHeight(0),
-		s.Background(s.Palette.Surface), s.BorderWidth(border), s.BorderColor(s.Palette.Border), s.Radius(10),
+		s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0),
 	)
 	size := editor.Size()
 	// Ease the spacing back to normal as the editor grows from 330 to 410 pt.
@@ -96,7 +94,7 @@ func gestureRuleEditor(content func()) {
 		// Scroll views measure content at its natural height. Give the pad
 		// the spare space, but let the form scroll once it reaches its minimum.
 		ui.Column().Style(
-			s.Width(s.Fill), s.MinHeight(func() float32 { return max(0, size.Get().Height-2*border) }),
+			s.Width(s.Fill), s.MinHeight(func() float32 { return max(0, size.Get().Height) }),
 			s.Padding(func() s.Edges { return s.Pad(10+6*space(), 16) }),
 			s.Gap(func() float32 { return 6 + 4*space() }),
 		).Children(content)
@@ -352,7 +350,7 @@ func switcherHotkeyWarning(accel string) string {
 	}
 	switch {
 	case cmd && !opt && !ctrl && !shift && key == "tab":
-		return "提示：⌘⇥ 在 Tack 运行期间将自动接管 macOS 原生应用切换器；若同时使用 AltTab、Raycast 等工具请避免重复占用"
+		return "提示：⌘⇥ 在 Tack 运行期间将自动接管 macOS 原生应用切换器；若同时使用其他窗口切换或启动器工具请避免重复占用"
 	case cmd && !opt && !ctrl && !shift && key == "space":
 		return "注意：⌘Space 通常为 macOS 聚焦搜索或输入法切换快捷键，设置后将被 Tack 全局拦截"
 	case ctrl && !cmd && !opt && !shift && key == "space":
@@ -411,11 +409,19 @@ func shortcutRecordingState() *ui.Signal[bool] {
 }
 
 func shortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
+	return shortcutRecorderFieldDisabled(accelSig, nil)
+}
+
+func shortcutRecorderFieldDisabled(accelSig *ui.Signal[string], disabledFn func() bool) ui.Element {
 	recording := shortcutRecordingState()
+	isDisabled := func() bool {
+		return disabledFn != nil && disabledFn()
+	}
 	var field ui.Element
-	return ui.Row().Ref(&field).Focusable().OnFocusLeave(func() { recording.Set(false) }).Style(
+	row := ui.Row().Ref(&field).Focusable().OnFocusLeave(func() { recording.Set(false) }).Style(
 		s.Grow(1),
-		s.Height(32),
+		s.MinWidth(140),
+		s.Height(30),
 		s.Padding(0, 10),
 		s.Radius(6),
 		s.Align(s.Center),
@@ -427,10 +433,20 @@ func shortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
 		s.When(func() bool { return recording.Get() },
 			s.BorderColor(s.Palette.Accent),
 		),
-	).OnClick(func() {
+	)
+	if disabledFn != nil {
+		row.Disabled(isDisabled)
+	}
+	return row.OnClick(func() {
+		if isDisabled() {
+			return
+		}
 		recording.Set(true)
 		field.Focus()
 	}).OnKey(func(ev ui.KeyEvent) bool {
+		if isDisabled() {
+			return false
+		}
 		if !recording.Peek() {
 			if ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace {
 				recording.Set(true)
@@ -468,22 +484,25 @@ func shortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
 			}
 			return gesture.FormatShortcut(cur)
 		}).Style(
-			s.FontSize(13),
+			s.FontSize(12.5),
 			s.TextColor(s.Palette.Text),
 			s.When(func() bool { return recording.Get() }, s.TextColor(s.Palette.Accent)),
 			s.When(func() bool { return !recording.Get() && strings.TrimSpace(accelSig.Get()) == "" }, s.TextColor(s.Palette.TextMuted)),
 		)
 
-		ui.Show(func() bool { return strings.TrimSpace(accelSig.Get()) != "" || recording.Get() }, func() {
-			ui.Box().Style(
-				s.Width(20),
-				s.Height(20),
-				s.Radius(10),
+		ui.Show(func() bool { return !isDisabled() && (strings.TrimSpace(accelSig.Get()) != "" || recording.Get()) }, func() {
+			ui.Box().Label("清除").Style(
+				s.Width(18),
+				s.Height(18),
+				s.Radius(9),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Cursor(s.CursorPointer),
 				s.Hover(s.Background(s.Palette.SurfaceHover)),
 			).OnClick(func() {
+				if isDisabled() {
+					return
+				}
 				if recording.Peek() {
 					recording.Set(false)
 					return
@@ -853,13 +872,6 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		}
 		badgeCache[key] = bmp
 		return bmp
-	}
-
-	pageHeader := func(title, subtitle string) {
-		ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2), s.Padding(0, 2, 4, 2)).Children(func() {
-			ui.Text(title).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			ui.Text(subtitle).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-		})
 	}
 
 	hairline := func() {
@@ -2146,7 +2158,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								s.Cursor(s.CursorPointer),
 								s.Hover(s.Background(s.Palette.SurfaceHover)),
 								s.When(func() bool { return tabSig.Get() == item.Index },
-									s.Background(s.RGBA(56, 189, 248, 0.18)),
+									s.Background(settingsAccentTint),
 								),
 							).OnClick(func() {
 								tabSig.Set(item.Index)
@@ -2186,7 +2198,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							s.Gap(12),
 							s.Padding(8, 12),
 							s.Radius(8),
-							s.Background(s.RGBA(245, 158, 11, 0.14)),
+							s.Background(settingsWarningTint),
 							s.BorderWidth(1),
 							s.BorderColor(s.Palette.Warning),
 						).Children(func() {
@@ -2232,7 +2244,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							s.Gap(12),
 							s.Padding(8, 12),
 							s.Radius(8),
-							s.Background(s.RGBA(245, 158, 11, 0.14)),
+							s.Background(settingsWarningTint),
 							s.BorderWidth(1),
 							s.BorderColor(s.Palette.Warning),
 						).Children(func() {
@@ -2255,19 +2267,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 					ui.TabPanels(tabSig,
 						// Tab 0: Input Method (standalone)
 						func() {
-							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(14)).Children(func() {
-								pageHeader("输入法", "零侵入锁定首选输入法，切换应用时自动恢复")
+							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
+								settingsPageHeader("输入法", "零侵入锁定首选输入法，切换应用时自动恢复", nil)
 
-								ui.Column().Style(
-									s.Width(s.Fill),
-									s.NoShrink(true),
-									s.Background(s.Palette.Surface),
-									s.BorderWidth(1),
-									s.BorderColor(s.Palette.Border),
-									s.Radius(10),
-									s.Padding(12, 16),
-									s.Gap(10),
-								).Children(func() {
+								settingsCardRaw(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("锁定输入法").Style(s.FontSize(13), s.FontWeight(s.Semibold))
@@ -2296,9 +2299,15 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 									})
 
-									hairline()
+									settingsHairline()
 
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+									ui.Row().Style(
+										s.Width(s.Fill),
+										s.Wrap(true),
+										s.Align(s.Center),
+										s.Gap(8),
+										s.When(func() bool { return !inputLockedSig.Get() }, s.Opacity(settingsDisabledOpacity)),
+									).Children(func() {
 										ui.For(inputSourcesSig, func(src tis.Source) string { return src.ID }, func(src tis.Source) {
 											sid := src.ID
 											sname := src.Name
@@ -2313,7 +2322,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												s.BorderColor(s.Palette.Border),
 												s.Align(s.Center),
 												s.When(func() bool { return inputLockedIDSig.Get() == sid },
-													s.Background(s.RGBA(56, 189, 248, 0.16)),
+													s.Background(settingsAccentTint),
 													s.BorderColor(s.Palette.Accent),
 												),
 											).Children(func() {
@@ -2322,7 +2331,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													s.Align(s.Center),
 													s.Gap(5),
 													s.Cursor(s.CursorPointer),
-													s.Hover(s.Background(s.RGBA(255, 255, 255, 0.04))),
+													s.Hover(s.Background(s.Palette.SurfaceHover)),
 												).OnClick(func() {
 													a.setSource(sid)
 												}).Children(func() {
@@ -2345,7 +2354,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													s.Align(s.Center),
 													s.Justify(s.Center),
 													s.Cursor(s.CursorPointer),
-													s.Hover(s.Background(s.RGBA(255, 255, 255, 0.06))),
+													s.Hover(s.Background(s.Palette.SurfaceHover)),
 												).OnClick(func() {
 													go func() {
 														appPath := tis.FindSettingsApp(sid)
@@ -2356,7 +2365,11 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														}
 													}()
 												}).Children(func() {
-													ui.Text("⚙").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+													if gearBmp := getSymbolBadge("gearshape.fill", "#6B7280"); gearBmp != nil {
+														ui.Image(gearBmp).Style(s.Width(16), s.Height(16), s.NoShrink(true))
+													} else {
+														ui.Text("设置").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+													}
 												})
 											})
 										})
@@ -2367,12 +2380,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 						// Tab 1: Keyboard (Per-device single-key remapping + hold-key combos)
 						func() {
-							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(12)).Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
-									ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
-										ui.Text("键盘").Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-										ui.Text("按物理键盘独立配置单键映射与长按组合快捷键").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
-									})
+							kmClearConfirmOpenSig := ui.NewSignal(false)
+							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
+								settingsPageHeader("键盘", "按物理键盘独立配置单键映射与长按组合快捷键", func() {
 									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 										prefsBtn := ui.Button("长按偏好").OnClick(func() {
 											kmShowPrefsSig.Set(!kmShowPrefsSig.Peek())
@@ -2400,7 +2410,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												ui.Text("快速打字重叠在该时间内时自动放行原按键").Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 											})
 
-											hairline()
+											settingsHairline()
 
 											ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
@@ -2418,7 +2428,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												})
 
 												ui.Show(func() bool { return len(kmExcludedSig.Get()) > 0 }, func() {
-													ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+													ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
 														ui.For(kmExcludedSig, func(ex keymap.ExcludedApp) string { return ex.BundleID }, func(ex keymap.ExcludedApp) {
 															bid := ex.BundleID
 															name := ex.Name
@@ -2512,36 +2522,25 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								})
 
 								ui.AlertDialog(
-								mouseDeleteConfirmOpenSig,
-								func() string { return "删除「" + mouseDeleteTargetSig.Get() + "」的独立配置？" },
-								"将清除该鼠标的滚轮方向、速度倍率与按键映射，此操作无法撤销。",
-								ui.AlertButton{Label: "取消"},
-								ui.AlertButton{
-									Label:       "删除",
-									Destructive: true,
-									OnClick: func() {
-										target := mouseDeleteTargetSig.Peek()
-										if target == "" {
-											return
-										}
-										list := gesture.CloneMouseProfiles(mouseProfilesSig.Peek())
-										next := make([]gesture.MouseProfile, 0, len(list))
-										for _, p := range list {
-											if !strings.EqualFold(p.Product, target) {
-												next = append(next, p)
+									kmClearConfirmOpenSig,
+									func() string { return "清空「" + kmSelectedDevSig.Get() + "」的全部规则？" },
+									"将移除该键盘的所有单键映射与长按组合键规则，此操作无法撤销。",
+									ui.AlertButton{Label: "取消"},
+									ui.AlertButton{
+										Label:       "清空",
+										Destructive: true,
+										OnClick: func() {
+											if sel := kmSelectedDevSig.Peek(); sel != "" {
+												mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
+													dp.Rules = nil
+													dp.Combos = nil
+												})
 											}
-										}
-										mouseProfilesSig.Set(next)
-										if strings.EqualFold(mouseSelectedKeySig.Peek(), target) {
-											mouseSelectedKeySig.Set("")
-										}
-										mouseDeleteTargetSig.Set("")
-										persistConfig()
+										},
 									},
-								},
-							)
+								)
 
-							// Master-Detail Surface (Full Height)
+								// Master-Detail Surface (Full Height)
 								ui.Column().Style(
 									s.Width(s.Fill),
 									s.Height(0),
@@ -2552,13 +2551,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.BorderColor(s.Palette.Border),
 									s.Radius(10),
 								).Children(func() {
-									ui.Row().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch)).Children(func() {
+									settingsMasterDetail(settingsMasterWidth, func() {
 										// Left Pane: Physical Keyboards
 										ui.Column().Style(
-											s.Width(216),
+											s.Width(s.Fill),
 											s.Height(s.Fill),
 											s.MinHeight(0),
-											s.NoShrink(true),
 											s.Padding(10, 8),
 										).Children(func() {
 											ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
@@ -2594,7 +2592,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 															s.Gap(8),
 															s.Hover(s.Background(s.Palette.SurfaceHover)),
 															s.When(func() bool { return kmSelectedDevSig.Get() == prod },
-																s.Background(s.RGBA(56, 189, 248, 0.14)),
+																s.Background(settingsAccentTint),
 															),
 														).Children(func() {
 															ui.Column().Style(
@@ -2633,13 +2631,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											})
 										})
 
-										// Vertical Hairline
-										ui.Box().Style(s.Width(1), s.Height(s.Fill), s.NoShrink(true), s.Background(s.Palette.Border))
-
 										// Right Pane: Selected Keyboard Rules & Hold-Key Combos
+									}, func() {
 										ui.Column().Style(
-											s.Width(0),
-											s.Grow(1),
+											s.Width(s.Fill),
 											s.Height(s.Fill),
 											s.MinHeight(0),
 										).Children(func() {
@@ -2676,16 +2671,11 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(12, 16), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 													ui.Text(func() string {
 														return kmSelectedDevSig.Get()
-													}).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.MaxLines(1), s.Width(0), s.Grow(1))
+													}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.MaxLines(1), s.Width(0), s.Grow(1))
 													ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
 														ui.Show(func() bool { return len(selectedRulesMemo.Get())+len(selectedCombosMemo.Get()) > 0 }, func() {
 															ui.Button("清空").OnClick(func() {
-																if sel := kmSelectedDevSig.Peek(); sel != "" {
-																	mutateDeviceProfile(sel, func(dp *keymap.DeviceProfile) {
-																		dp.Rules = nil
-																		dp.Combos = nil
-																	})
-																}
+																kmClearConfirmOpenSig.Set(true)
 															})
 														})
 														ui.PrimaryButton("+ 新建规则").OnClick(func() {
@@ -2962,7 +2952,23 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												})
 
 												// Unified Rule List (Single-Key Remaps + Hold-Key Combos)
-												ui.ScrollView().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0), s.Padding(12, 16)).Children(func() {
+												selectedDevEnabled := func() bool {
+													sel := kmSelectedDevSig.Get()
+													for _, d := range kmMergedDevsMemo.Get() {
+														if d.Product == sel {
+															return d.Enabled
+														}
+													}
+													return true
+												}
+												ui.ScrollView().Style(
+													s.Width(s.Fill),
+													s.Height(0),
+													s.Grow(1),
+													s.MinHeight(0),
+													s.Padding(12, 16),
+													s.When(func() bool { return !selectedDevEnabled() }, s.Opacity(settingsDisabledOpacity)),
+												).Children(func() {
 													ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 														ui.Show(func() bool { return len(selectedRulesMemo.Get()) == 0 && len(selectedCombosMemo.Get()) == 0 }, func() {
 															ui.Text("该键盘暂无改键或组合快捷键规则，点击右上角「+ 新建规则」添加。").Style(
@@ -2989,7 +2995,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																		s.Width(s.Fill),
 																		s.Padding(8, 11),
 																		s.Radius(8),
-																		s.Background(s.RGBA(255, 255, 255, 0.03)),
+																		s.Background(settingsFlatRowBg),
 																		s.Align(s.Center),
 																		s.Justify(s.SpaceBetween),
 																		s.Gap(8),
@@ -3011,7 +3017,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																					s.FontWeight(s.Semibold),
 																					s.Padding(2, 7),
 																					s.Radius(5),
-																					s.Background(s.RGBA(56, 189, 248, 0.14)),
+																					s.Background(settingsAccentTint),
 																					s.TextColor(s.Palette.Accent),
 																					s.NoShrink(true),
 																				)
@@ -3021,7 +3027,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																					s.FontWeight(s.Medium),
 																					s.Padding(2, 7),
 																					s.Radius(5),
-																					s.Background(s.RGBA(255, 255, 255, 0.08)),
+																					s.Background(settingsChipBg),
 																					s.TextColor(s.Palette.TextMuted),
 																					s.NoShrink(true),
 																				)
@@ -3100,7 +3106,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																		s.Width(s.Fill),
 																		s.Padding(8, 11),
 																		s.Radius(8),
-																		s.Background(s.RGBA(255, 255, 255, 0.03)),
+																		s.Background(settingsFlatRowBg),
 																		s.Align(s.Center),
 																		s.Justify(s.SpaceBetween),
 																		s.Gap(8),
@@ -3113,7 +3119,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																				s.Radius(6),
 																				s.Background(s.Palette.Background),
 																				s.BorderWidth(1),
-																				s.BorderColor(s.RGBA(56, 189, 248, 0.35)),
+																				s.BorderColor(settingsAccentBorder),
 																				s.NoShrink(true),
 																			)
 																			ui.Text("+").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
@@ -3132,10 +3138,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																				s.FontWeight(s.Semibold),
 																				s.Padding(2, 7),
 																				s.Radius(5),
-																				s.Background(s.RGBA(56, 189, 248, 0.14)),
+																				s.Background(settingsAccentTint),
 																				s.TextColor(s.Palette.Accent),
 																				s.When(func() bool { return c.ActionType != "media" },
-																					s.Background(s.RGBA(255, 255, 255, 0.08)),
+																					s.Background(settingsChipBg),
 																					s.TextColor(s.Palette.TextMuted),
 																				),
 																				s.NoShrink(true),
@@ -3192,38 +3198,48 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							})
 						},
 
-						// Tab 1: Right-Click Gestures (Rules | Appearance & Trigger | Exclusions)
+						// Tab 2: Right-Click Gestures (Rules | Appearance & Trigger | Exclusions)
 						func() {
 							ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
-								pageHeader("右键手势", "按住鼠标右键绘制轨迹或配合滚轮触发快捷键与系统动作")
+								settingsPageHeader("右键手势", "按住鼠标右键绘制轨迹或配合滚轮触发快捷键与系统动作", nil)
 								ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 									ui.Segmented(gestureSubTabSig, "手势规则", "应用排除").Label("手势子标签页")
 									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-										ui.Switch(enabledSig, "").Label("启用右键手势")
 										ui.Text("启用右键手势").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+										ui.Switch(enabledSig, "").Label("启用右键手势")
 									})
 								})
 
 								ui.TabPanels(gestureSubTabSig,
 									// Sub-tab 0: Rules & Editor + Appearance & Trigger
 									func() {
-						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
-						ui.Row().Style(
-							s.Width(s.Fill),
-							s.Height(0),
-							s.Grow(1),
-							s.MinHeight(0),
-							s.Align(s.Stretch),
-							s.Gap(14),
-						).Children(func() {
-							// Left column: scope selector + rule list + add/delete
-							ui.Column().Style(
-								s.Width(254),
-								s.Height(s.Fill),
-								s.MinHeight(0),
-								s.NoShrink(true),
-								s.Gap(8),
-							).Children(func() {
+										ui.Column().Style(
+											s.Width(s.Fill),
+											s.Height(s.Fill),
+											s.Grow(1),
+											s.MinHeight(0),
+											s.Gap(10),
+											s.When(func() bool { return !enabledSig.Get() }, s.Opacity(settingsDisabledOpacity)),
+										).Children(func() {
+											ui.Column().Style(
+												s.Width(s.Fill),
+												s.Height(0),
+												s.Grow(1),
+												s.MinHeight(0),
+												s.Background(s.Palette.Surface),
+												s.BorderWidth(1),
+												s.BorderColor(s.Palette.Border),
+												s.Radius(10),
+											).Children(func() {
+												settingsMasterDetail(settingsMasterWidth, func() {
+													// Left column: scope selector + rule list + add/delete
+													ui.Column().Style(
+														s.Width(s.Fill),
+														s.Height(s.Fill),
+														s.MinHeight(0),
+														s.Padding(10, 8),
+														s.Gap(8),
+													).Children(func() {
 								// Per-app scope selector
 								ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Gap(6)).Children(func() {
 									ui.Select(scopeLabelSig, scopeLabelsMemo).Label("作用域").Style(s.Grow(1))
@@ -3291,11 +3307,6 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Width(s.Fill),
 									s.Grow(1),
 									s.MinHeight(0),
-									s.Background(s.Palette.Surface),
-									s.BorderWidth(1),
-									s.BorderColor(s.Palette.Border),
-									s.Radius(10),
-									s.Padding(6),
 								).Children(func() {
 									ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 										ui.Show(func() bool { return len(scopedRulesMemo.Get()) == 0 }, func() {
@@ -3317,10 +3328,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												s.Padding(7, 8),
 												s.Radius(7),
 												s.Cursor(s.CursorPointer),
-												s.When(func() bool { return selectedID.Get() == ruleID },
-													s.Background(s.Palette.Selection),
-												),
 												s.Hover(s.Background(s.Palette.SurfaceHover)),
+												s.When(func() bool { return selectedID.Get() == ruleID },
+													s.Background(settingsAccentTint),
+												),
 											).OnClick(func() {
 												selectedID.Set(ruleID)
 												loadRuleToEditor(ruleID)
@@ -3477,7 +3488,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							})
 
 							// Right column: rule editor
-							gestureRuleEditor(func() {
+							}, func() {
+								gestureRuleEditor(func() {
 								ui.Show(func() bool { return selectedID.Get() != "" },
 									func() {
 										ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
@@ -3526,8 +3538,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														s.Grow(1),
 														s.MinHeight(80),
 														s.Radius(8),
-														s.Background(s.Palette.Background),
-														s.BorderWidth(1),
+														s.Background(settingsFlatRowBg),
 														s.BorderColor(s.Palette.BorderStrong),
 														s.Cursor(s.CursorCrosshair),
 													).Draw(func(p *ui.Painter, r ui.Rect) {
@@ -3633,9 +3644,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														s.Grow(1),
 														s.MinHeight(80),
 														s.Radius(8),
-														s.Background(s.Palette.Background),
-														s.BorderWidth(1),
-														s.BorderColor(s.Palette.BorderStrong),
+														s.Background(settingsFlatRowBg),
 														s.Align(s.Center),
 														s.Justify(s.Center),
 														s.Gap(6),
@@ -3728,6 +3737,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										persistConfig()
 									})
 								})
+								})
 							})
 						})
 
@@ -3745,12 +3755,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 								ui.Row().Style(s.Align(s.Center), s.Gap(18)).Children(func() {
 									ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
-										ui.Switch(showTrailSig, "").Label("显示轨迹线")
 										ui.Text("显示轨迹线").Style(s.FontSize(12.5))
+										ui.Switch(showTrailSig, "").Label("显示轨迹线")
 									})
 									ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
-										ui.Switch(showHUDSig, "").Label("屏幕底部提示")
 										ui.Text("屏幕底部提示").Style(s.FontSize(12.5))
+										ui.Switch(showHUDSig, "").Label("屏幕底部提示")
 									})
 								})
 								ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
@@ -3762,10 +3772,11 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											s.Height(18),
 											s.Radius(9),
 											s.Background(s.Hex(cHex)),
-											s.BorderWidth(2),
-											s.BorderColor(s.Palette.Border),
+											s.BorderWidth(1.5),
+											s.BorderColor(s.Palette.BorderStrong),
 											s.Cursor(s.CursorPointer),
 											s.When(func() bool { return strings.EqualFold(trailColorSig.Get(), cHex) },
+												s.BorderWidth(2),
 												s.BorderColor(s.Palette.Text),
 											),
 										).OnClick(func() {
@@ -3780,12 +3791,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								ui.Row().Style(s.Width(0), s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
 									ui.Text("粗细").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 									ui.Slider(trailWidthSig, 2, 8).Label("轨迹线粗细").Style(s.Grow(1))
-									ui.Textf("%.1f pt", trailWidthSig).Style(s.Width(42), s.NoShrink(true), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+									ui.Textf("%.1f pt", trailWidthSig).Style(s.Width(42), s.NoShrink(true), s.FontSize(11.5), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 								})
 								ui.Row().Style(s.Width(0), s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
 									ui.Text("阈值").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 									ui.Slider(thresholdSig, 6, 36).Label("触发距离阈值").Style(s.Grow(1))
-									ui.Textf("%.0f pt", thresholdSig).Style(s.Width(38), s.NoShrink(true), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+									ui.Textf("%.0f pt", thresholdSig).Style(s.Width(38), s.NoShrink(true), s.FontSize(11.5), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 								})
 								ui.Row().Style(s.Width(0), s.Grow(1), s.Align(s.Center), s.Gap(6)).Children(func() {
 									ui.Text("静止取消").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
@@ -3837,7 +3848,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 															bid := e.BundleID
 															label := e.Name
 															if label == "" {
-																label = bid
+																parts := strings.Split(bid, ".")
+																label = parts[len(parts)-1]
 															}
 															bmp := getAppIcon(bid)
 															ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(4, 0)).Children(func() {
@@ -3845,8 +3857,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																	ui.Image(bmp).Style(s.Width(20), s.Height(20), s.NoShrink(true), s.Radius(4))
 																}
 																ui.Column().Style(s.Width(0), s.Grow(1)).Children(func() {
-																	ui.Text(label).Style(s.FontSize(13), s.MaxLines(1))
-																	ui.Text(bid).Style(s.FontSize(11), s.MaxLines(1), s.TextColor(s.Palette.TextMuted))
+																	ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1))
 																})
 																ui.Button("移除").Style(s.NoShrink(true)).OnClick(func() {
 																	cur := excludedSig.Peek()
@@ -3891,7 +3902,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 															bid := appInfo.BundleID
 															name := appInfo.Name
 															if name == "" {
-																name = bid
+																parts := strings.Split(bid, ".")
+																name = parts[len(parts)-1]
 															}
 															bmp := getAppIcon(bid)
 															ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(4, 0)).Children(func() {
@@ -3899,8 +3911,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																	ui.Image(bmp).Style(s.Width(20), s.Height(20), s.NoShrink(true), s.Radius(4))
 																}
 																ui.Column().Style(s.Width(0), s.Grow(1)).Children(func() {
-																	ui.Text(name).Style(s.FontSize(13), s.MaxLines(1))
-																	ui.Text(bid).Style(s.FontSize(11), s.MaxLines(1), s.TextColor(s.Palette.TextMuted))
+																	ui.Text(name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1))
 																})
 																ui.Button("添加").Style(s.NoShrink(true)).Disabled(func() bool {
 																	for _, ex := range excludedSig.Get() {
@@ -3939,13 +3950,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							return buildDisplayButtonsForMouse(mouseSelectedKeySig.Get())
 						}, deepEqual)
 
-						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Gap(10)).Children(func() {
+						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
 							// Top header row with refresh button
-							ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-								ui.Column().Style(s.Grow(1), s.Gap(2), s.Padding(0, 2, 4, 2)).Children(func() {
-									ui.Text("鼠标与滚轮").Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-									ui.Text("为不同鼠标独立配置滚轮方向、速度倍率与按键映射（支持罗技 HID++ 动态识别）").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-								})
+							settingsPageHeader("鼠标与滚轮", "为不同鼠标独立配置滚轮方向、速度倍率与按键映射（支持罗技 HID++ 动态识别）", func() {
 								ui.Button("刷新设备").OnClick(func() {
 									if a.gestureSvc == nil {
 										return
@@ -3974,27 +3981,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 							// Third-party mouse utility conflict warning banner
 							ui.Show(func() bool { return len(mouseConflictAppsSig.Get()) > 0 }, func() {
-								ui.Row().Style(
-									s.Width(s.Fill),
-									s.NoShrink(true),
-									s.Align(s.Center),
-									s.Gap(10),
-									s.Padding(8, 12),
-									s.Radius(8),
-									s.Background(s.RGBA(245, 158, 11, 0.14)),
-									s.BorderWidth(1),
-									s.BorderColor(s.Palette.Warning),
-								).Children(func() {
-									ui.Text(func() string {
-										apps := mouseConflictAppsSig.Get()
-										return fmt.Sprintf("检测到 %s 正在运行：与 Tack 同时开启鼠标按键自定义或滚轮反转可能导致按键冲突、双重触发或滚轮方向抵消，建议二选一。", strings.Join(apps, "、"))
-									}).Style(
-										s.Grow(1),
-										s.FontSize(12),
-										s.FontWeight(s.Semibold),
-										s.TextColor(s.Palette.Text),
-									)
-								})
+								settingsWarningBanner(func() string {
+									apps := mouseConflictAppsSig.Get()
+									return fmt.Sprintf("检测到 %s 正在运行：与 Tack 同时开启鼠标按键自定义或滚轮反转可能导致按键冲突、双重触发或滚轮方向抵消，建议二选一。", strings.Join(apps, "、"))
+								}, nil)
 							})
 
 							ui.AlertDialog(
@@ -4038,13 +4028,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								s.BorderColor(s.Palette.Border),
 								s.Radius(10),
 							).Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0), s.Align(s.Stretch)).Children(func() {
+								settingsMasterDetail(settingsMasterWidth, func() {
 									// Left Pane: Connected & Saved Mice + Global Default
 									ui.Column().Style(
-										s.Width(216),
+										s.Width(s.Fill),
 										s.Height(s.Fill),
 										s.MinHeight(0),
-										s.NoShrink(true),
 										s.Padding(10, 8),
 										s.Gap(6),
 									).Children(func() {
@@ -4097,7 +4086,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														s.Cursor(s.CursorPointer),
 														s.Hover(s.Background(s.Palette.SurfaceHover)),
 														s.When(func() bool { return strings.EqualFold(mouseSelectedKeySig.Get(), prod) },
-															s.Background(s.RGBA(56, 189, 248, 0.14)),
+															s.Background(settingsAccentTint),
 														),
 													).OnClick(func() {
 														mouseSelectedKeySig.Set(prod)
@@ -4136,7 +4125,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											s.Cursor(s.CursorPointer),
 											s.Hover(s.Background(s.Palette.SurfaceHover)),
 											s.When(func() bool { return mouseSelectedKeySig.Get() == "" },
-												s.Background(s.RGBA(56, 189, 248, 0.14)),
+												s.Background(settingsAccentTint),
 											),
 										).OnClick(func() {
 											mouseSelectedKeySig.Set("")
@@ -4148,11 +4137,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 									})
 
-									// Vertical Hairline
-									ui.Box().Style(s.Width(1), s.Height(s.Fill), s.NoShrink(true), s.Background(s.Palette.Border))
-
 									// Right Pane: Selected Mouse Settings
-									ui.ScrollView().Style(s.Width(0), s.Grow(1), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
+								}, func() {
+									ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
 										ui.Column().Style(s.Width(s.Fill), s.Padding(12, 14), s.Gap(10)).Children(func() {
 											// Selected Device Header
 											ui.Dynamic(func() {
@@ -4180,8 +4167,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													subtitle = "已保存的离线配置"
 												}
 												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-													ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-														ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.MaxLines(1))
+													ui.Column().Style(s.Width(0), s.Grow(1), s.Gap(2)).Children(func() {
+														ui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.MaxLines(1))
 														ui.Text(subtitle).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
 													})
 													if sel != "" && isCustom {
@@ -4190,7 +4177,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 															s.TextColor(s.Palette.Accent),
 															s.Padding(3, 8),
 															s.Radius(6),
-															s.Background(s.RGBA(56, 189, 248, 0.14)),
+															s.Background(settingsAccentTint),
 														)
 													} else if sel != "" {
 														ui.Text("继承通用默认").Style(
@@ -4222,18 +4209,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 											ui.Column().Style(
 												s.Width(s.Fill),
-												s.Background(s.Palette.Background),
-												s.BorderWidth(1),
-												s.BorderColor(s.Palette.Border),
+												s.Background(settingsFlatRowBg),
 												s.Radius(10),
 												s.Padding(10, 14),
-												s.Gap(8),
+												s.Gap(10),
 											).Children(func() {
-												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-													ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-														ui.Text("反转鼠标滚轮方向").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-														ui.Text("仅外接鼠标，不影响触控板").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-													})
+												settingsRow("反转鼠标滚轮方向", "仅外接鼠标，不影响触控板", func() {
 													ui.Switch(revSig, "").Label("反转鼠标滚轮方向").OnChange(func() {
 														if syncingRightPane {
 															return
@@ -4263,25 +4244,17 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												})
 											})
 
-											// Mouse buttons master card
-											ui.Row().Style(
-												s.Width(s.Fill),
-												s.Background(s.Palette.Background),
-												s.BorderWidth(1),
-												s.BorderColor(s.Palette.Border),
-												s.Radius(10),
-												s.Padding(10, 14),
-												s.Align(s.Center),
-												s.Justify(s.SpaceBetween),
-											).Children(func() {
-												ui.Text("启用鼠标按键自定义").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-												ui.Switch(btnsEnSig, "").Label("启用鼠标按键自定义").OnChange(func() {
-													if syncingRightPane {
-														return
-													}
-													want := btnsEnSig.Peek()
-													mutateSelectedMouse(mouseSelectedKeySig.Peek(), func(_ *bool, _ *float64, btnsEn *bool, _ *[]gesture.ButtonRule) {
-														*btnsEn = want
+											// Mouse buttons master row (flat)
+											settingsFlatRow(func() {
+												settingsRow("启用鼠标按键自定义", "", func() {
+													ui.Switch(btnsEnSig, "").Label("启用鼠标按键自定义").OnChange(func() {
+														if syncingRightPane {
+															return
+														}
+														want := btnsEnSig.Peek()
+														mutateSelectedMouse(mouseSelectedKeySig.Peek(), func(_ *bool, _ *float64, btnsEn *bool, _ *[]gesture.ButtonRule) {
+															*btnsEn = want
+														})
 													})
 												})
 											})
@@ -4391,17 +4364,17 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 													ui.Column().Style(
 														s.Width(s.Fill),
-														s.Background(s.Palette.Background),
-														s.BorderWidth(1),
-														s.BorderColor(s.Palette.Border),
+														s.Background(settingsFlatRowBg),
 														s.Radius(10),
 														s.Padding(10, 12),
 														s.Gap(8),
 													).Children(func() {
 														ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-															ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(0), s.Grow(1)).Children(func() {
-																ui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.NoShrink(true))
-																ui.Text(subtitle).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+															ui.Column().Style(s.Width(0), s.Grow(1), s.Gap(2)).Children(func() {
+																ui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1))
+																if subtitle != "" {
+																	ui.Text(subtitle).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+																}
 															})
 															ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 																if isDeletable {
@@ -4417,15 +4390,18 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																		})
 																	})
 																}
-																ui.Segmented(edActIdx, "快捷键", "系统动作", "命令").Label(title + "动作类型").Disabled(func() bool { return !btnsEnSig.Get() })
 																ui.Switch(edEn, "").Label(title).Disabled(func() bool { return !btnsEnSig.Get() })
 															})
+														})
+
+														ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+															ui.Segmented(edActIdx, "快捷键", "系统动作", "命令").Label(title + "动作类型").Disabled(func() bool { return !btnsEnSig.Get() })
 														})
 
 														ui.Dynamic(func() {
 															switch edActIdx.Get() {
 															case 0:
-																shortcutRecorderField(edShortcut)
+																shortcutRecorderFieldDisabled(edShortcut, func() bool { return !btnsEnSig.Get() })
 															case 1:
 																ui.Select(edSysLabel, gesture.SystemActionLabels()).Label(title + "系统动作").Style(s.Width(s.Fill)).Disabled(func() bool { return !btnsEnSig.Get() })
 															default:
@@ -4434,32 +4410,25 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														})
 													})
 												})
+											})
 
-												// Bottom reset button
-												ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
-													ui.Button(func() string {
-														if mouseSelectedKeySig.Get() == "" {
-															return "恢复默认按键"
-														}
-														return "移除独立配置（恢复通用默认）"
-													}).OnClick(func() {
-														sel := mouseSelectedKeySig.Peek()
-														if sel == "" {
-															defs := gesture.DefaultButtonRules()
-															buttonsSig.Set(defs)
-															persistConfig()
-															return
-														}
-														list := gesture.CloneMouseProfiles(mouseProfilesSig.Peek())
-														next := make([]gesture.MouseProfile, 0, len(list))
-														for _, p := range list {
-															if !strings.EqualFold(strings.TrimSpace(p.Product), strings.TrimSpace(sel)) {
-																next = append(next, p)
-															}
-														}
-														mouseProfilesSig.Set(next)
+											// Bottom reset button (outside disabled container)
+											ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
+												ui.Button(func() string {
+													if mouseSelectedKeySig.Get() == "" {
+														return "恢复默认按键"
+													}
+													return "移除独立配置（恢复通用默认）"
+												}).OnClick(func() {
+													sel := mouseSelectedKeySig.Peek()
+													if sel == "" {
+														defs := gesture.DefaultButtonRules()
+														buttonsSig.Set(defs)
 														persistConfig()
-													})
+														return
+													}
+													mouseDeleteTargetSig.Set(sel)
+													mouseDeleteConfirmOpenSig.Set(true)
 												})
 											})
 										})
@@ -4558,7 +4527,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 						}, deepEqual)
 
 						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
-							pageHeader("窗口切换", "固定常用应用顺序、悬停查看多窗口缩略图与未读消息角标")
+							settingsPageHeader("窗口切换", "固定常用应用顺序、悬停查看多窗口缩略图与未读消息角标", nil)
 							// Hotkey bar with quick presets and system-shortcut conflict notice
 							ui.Column().Style(
 								s.Width(s.Fill),
@@ -4567,15 +4536,15 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								s.BorderWidth(1),
 								s.BorderColor(s.Palette.Border),
 								s.Radius(10),
-								s.Padding(10, 14),
-								s.Gap(6),
+								s.Padding(12, 14),
+								s.Gap(8),
 							).Children(func() {
 								ui.Row().Style(
 									s.Width(s.Fill),
 									s.Align(s.Center),
 									s.Gap(10),
 								).Children(func() {
-									ui.Text("呼出快捷键").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.NoShrink(true))
+									ui.Text("呼出快捷键").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.NoShrink(true))
 									shortcutRecorderField(switcherShortcutSig)
 									ui.Button("设为 ⌘⇥").OnClick(func() {
 										switcherShortcutSig.Set("Super+Tab")
@@ -4601,7 +4570,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Align(s.Center),
 									s.Gap(10),
 								).Children(func() {
-									ui.Text("快捷键样式").Style(s.FontSize(12), s.FontWeight(s.Medium), s.NoShrink(true))
+									ui.Text("快捷键样式").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.NoShrink(true))
 									ui.Segmented(switcherModeIdxSig, "固定网格面板", "紧凑横向切换条").Label("快捷键样式")
 								})
 								ui.Text(func() string {
@@ -4621,6 +4590,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 							// Live preview card for Compact Horizontal MRU Strip mode
 							ui.Show(func() bool { return switcherModeSig.Get() == "compact" }, func() {
+								ui.ScrollView().Style(s.Width(s.Fill), s.Height(0), s.Grow(1), s.MinHeight(0)).Children(func() {
 								ui.Column().Style(
 									s.Width(s.Fill),
 									s.NoShrink(true),
@@ -4632,7 +4602,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Gap(8),
 								).Children(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Text("紧凑横向切换条预览").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+										ui.Text("紧凑横向切换条预览").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 										ui.Text("按最近使用顺序横向排列 · 悬停多窗口可预览单个窗口").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 									})
 									ui.Dynamic(func() {
@@ -4669,10 +4639,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											s.Width(s.Fill),
 											s.Align(s.Center),
 											s.Padding(12, 14),
-											s.Radius(14),
-											s.Background(s.Palette.Background),
-											s.BorderWidth(1),
-											s.BorderColor(s.Palette.Border),
+											s.Radius(12),
+											s.Background(settingsFlatRowBg),
 											s.Gap(8),
 										).Children(func() {
 											if len(items) == 0 {
@@ -4683,9 +4651,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														isSel := idx == highlightIdx
 														bg := s.Palette.Surface
 														borderCol := s.Palette.Border
-														borderW := 1.0
+														borderW := 0.0
 														if isSel {
-															bg = s.RGBA(56, 189, 248, 0.14)
+															bg = settingsAccentTint
 															borderCol = s.Palette.Accent
 															borderW = 1.5
 														}
@@ -4713,27 +4681,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 									})
 								})
+								})
 							})
 
 							// Conditional Screen Recording banner (0px when granted)
 							ui.Show(func() bool { return !screenRecTrustedSig.Get() }, func() {
-								ui.Row().Style(
-									s.Width(s.Fill),
-									s.NoShrink(true),
-									s.Align(s.Center),
-									s.Justify(s.SpaceBetween),
-									s.Gap(10),
-									s.Padding(8, 12),
-									s.Radius(8),
-									s.Background(s.RGBA(245, 158, 11, 0.14)),
-									s.BorderWidth(1),
-									s.BorderColor(s.Palette.Warning),
-								).Children(func() {
-									ui.Text("未开启「屏幕录制」权限，悬停多窗口卡片将仅显示标题列表").Style(
-										s.FontSize(11.5),
-										s.TextColor(s.Palette.Text),
-										s.Grow(1),
-									)
+								settingsWarningBanner("未开启「屏幕录制」权限，悬停多窗口卡片将仅显示标题列表", func() {
 									ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
 										ui.Button("前往开启").OnClick(func() {
 											if a.gestureSvc != nil {
@@ -4764,7 +4717,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									// Pinned section header
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 										ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-											ui.Text("固定应用").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+											ui.Text("固定应用").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 											ui.Text("拖动卡片调整顺序 · 前 9 个支持 1–9 直达").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
 										ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
@@ -4896,16 +4849,13 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														s.Height(pinnedCardH),
 														s.Padding(8, 10),
 														s.Radius(8),
-														s.Background(s.Palette.Background),
-														s.BorderWidth(1),
-														s.BorderColor(s.Palette.Border),
+														s.Background(settingsFlatRowBg),
 														s.Align(s.Center),
 														s.Gap(8),
 														s.Cursor(s.CursorPointer),
-														s.Hover(s.BorderColor(s.Palette.Accent)),
+														s.Hover(s.Background(s.Palette.SurfaceHover)),
 														s.When(func() bool { return draggingBundleSig.Get() == bid },
-															s.Background(s.RGBA(56, 189, 248, 0.16)),
-															s.BorderColor(s.Palette.Accent),
+															s.Background(settingsAccentTint),
 														),
 													).Children(func() {
 														if bmp := getAppIcon(bid); bmp != nil {
@@ -4913,7 +4863,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														}
 														ui.Column().Style(s.Width(0), s.Grow(1), s.Gap(2)).Children(func() {
 															ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(4)).Children(func() {
-																ui.Text(displayName).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.MaxLines(1), s.Width(0), s.Grow(1))
+																ui.Text(displayName).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1), s.Width(0), s.Grow(1))
 																ui.Box().Style(
 																	s.Width(18),
 																	s.Height(18),
@@ -4921,7 +4871,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																	s.Align(s.Center),
 																	s.Justify(s.Center),
 																	s.Cursor(s.CursorPointer),
-																	s.Hover(s.Background(s.RGBA(239, 68, 68, 0.35))),
+																	s.Hover(s.Background(settingsDangerHoverBg)),
 																	s.NoShrink(true),
 																).OnClick(func() {
 																	list := clonePinned(pinnedAppsSig.Peek())
@@ -4948,20 +4898,22 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 																	}
 																}
 																return "拖动排序"
-															}).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+															}).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
 														})
 													})
 												}
 												for pad := len(row.Items); pad < gridCols; pad++ {
-													ui.Box().Style(s.Width(0), s.Grow(1), s.Padding(8, 10), s.BorderWidth(1), s.BorderColor(s.RGBA(0, 0, 0, 0)))
+													ui.Box().Style(s.Width(0), s.Grow(1), s.Padding(8, 10))
 												}
 											})
 										})
 									})
 
+									settingsHairline()
+
 									// Running apps section
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(4, 0, 0, 0)).Children(func() {
-										ui.Text("运行中的应用").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+										ui.Text("运行中的应用").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 										ui.Text("点击卡片即可固定到顶部").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 									})
 
@@ -4979,13 +4931,11 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													s.Height(48),
 													s.Padding(7, 9),
 													s.Radius(8),
-													s.Background(s.Palette.Background),
-													s.BorderWidth(1),
-													s.BorderColor(s.Palette.Border),
+													s.Background(settingsFlatRowBg),
 													s.Align(s.Center),
 													s.Gap(8),
 													s.Cursor(s.CursorPointer),
-													s.Hover(s.BorderColor(s.Palette.Accent)),
+													s.Hover(s.Background(s.Palette.SurfaceHover)),
 												).OnClick(func() {
 													list := clonePinned(pinnedAppsSig.Peek())
 													for _, p := range list {
@@ -5001,13 +4951,13 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														ui.Image(bmp).Style(s.Width(24), s.Height(24), s.NoShrink(true))
 													}
 													ui.Column().Style(s.Width(0), s.Grow(1), s.Gap(2)).Children(func() {
-														ui.Text(appName).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.MaxLines(1))
-														ui.Text("+ 固定").Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+														ui.Text(appName).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1))
+														ui.Text("+ 固定").Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 													})
 												})
 											}
 											for pad := len(row.Items); pad < gridCols; pad++ {
-												ui.Box().Style(s.Width(0), s.Grow(1), s.Padding(7, 9), s.BorderWidth(1), s.BorderColor(s.RGBA(0, 0, 0, 0)))
+												ui.Box().Style(s.Width(0), s.Grow(1), s.Padding(7, 9))
 											}
 										})
 									})
@@ -5017,11 +4967,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 						})
 					},
 
-					// Tab 4: Bluetooth Devices & Auto-Unlock
+					// Tab 5: Bluetooth Devices & Auto-Unlock
 					func() {
-						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-								pageHeader("蓝牙", "管理蓝牙设备电量显示、连接提示与靠近自动解锁")
+						bleDisabled := func() bool { return !bleEnabledSig.Get() }
+						settingsScrollPage(func() {
+							settingsPageHeader("蓝牙", "管理蓝牙设备电量显示、连接提示与靠近自动解锁", nil)
+						}, func() {
 
 								// Device Card 1: Connection HUD & Battery Alerts
 								ui.Column().Style(
@@ -5036,7 +4987,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									ui.Text("连接提示与电量提醒").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("设备连接 / 断开时居中弹窗提示").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text("蓝牙设备连接或断开时在屏幕居中展示设备图标与状态提示卡片").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
@@ -5052,10 +5003,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 									})
 
-									ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(s.Palette.Border))
+									settingsHairline()
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("低电量提醒").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text("已连接设备电量低于阈值时弹出一次提醒").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
@@ -5080,10 +5031,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 									})
 
-									ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(s.Palette.Border))
+									settingsHairline()
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("控制中心显示设备电量").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text("在菜单栏控制中心展示本机与已配对蓝牙设备电量，支持点击直连").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
@@ -5103,12 +5054,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Padding(12, 14),
 									s.Gap(8),
 								).Children(func() {
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Column().Style(s.Gap(2)).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("控制中心显示设备").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 											ui.Text("勾选需要在控制中心显示的设备，可隐藏不常用的已配对设备").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
-										ui.Button("刷新").OnClick(func() {
+										ui.Button("刷新").Style(s.NoShrink(true)).OnClick(func() {
 											refreshBTDevices()
 										})
 									})
@@ -5143,16 +5094,16 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												if dev.BatteryPercent >= 0 {
 													if dev.IsCharging {
 														statusStr = fmt.Sprintf("%d%% · 充电中", dev.BatteryPercent)
-														statusColor = s.Hex("#22C55E")
+														statusColor = s.Palette.Success
 													} else if dev.OnACPower {
 														statusStr = fmt.Sprintf("%d%% · 已接电源", dev.BatteryPercent)
-														statusColor = s.Hex("#22C55E")
+														statusColor = s.Palette.Success
 													} else if dev.BatteryPercent <= btLowBattThresholdSig.Peek() {
 														statusStr = fmt.Sprintf("%d%% · 低电量", dev.BatteryPercent)
-														statusColor = s.Hex("#EF4444")
+														statusColor = s.Palette.Danger
 													} else {
 														statusStr = fmt.Sprintf("%d%% · 已连接", dev.BatteryPercent)
-														statusColor = s.Hex("#22C55E")
+														statusColor = s.Palette.Success
 													}
 												} else {
 													statusStr = "已连接"
@@ -5166,11 +5117,11 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												s.Gap(8),
 												s.Padding(5, 10),
 												s.Radius(8),
-												s.Background(s.Palette.Background),
+												s.Background(settingsFlatRowBg),
 											).Children(func() {
-												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1)).Children(func() {
-													ui.Text(dev.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
-													ui.Text(statusStr).Style(s.FontSize(11), s.TextColor(statusColor))
+												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(0), s.Grow(1)).Children(func() {
+													ui.Text(dev.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1))
+													ui.Text(statusStr).Style(s.FontSize(11), settingsMonoFont(), s.TextColor(statusColor), s.NoShrink(true))
 												})
 												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 													if !dev.Connected && dev.ID != "__mac_local__" {
@@ -5237,7 +5188,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Gap(8),
 								).Children(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("靠近自动解锁").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 											ui.Text("根据绑定蓝牙设备的信号强度（RSSI）判断距离，离开自动锁屏、靠近自动唤醒解锁").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
@@ -5254,7 +5205,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 									})
 
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(6, 10), s.Radius(8), s.Background(s.Palette.Background)).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(6, 10), s.Radius(8), s.Background(settingsFlatRowBg)).Children(func() {
 										ui.Text(func() string {
 											st := bleStatusSig.Get()
 											bt := "未知"
@@ -5282,7 +5233,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												prox = "信号丢失"
 											}
 											return fmt.Sprintf("%s  ·  设备：%s  ·  状态：%s (%s)", bt, dev, prox, st.SignalMode)
-										}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+										}).Style(s.Width(0), s.Grow(1), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
 
 										ui.Text(func() string {
 											st := bleStatusSig.Get()
@@ -5290,7 +5241,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												return "-- dBm"
 											}
 											return fmt.Sprintf("%d dBm", st.RSSI)
-										}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+										}).Style(s.FontSize(12), s.FontWeight(s.Semibold), settingsMonoFont(), s.TextColor(s.Palette.Accent), s.NoShrink(true))
 									})
 								})
 
@@ -5305,7 +5256,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Gap(8),
 								).Children(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("绑定蓝牙设备").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 											ui.Text("扫描附近的手机、手表等 BLE 设备并绑定（如 iPhone、Apple Watch）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
@@ -5356,14 +5307,14 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													s.Justify(s.SpaceBetween),
 													s.Padding(6, 10),
 													s.Radius(8),
-													s.Background(s.Palette.Background),
+													s.Background(settingsFlatRowBg),
 												).Children(func() {
-													ui.Column().Style(s.Gap(1), s.Grow(1)).Children(func() {
-														ui.Text(d.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+													ui.Column().Style(s.Gap(1), s.Width(0), s.Grow(1)).Children(func() {
+														ui.Text(d.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1))
 														ui.Text(meta).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
 													})
 													ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-														ui.Text(fmt.Sprintf("%d dBm", d.RSSI)).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+														ui.Text(fmt.Sprintf("%d dBm", d.RSSI)).Style(s.FontSize(11), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 														btnLabel := "选择"
 														if selected {
 															btnLabel = "已选择"
@@ -5394,8 +5345,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Padding(12, 14),
 									s.Gap(8),
 								).Children(func() {
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("macOS 登录密码（系统钥匙串）").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 											ui.Text("靠近自动解锁时由辅助功能模拟输入密码；密码仅保存在本地 macOS 钥匙串").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
@@ -5413,7 +5364,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-										ui.TextInput(blePwdInputSig).Placeholder("输入 macOS 登录密码（仅存入钥匙串）").Style(s.Grow(1))
+										ui.TextInput(blePwdInputSig).Password(true).Placeholder("输入 macOS 登录密码（仅存入钥匙串）").Style(s.Width(0), s.Grow(1))
 										ui.Button("保存密码").OnClick(func() {
 											if a.gestureSvc == nil {
 												return
@@ -5431,7 +5382,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											blePwdMsgSig.Set("已保存到系统钥匙串")
 											refreshBLE()
 										})
-										ui.Button("清除").OnClick(func() {
+										ui.Button("清除").Disabled(func() bool { return !bleHasPwdSig.Get() }).OnClick(func() {
 											if a.gestureSvc == nil {
 												return
 											}
@@ -5456,45 +5407,45 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Radius(10),
 									s.Padding(12, 14),
 									s.Gap(8),
-									s.When(func() bool { return !bleEnabledSig.Get() }, s.Opacity(0.45)),
+									s.When(bleDisabled, s.Opacity(settingsDisabledOpacity)),
 								).Children(func() {
 									ui.Text("距离阈值与锁屏行为").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-										ui.Text("锁定阈值 RSSI").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5))
-										ui.Slider(bleLockRSSISig, -100, -40).Label("锁定阈值 RSSI").Style(s.Grow(1)).OnChange(func() { persistBLE() })
-										ui.Textf("%.0f dBm", bleLockRSSISig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+										ui.Text("锁定阈值 RSSI").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
+										ui.Slider(bleLockRSSISig, -100, -40).Label("锁定阈值 RSSI").Disabled(bleDisabled).Style(s.Grow(1)).OnChange(func() { persistBLE() })
+										ui.Textf("%.0f dBm", bleLockRSSISig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 									})
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-										ui.Text("解锁阈值 RSSI").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5))
-										ui.Slider(bleUnlockRSSISig, -90, -20).Label("解锁阈值 RSSI").Style(s.Grow(1)).OnChange(func() { persistBLE() })
-										ui.Textf("%.0f dBm", bleUnlockRSSISig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+										ui.Text("解锁阈值 RSSI").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
+										ui.Slider(bleUnlockRSSISig, -90, -20).Label("解锁阈值 RSSI").Disabled(bleDisabled).Style(s.Grow(1)).OnChange(func() { persistBLE() })
+										ui.Textf("%.0f dBm", bleUnlockRSSISig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 									})
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-										ui.Text("最小有效 RSSI").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5))
-										ui.Slider(bleMinRSSISig, -110, -50).Label("最小有效 RSSI").Style(s.Grow(1)).OnChange(func() { persistBLE() })
-										ui.Textf("%.0f dBm", bleMinRSSISig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+										ui.Text("最小有效 RSSI").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
+										ui.Slider(bleMinRSSISig, -110, -50).Label("最小有效 RSSI").Disabled(bleDisabled).Style(s.Grow(1)).OnChange(func() { persistBLE() })
+										ui.Textf("%.0f dBm", bleMinRSSISig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 									})
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-										ui.Text("延迟锁定").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5))
-										ui.Slider(bleLockDelaySig, 1, 30).Label("延迟锁定").Style(s.Grow(1)).OnChange(func() { persistBLE() })
-										ui.Textf("%.0f s", bleLockDelaySig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+										ui.Text("延迟锁定").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
+										ui.Slider(bleLockDelaySig, 1, 30).Label("延迟锁定").Disabled(bleDisabled).Style(s.Grow(1)).OnChange(func() { persistBLE() })
+										ui.Textf("%.0f s", bleLockDelaySig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 									})
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-										ui.Text("无信号超时").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5))
-										ui.Slider(bleNoSignalSig, 3, 60).Label("无信号超时").Style(s.Grow(1)).OnChange(func() { persistBLE() })
-										ui.Textf("%.0f s", bleNoSignalSig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+										ui.Text("无信号超时").Style(s.Width(110), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
+										ui.Slider(bleNoSignalSig, 3, 60).Label("无信号超时").Disabled(bleDisabled).Style(s.Grow(1)).OnChange(func() { persistBLE() })
+										ui.Textf("%.0f s", bleNoSignalSig).Style(s.Width(64), s.NoShrink(true), s.FontSize(12), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 									})
 
 									bleToggleRow := func(label string, sig *ui.Signal[bool]) {
-										hairline()
+										settingsHairline()
 										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(4, 0)).Children(func() {
-											ui.Text(label).Style(s.FontSize(12.5))
-											ui.Switch(sig, "").Label(label).OnChange(func() { persistBLE() })
+											ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+											ui.Switch(sig, "").Label(label).Disabled(bleDisabled).OnChange(func() { persistBLE() })
 										})
 									}
 									bleToggleRow("靠近时唤醒屏幕", bleWakeOnProxSig)
@@ -5504,7 +5455,6 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									bleToggleRow("锁定时关闭显示器", bleTurnOffDisplaySig)
 									bleToggleRow("被动扫描模式（省电，无需建立连接）", blePassiveModeSig)
 								})
-							})
 						})
 					},
 
@@ -5523,9 +5473,14 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							persistDisplayConfig()
 						})
 
-						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-								pageHeader("显示器", "管理多屏排列、主显示器、断开连接、分辨率、刷新率与场景预设")
+						dispDisabled := func() bool {
+							d, ok := findSelectedDisplay(displaysSig.Get(), selectedDispIDSig.Get())
+							return !ok || !d.Enabled
+						}
+
+						settingsScrollPage(func() {
+							settingsPageHeader("显示器", "管理多屏排列、主显示器、断开连接、分辨率、刷新率与场景预设", nil)
+						}, func() {
 
 								// Card 1: 显示器排列
 								ui.Column().Style(
@@ -5560,40 +5515,44 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												continue
 											}
 											isSelected := d.DisplayID == selID
-											borderCol := s.RGBA(120, 128, 140, 0.55)
-											fillCol := s.RGBA(255, 255, 255, 0.08)
-											textCol := s.RGB(255, 255, 255)
+											hasWallpaper := d.Enabled && getWallpaper(d.DisplayID) != nil
+											borderCol := s.LightDark(s.RGBA(0, 0, 0, 0.18), s.RGBA(120, 128, 140, 0.55))
+											fillCol := s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.08))
+											textCol := s.Palette.Text
+											subTextCol := s.Palette.TextMuted
+											menuBarCol := s.LightDark(s.RGBA(0, 0, 0, 0.20), s.RGBA(255, 255, 255, 0.80))
 											if !d.Enabled {
-												borderCol = s.RGBA(120, 128, 140, 0.30)
-												fillCol = s.RGBA(255, 255, 255, 0.03)
-												textCol = s.RGBA(255, 255, 255, 0.65)
+												borderCol = s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(120, 128, 140, 0.30))
+												fillCol = s.LightDark(s.RGBA(0, 0, 0, 0.03), s.RGBA(255, 255, 255, 0.03))
+												textCol = s.Palette.TextMuted
 											} else if isSelected {
-												borderCol = s.Hex("#0EA5E9")
-												fillCol = s.RGBA(14, 165, 233, 0.18)
+												borderCol = s.Palette.Accent
+												if !hasWallpaper {
+													fillCol = settingsAccentTint
+												}
 											}
-											p.Fill(dr, borderCol, 7)
 											inner := ui.Rect{X: dr.X + 2, Y: dr.Y + 2, W: dr.W - 4, H: dr.H - 4}
 											if inner.W > 2 && inner.H > 2 {
-												p.Fill(inner, s.RGBA(24, 24, 30, 1.0), 5)
-												if d.Enabled {
-													if bmp := getWallpaper(d.DisplayID); bmp != nil {
-														p.Clip(inner, 5, func() {
-															p.Image(bmp, inner, ui.Cover)
-															p.Fill(inner, s.RGBA(0, 0, 0, 0.42), 0)
-														})
-													} else {
-														p.Fill(inner, fillCol, 5)
-													}
-													if d.IsMain {
-														menuBar := ui.Rect{X: inner.X, Y: inner.Y, W: inner.W, H: 6}
-														p.Clip(inner, 5, func() {
-															p.Fill(menuBar, s.RGBA(255, 255, 255, 0.80), 0)
-														})
-													}
+												if hasWallpaper {
+													bmp := getWallpaper(d.DisplayID)
+													p.Clip(inner, 5, func() {
+														p.Image(bmp, inner, ui.Cover)
+														p.Fill(inner, s.RGBA(0, 0, 0, 0.42), 0)
+													})
+													textCol = s.RGB(255, 255, 255)
+													subTextCol = s.RGBA(255, 255, 255, 0.78)
+													menuBarCol = s.RGBA(255, 255, 255, 0.80)
 												} else {
 													p.Fill(inner, fillCol, 5)
 												}
+												if d.Enabled && d.IsMain {
+													menuBar := ui.Rect{X: inner.X, Y: inner.Y, W: inner.W, H: 6}
+													p.Clip(inner, 5, func() {
+														p.Fill(menuBar, menuBarCol, 0)
+													})
+												}
 											}
+											p.Border(dr, borderCol, 2, 7)
 											name := d.Name
 											if name == "" {
 												name = fmt.Sprintf("显示器 %d", d.DisplayID)
@@ -5608,11 +5567,11 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											if d.IsMain {
 												badgeLayout := p.ShapeText("★ 主显示器", s.FontSize(9.5), dr.W-12)
 												p.Text(nameLayout, dr.X+8, cy-16, textCol)
-												p.Text(resLayout, dr.X+8, cy-2, s.RGBA(255, 255, 255, 0.78))
-												p.Text(badgeLayout, dr.X+8, cy+12, s.Hex("#38BDF8"))
+												p.Text(resLayout, dr.X+8, cy-2, subTextCol)
+												p.Text(badgeLayout, dr.X+8, cy+12, s.Palette.Accent)
 											} else {
 												p.Text(nameLayout, dr.X+8, cy-10, textCol)
-												p.Text(resLayout, dr.X+8, cy+4, s.RGBA(255, 255, 255, 0.75))
+												p.Text(resLayout, dr.X+8, cy+4, subTextCol)
 											}
 										}
 									}).OnPointer(func(ev ui.PointerEvent) {
@@ -5771,8 +5730,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-										ui.Text("分辨率").Style(s.FontSize(12), s.Width(64), s.NoShrink(true))
-										ui.Select(dispResLabelSig, dispResOptionsMemo).Label("分辨率").Style(s.Grow(1)).OnChange(func() {
+										ui.Text("分辨率").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.Width(64), s.NoShrink(true))
+										ui.Select(dispResLabelSig, dispResOptionsMemo).Label("分辨率").Disabled(dispDisabled).Style(s.Grow(1)).OnChange(func() {
 											if syncingDisplay || a.gestureSvc == nil {
 												return
 											}
@@ -5809,8 +5768,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-										ui.Text("刷新率").Style(s.FontSize(12), s.Width(64), s.NoShrink(true))
-										ui.Select(dispHzLabelSig, dispHzOptionsMemo).Label("刷新率").Style(s.Grow(1)).OnChange(func() {
+										ui.Text("刷新率").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.Width(64), s.NoShrink(true))
+										ui.Select(dispHzLabelSig, dispHzOptionsMemo).Label("刷新率").Disabled(dispDisabled).Style(s.Grow(1)).OnChange(func() {
 											if syncingDisplay || a.gestureSvc == nil {
 												return
 											}
@@ -5840,8 +5799,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-										ui.Text("屏幕亮度").Style(s.FontSize(12), s.Width(64), s.NoShrink(true))
-										ui.Slider(dispBrightnessSig, 0, 100).Label("屏幕亮度").Style(s.Grow(1)).OnChange(func() {
+										ui.Text("屏幕亮度").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.Width(64), s.NoShrink(true))
+										ui.Slider(dispBrightnessSig, 0, 100).Label("屏幕亮度").Disabled(dispDisabled).Style(s.Grow(1)).OnChange(func() {
 											if syncingDisplay || a.gestureSvc == nil {
 												return
 											}
@@ -5852,11 +5811,11 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 										ui.Text(func() string {
 											return fmt.Sprintf("%.0f%%", dispBrightnessSig.Get())
-										}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(38), s.NoShrink(true))
+										}).Style(s.FontSize(11), settingsMonoFont(), s.TextColor(s.Palette.TextMuted), s.Width(38), s.NoShrink(true))
 										ui.Box().Style(
 											s.Padding(2, 6),
 											s.Radius(4),
-											s.Background(s.RGBA(56, 189, 248, 0.16)),
+											s.Background(settingsAccentTint),
 										).Children(func() {
 											ui.Text(func() string {
 												d, ok := findSelectedDisplay(displaysSig.Get(), selectedDispIDSig.Get())
@@ -5871,7 +5830,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												default:
 													return "原生"
 												}
-											}).Style(s.FontSize(10), s.TextColor(s.Hex("#38BDF8")))
+											}).Style(s.FontSize(10.5), s.TextColor(s.Palette.Accent))
 										})
 									})
 
@@ -5880,8 +5839,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										return ok && d.Enabled && d.SupportsVolume
 									}, func() {
 										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-											ui.Text("显示器音量").Style(s.FontSize(12), s.Width(64), s.NoShrink(true))
-											ui.Slider(dispVolumeSig, 0, 100).Label("显示器音量").Style(s.Grow(1)).OnChange(func() {
+											ui.Text("显示器音量").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.Width(64), s.NoShrink(true))
+											ui.Slider(dispVolumeSig, 0, 100).Label("显示器音量").Disabled(dispDisabled).Style(s.Grow(1)).OnChange(func() {
 												if syncingDisplay || a.gestureSvc == nil {
 													return
 												}
@@ -5892,7 +5851,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											})
 											ui.Text(func() string {
 												return fmt.Sprintf("%.0f%%", dispVolumeSig.Get())
-											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(38), s.NoShrink(true))
+											}).Style(s.FontSize(11), settingsMonoFont(), s.TextColor(s.Palette.TextMuted), s.Width(38), s.NoShrink(true))
 										})
 									})
 								})
@@ -5908,9 +5867,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Gap(10),
 								).Children(func() {
 									ui.Text("快捷键与自动化").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Column().Style(s.Gap(2)).Children(func() {
-											ui.Text("自动调节亮度").Style(s.FontSize(12))
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
+											ui.Text("自动调节亮度").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text("根据环境光自动调整 Mac 内建屏幕亮度").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
 										ui.Switch(dispAutoBrightnessSig, "").Label("自动调节亮度").OnChange(func() {
@@ -5925,21 +5884,21 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											}()
 										})
 									})
-									hairline()
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Column().Style(s.Gap(2)).Children(func() {
-											ui.Text("外接屏亮度跟随内建屏").Style(s.FontSize(12))
+									settingsHairline()
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
+											ui.Text("外接屏亮度跟随内建屏").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text("内建屏亮度变化时，自动同步调整外接显示器亮度（需保持内建屏开启）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
 										ui.Switch(dispSyncExternalSig, "").Label("外接屏亮度跟随内建屏").OnChange(func() {
 											persistDisplayConfig()
 										})
 									})
-									hairline()
+									settingsHairline()
 									ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-											ui.Column().Style(s.Gap(2)).Children(func() {
-												ui.Text("关闭键盘背光").Style(s.FontSize(12))
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+											ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
+												ui.Text("关闭键盘背光").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 												ui.Text("关闭 Mac 键盘背光灯，并支持自定义快捷键一键切换").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 											})
 											ui.Switch(dispKbBacklightOffSig, "").Label("关闭键盘背光").OnChange(func() {
@@ -5955,14 +5914,14 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											})
 										})
 										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-											ui.Text("切换快捷键").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+											ui.Text("切换快捷键").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 											shortcutRecorderField(dispKbShortcutSig)
 										})
 									})
-									hairline()
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Column().Style(s.Gap(2)).Children(func() {
-											ui.Text("外接屏幕时自动断开内建屏").Style(s.FontSize(12))
+									settingsHairline()
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
+											ui.Text("外接屏幕时自动断开内建屏").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text("检测到外接显示器启用时自动关闭 Mac 内建屏幕").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
 										ui.Switch(dispAutoDisconnectSig, "").Label("外接屏幕时自动断开内建屏").OnChange(func() {
@@ -6025,22 +5984,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									ui.Dynamic(func() {
 										for _, preset := range dispPresetsSig.Get() {
 											pItem := preset
-											ui.Row().Style(
-												s.Width(s.Fill),
-												s.Padding(8, 10),
-												s.Radius(8),
-												s.Background(s.Palette.Background),
-												s.BorderWidth(1),
-												s.BorderColor(s.Palette.Border),
-												s.Align(s.Center),
-												s.Justify(s.SpaceBetween),
-												s.Gap(8),
-											).Children(func() {
-												ui.Column().Style(s.Gap(1), s.Grow(1)).Children(func() {
-													ui.Text(pItem.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+											settingsFlatRow(func() {
+												ui.Column().Style(s.Gap(1), s.Width(0), s.Grow(1)).Children(func() {
+													ui.Text(pItem.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1))
 													ui.Text(fmt.Sprintf("%d 个显示器配置", len(pItem.Displays))).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 												})
-												ui.Row().Style(s.Gap(6)).Children(func() {
+												ui.Row().Style(s.Gap(6), s.NoShrink(true)).Children(func() {
 													ui.Button("应用").OnClick(func() {
 														go a.applyDisplayPreset(pItem)
 													})
@@ -6060,16 +6009,19 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										}
 									})
 								})
-							})
 						})
 					},
 
-					// Tab 6: Battery Control & Calibration
+					// Tab 7: Battery Control & Calibration
 					func() {
 						noBattery := func() bool { return !batInfoSig.Get().Present }
-						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-								pageHeader("电池", "80% 充电上限、航行模式、自动放电、电池校准与菜单栏显示")
+						batLimitDisabled := func() bool { return noBattery() || !batEnabledSig.Get() }
+						batSailingDisabled := func() bool { return noBattery() || !batSailingEnabledSig.Get() }
+						batAutoDischargeDisabled := func() bool { return noBattery() || !batHelperOKSig.Get() }
+
+						settingsScrollPage(func() {
+							settingsPageHeader("电池", "80% 充电上限、航行模式、自动放电、电池校准与菜单栏显示", nil)
+						}, func() {
 
 								// Card 1: 电池状态
 								ui.Column().Style(
@@ -6117,30 +6069,30 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											a.refreshBatteryNow()
 										})
 									})
-									hairline()
+									settingsHairline()
 									ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
-										ui.Column().Style(s.Gap(3), s.Grow(1)).Children(func() {
+										ui.Column().Style(s.Gap(3), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text(func() string {
 												info := batInfoSig.Get()
 												return fmt.Sprintf("健康度：%d%%（%d / %d mAh）", info.HealthPercent, info.MaxCapacity, info.DesignCapacity)
-											}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+											}).Style(s.FontSize(11.5), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 											ui.Text(func() string {
 												info := batInfoSig.Get()
 												return fmt.Sprintf("循环次数：%d 次 · 电池温度：%.1f°C", info.CycleCount, info.TemperatureC)
-											}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+											}).Style(s.FontSize(11.5), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 										})
-										ui.Column().Style(s.Gap(3), s.Align(s.End)).Children(func() {
+										ui.Column().Style(s.Gap(3), s.Align(s.End), s.NoShrink(true)).Children(func() {
 											ui.Text(func() string {
 												info := batInfoSig.Get()
 												return fmt.Sprintf("系统负载：%.1f W · 电池功率：%.1f W", info.SystemWatts, info.BatteryWatts)
-											}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+											}).Style(s.FontSize(11.5), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 											ui.Text(func() string {
 												info := batInfoSig.Get()
 												if info.AdapterWatts > 0 {
 													return fmt.Sprintf("适配器：%d W (%s)", info.AdapterWatts, info.AdapterName)
 												}
 												return "适配器：未连接"
-											}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+											}).Style(s.FontSize(11.5), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
 										})
 									})
 								})
@@ -6154,11 +6106,11 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Radius(10),
 									s.Padding(12, 14),
 									s.Gap(8),
-									s.When(noBattery, s.Opacity(0.55)),
+									s.When(noBattery, s.Opacity(settingsDisabledOpacity)),
 								).Children(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
-											ui.Text("特权控制助手（SMC）").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
+											ui.Text("特权控制助手（SMC）").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 											ui.Text(func() string {
 												if errMsg := batHelperErrSig.Get(); errMsg != "" {
 													return errMsg
@@ -6230,9 +6182,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											})
 										})
 									})
-									hairline()
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Column().Style(s.Gap(2)).Children(func() {
+									settingsHairline()
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("启用充电上限").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text("达到设定电量后暂停充电，改由外接电源直接供电").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
@@ -6242,7 +6194,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 										ui.Text("充电上限").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-										ui.Segmented(batLimitIdxSig, "80%", "85%", "90%", "95%", "100%").Label("充电上限").Disabled(noBattery).OnChange(func() {
+										ui.Segmented(batLimitIdxSig, "80%", "85%", "90%", "95%", "100%").Label("充电上限").Disabled(batLimitDisabled).OnChange(func() {
 											persistBatteryConfig()
 										})
 										ui.Button(func() string {
@@ -6250,13 +6202,13 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												return "恢复限充"
 											}
 											return "临时充满"
-										}).Disabled(noBattery).OnClick(func() {
+										}).Disabled(batLimitDisabled).OnClick(func() {
 											go a.toggleBatteryTopUp()
 										})
 									})
-									hairline()
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Column().Style(s.Gap(2)).Children(func() {
+									settingsHairline()
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("航行模式（Sailing）").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text(func() string {
 												lim := idxToLimit(batLimitIdxSig.Get())
@@ -6270,17 +6222,17 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 										ui.Text("航行差异值").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-										ui.Segmented(batSailingIdxSig, "3%", "5%", "10%").Label("航行差异值").Disabled(noBattery).OnChange(func() {
+										ui.Segmented(batSailingIdxSig, "3%", "5%", "10%").Label("航行差异值").Disabled(batSailingDisabled).OnChange(func() {
 											persistBatteryConfig()
 										})
 									})
-									hairline()
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-										ui.Column().Style(s.Gap(2)).Children(func() {
+									settingsHairline()
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("自动放电").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text("插电且当前电量高于上限时，自动切换电池供电放回上限").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
-										ui.Switch(batAutoDischargeSig, "").Label("自动放电").Disabled(noBattery).OnChange(func() {
+										ui.Switch(batAutoDischargeSig, "").Label("自动放电").Disabled(batAutoDischargeDisabled).OnChange(func() {
 											persistBatteryConfig()
 										})
 									})
@@ -6295,10 +6247,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Radius(10),
 									s.Padding(12, 14),
 									s.Gap(8),
-									s.When(noBattery, s.Opacity(0.55)),
+									s.When(noBattery, s.Opacity(settingsDisabledOpacity)),
 								).Children(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("电池校准（4 步自动循环）").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 											ui.Text(func() string {
 												minPct := idxToCalMin(batCalMinIdxSig.Get())
@@ -6349,95 +6301,60 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								})
 
 								ui.Show(func() bool { return batInfoSig.Get().Present }, func() {
-									captureField("电池图标与数字电量", func() {
-										ui.Button("前往菜单栏设置").OnClick(func() { tabSig.Set(11) })
+									settingsCardRaw(func() {
+										settingsRow("电池图标与数字电量", "", func() {
+											ui.Button("前往菜单栏设置").OnClick(func() { tabSig.Set(11) })
+										})
 									})
 								})
-							})
 						})
 					},
 
-					// Tab 7: General (Startup, Permissions & Updates)
+					// Tab 8: General (Startup, Permissions & Updates)
 					func() {
-						ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-								pageHeader("通用", "开机启动、系统权限状态、配置备份与软件更新")
-								// Startup card
-								ui.Row().Style(
-									s.Width(s.Fill),
-									s.Background(s.Palette.Surface),
-									s.BorderWidth(1),
-									s.BorderColor(s.Palette.Border),
-									s.Radius(10),
-									s.Padding(12, 14),
-									s.Align(s.Center),
-									s.Justify(s.SpaceBetween),
-								).Children(func() {
-									ui.Column().Style(s.Gap(2)).Children(func() {
-										ui.Text("开机自动启动").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-										ui.Text("登录 macOS 后自动在菜单栏运行 Tack").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-									})
+						settingsScrollPage(func() {
+							settingsPageHeader("通用", "开机启动、系统权限状态、配置备份与软件更新", nil)
+						}, func() {
+							// Startup & System Monitor card
+							settingsCardRaw(func() {
+								settingsRow("开机自动启动", "登录 macOS 后自动在菜单栏运行 Tack", func() {
 									ui.Switch(loginEnabledSig, "").Label("开机自动启动").OnChange(func() {
 										a.setLogin(loginEnabledSig.Peek())
 										loginEnabledSig.Set(a.loginNow())
 									})
 								})
-
-								ui.Row().Style(
-									s.Width(s.Fill), s.Background(s.Palette.Surface),
-									s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-									s.Radius(10), s.Padding(12, 14),
-									s.Align(s.Center), s.Justify(s.SpaceBetween),
-								).Children(func() {
-									ui.Column().Style(s.Gap(2)).Children(func() {
-										ui.Text("系统监控").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-										ui.Text("在浮窗顶部显示监控页，关闭后停止监控采样并清空缓存").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-									})
+								settingsHairline()
+								settingsRow("系统监控", "在浮窗顶部显示监控页，关闭后停止监控采样并清空缓存", func() {
 									ui.Switch(monitorEnabledSig, "").Label("系统监控").OnChange(func() {
 										a.setSystemMonitorEnabled(monitorEnabledSig.Peek())
 									})
 								})
+							})
 
-								// Screen clean & keyboard lock card
-								ui.Column().Style(
-									s.Width(s.Fill),
-									s.Background(s.Palette.Surface),
-									s.BorderWidth(1),
-									s.BorderColor(s.Palette.Border),
-									s.Radius(10),
-									s.Padding(10, 14),
-									s.Gap(6),
-								).Children(func() {
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-										ui.Text("屏幕清洁与锁定键盘").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-										ui.Text("长按 Esc 1.5 秒或 Control+Option+Esc 退出").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-									})
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1)).Children(func() {
-											ui.Text("屏幕清洁").Style(s.FontSize(12), s.FontWeight(s.Medium))
-											ui.Text("全屏黑幕并屏蔽键鼠").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-										})
-										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-											shortcutRecorderField(screenCleanShortcutSig)
-											ui.Button("开启").OnClick(func() {
-												go a.toggleScreenClean()
-											})
-										})
-									})
-									hairline()
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1)).Children(func() {
-											ui.Text("锁定键盘").Style(s.FontSize(12), s.FontWeight(s.Medium))
-											ui.Text("仅屏蔽键盘，鼠标可解锁").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-										})
-										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-											shortcutRecorderField(keyboardLockShortcutSig)
-											ui.Button("锁定").OnClick(func() {
-												go a.toggleKeyboardLock()
-											})
+							// Screen clean & keyboard lock card
+							settingsCardRaw(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+									ui.Text("屏幕清洁与锁定键盘").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+									ui.Text("长按 Esc 1.5 秒或 Control+Option+Esc 退出").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+								})
+								settingsRow("屏幕清洁", "全屏黑幕并屏蔽键鼠", func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+										shortcutRecorderField(screenCleanShortcutSig).Style(s.Width(180))
+										ui.Button("开启").OnClick(func() {
+											go a.toggleScreenClean()
 										})
 									})
 								})
+								settingsHairline()
+								settingsRow("锁定键盘", "仅屏蔽键盘，鼠标可解锁", func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+										shortcutRecorderField(keyboardLockShortcutSig).Style(s.Width(180))
+										ui.Button("锁定").OnClick(func() {
+											go a.toggleKeyboardLock()
+										})
+									})
+								})
+							})
 
 								// System permissions card
 								ui.Column().Style(
@@ -6463,9 +6380,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 
 									permRow := func(title, desc string, okFn func() bool, openFn func()) {
-										hairline()
+										settingsHairline()
 										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10), s.Padding(6, 0)).Children(func() {
-											ui.Column().Style(s.Gap(1), s.Grow(1)).Children(func() {
+											ui.Column().Style(s.Gap(1), s.Width(0), s.Grow(1)).Children(func() {
 												ui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 												ui.Text(desc).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 											})
@@ -6479,7 +6396,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													s.FontSize(11.5),
 													s.FontWeight(s.Semibold),
 													s.TextColor(s.Palette.TextMuted),
-													s.When(okFn, s.TextColor(s.Palette.Accent)),
+													s.When(okFn, s.TextColor(s.Palette.Success)),
 												)
 												ui.Show(func() bool { return !okFn() }, func() {
 													ui.Button("前往开启").OnClick(openFn)
@@ -6519,7 +6436,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Justify(s.SpaceBetween),
 									s.Gap(12),
 								).Children(func() {
-									ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+									ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 										ui.Text("配置备份与恢复").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 										ui.Text("导出或导入 Tack 全部配置，包含截图与贴图设置，不含图片文件").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 									})
@@ -6632,14 +6549,14 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									s.Gap(8),
 								).Children(func() {
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
-										ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("软件更新").Style(s.FontSize(13), s.FontWeight(s.Semibold))
 											ui.Text("启动时及后台定期自动检查新版本（当前版本：v"+appVersion+"）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
 										ui.Switch(autoCheckUpdateSig, "").Label("启动时自动检查更新")
 									})
 
-									hairline()
+									settingsHairline()
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 										ui.Text(func() string {
@@ -6684,10 +6601,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										ui.ScrollView().Style(
 											s.Width(s.Fill),
 											s.MaxHeight(68),
-											s.Background(s.Palette.Background),
-											s.BorderWidth(1),
-											s.BorderColor(s.Palette.Border),
-											s.Radius(6),
+											s.Background(settingsFlatRowBg),
+											s.Radius(8),
 											s.Padding(8, 10),
 										).Children(func() {
 											ui.Text(func() string {
@@ -6699,13 +6614,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 									})
 								})
-							})
 						})
 					},
 					// Keep existing tab indices stable for menu and update shortcuts.
 					func() {
 						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Gap(10)).Children(func() {
-							pageHeader("窗口布局", "拖动窗口选择布局，或通过系统动作分屏、居中、恢复和跨屏移动")
+							settingsPageHeader("窗口布局", "拖动窗口选择布局，或通过系统动作分屏、居中、恢复和跨屏移动", nil)
 							layout.view(persistConfig, hairline, getSymbolBadge, getAppIcon, runningSig, func() {
 								if a.gestureSvc != nil {
 									runningSig.Set(a.gestureSvc.RunningApps())
@@ -6723,7 +6637,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 					},
 					func() {
 						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Gap(10)).Children(func() {
-							pageHeader("截图与贴图", "设置截图快捷键、贴图外观和拖放架的显示方式")
+							settingsPageHeader("截图与贴图", "设置截图快捷键、贴图外观和拖放架的显示方式", nil)
 							capturePage.view(win, captureSection, screenRecTrustedSig, func() {
 								if a.gestureSvc != nil {
 									_ = a.gestureSvc.OpenScreenRecordingSettings()
@@ -6737,7 +6651,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 					},
 					func() {
 						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Gap(10)).Children(func() {
-							pageHeader("菜单栏", "选择常驻指标、排列方式和浮窗操作")
+							settingsPageHeader("菜单栏", "选择常驻指标、排列方式和浮窗操作", nil)
 							menuPage.view(monitorEnabledSig)
 						})
 					},

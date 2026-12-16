@@ -136,8 +136,8 @@ func (p *menuBarSettings) previewItem(key string, w, h float32, sortable bool) {
 	if sortable {
 		box.Drag(key).Tooltip(name+" · 拖动排序").OnDrop(func(source string, _ ui.Point) { p.move(source, key) }).
 			OnDragOver(func(source string, active bool) { over.Set(active && source != key) }).
-			Style(s.Cursor(s.CursorPointer), s.Hover(s.Background(s.RGBA(56, 189, 248, 0.22))),
-				s.When(over.Get, s.Background(s.RGBA(56, 189, 248, 0.48))))
+			Style(s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.Accent.Alpha(0.22))),
+				s.When(over.Get, s.Background(s.Palette.Accent.Alpha(0.48))))
 	}
 	box.Children(func() {
 		ui.Image(func() ui.ImageSource {

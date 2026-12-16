@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -63,12 +64,8 @@ func (l *windowLayoutSettings) snapshot() gesture.LayoutConfig {
 
 func (l *windowLayoutSettings) view(save, divider func(), badge func(string, string) *ui.Bitmap,
 	icon func(string) *ui.Bitmap, running *ui.Signal[[]gesturemod.AppInfo], refresh func(), navigate func(int)) {
-	card := func(content func()) {
-		ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Background(s.Palette.Surface),
-			s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(10), s.Padding(12, 14), s.Gap(10)).Children(content)
-	}
 	title := func(text string) {
-		ui.Text(text).Style(s.FontSize(13), s.FontWeight(s.Semibold))
+		ui.Text(text).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 	}
 	hint := func(text string) {
 		ui.Text(text).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
@@ -90,14 +87,14 @@ func (l *windowLayoutSettings) view(save, divider func(), badge func(string, str
 			if bmp := badge(symbol, color); bmp != nil {
 				ui.Image(bmp).Style(s.Width(23), s.Height(23), s.NoShrink(true))
 			}
-			ui.Text(label).Style(s.Grow(1), s.FontSize(13), s.FontWeight(s.Semibold))
+			ui.Text(label).Style(s.Grow(1), s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.MaxLines(1))
 			ui.Switch(value, "").Label(label).OnChange(save)
 		})
 	}
 
 	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(0, 0, 12, 0)).Children(func() {
-			card(func() {
+			settingsCardRaw(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(14)).Children(func() {
 					ui.Column().Style(s.Width(222), s.NoShrink(true)).Children(func() {
 						toggle(demoIsland, l.island, "rectangle.split.3x1.fill", "#6366F1", "顶部布局栏")
@@ -118,8 +115,7 @@ func (l *windowLayoutSettings) view(save, divider func(), badge func(string, str
 					layoutDemoView(hovered)
 				})
 			})
-			card(func() {
-				title("绑定窗口动作")
+			settingsCard("绑定窗口动作", func() {
 				hint("在以下页面选择「系统动作」，即可绑定布局、恢复或移到上一个 / 下一个显示器。")
 				ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
 					ui.Button("右键手势").OnClick(func() { navigate(2) })
@@ -127,7 +123,7 @@ func (l *windowLayoutSettings) view(save, divider func(), badge func(string, str
 					ui.Button("键盘 · 长按组合键").OnClick(func() { navigate(1) })
 				})
 			})
-			card(func() {
+			settingsCardRaw(func() {
 				showApps := ui.NewSignal(false)
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 					ui.Column().Style(s.Width(0), s.Grow(1), s.Gap(3)).Children(func() {
@@ -181,10 +177,7 @@ func (l *windowLayoutSettings) appList(showApps *ui.Signal[bool], running *ui.Si
 				ui.Image(bmp).Style(s.Width(22), s.Height(22), s.NoShrink(true))
 			}
 			ui.Column().Style(s.Width(0), s.Grow(1)).Children(func() {
-				if app.Name != "" {
-					ui.Text(app.Name).Style(s.FontSize(13), s.MaxLines(1))
-				}
-				ui.Text(app.BundleID).Style(s.FontSize(11), s.MaxLines(1), s.TextColor(s.Palette.TextMuted))
+				ui.Text(layoutAppDisplayName(app)).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.MaxLines(1))
 			})
 			ui.Dynamic(func() {
 				if slices.ContainsFunc(l.excluded.Get(), match) {
@@ -201,4 +194,18 @@ func (l *windowLayoutSettings) appList(showApps *ui.Signal[bool], running *ui.Si
 			})
 		})
 	})
+}
+
+func layoutAppDisplayName(app gesture.ExcludedApp) string {
+	if name := strings.TrimSpace(app.Name); name != "" {
+		return name
+	}
+	id := strings.TrimSpace(app.BundleID)
+	if i := strings.LastIndexByte(id, '.'); i >= 0 && i+1 < len(id) {
+		return id[i+1:]
+	}
+	if id != "" {
+		return id
+	}
+	return "未知应用"
 }

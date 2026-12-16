@@ -98,9 +98,7 @@ func (p *menuBarSettings) visibleSelectedItems() []string {
 }
 
 func (p *menuBarSettings) picker() {
-	captureField("添加内容", func() {
-		ui.Text("再次点击已添加项即可移除，至少保留一项").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-	})
+	settingsRow("添加内容", "再次点击已添加项即可移除，至少保留一项", nil)
 	ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(7), s.Align(s.Center)).Children(func() {
 		for _, item := range menuItems {
 			renderBtn := func() {
@@ -111,7 +109,7 @@ func (p *menuBarSettings) picker() {
 						s.Cursor(s.CursorPointer),
 						s.BorderColor(s.Palette.BorderStrong), s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
 						s.Hover(s.Background(s.Palette.SurfaceHover)),
-						s.When(added, s.Background(s.RGBA(56, 189, 248, 0.12)), s.BorderColor(s.RGBA(56, 189, 248, 0.35)))).
+						s.When(added, s.Background(settingsAccentTint), s.BorderColor(settingsAccentBorder))).
 					OnClick(func() { p.edit(item.key, 0) }).Children(func() {
 					ui.Show(func() bool { return !added() }, func() {
 						ui.Text("＋").Style(s.FontSize(13))
@@ -133,7 +131,8 @@ func (p *menuBarSettings) picker() {
 
 func (p *menuBarSettings) editor(monitor *ui.Signal[bool]) {
 	p.previewView()
-	captureField("已选内容", func() {
+	settingsHairline()
+	settingsRow("已选内容", "", func() {
 		ui.Button("恢复默认").Label("恢复仅应用图标").OnClick(func() {
 			p.items.Set([]string{"icon"})
 			p.persist()
@@ -147,7 +146,7 @@ func (p *menuBarSettings) editor(monitor *ui.Signal[bool]) {
 				name := menuTitle(key)
 				ui.Row().Label("已选"+name).Drag(key).OnDrop(func(source string, _ ui.Point) {
 					p.move(source, key)
-				}).Style(s.NoShrink(true), s.Align(s.Center), s.Gap(1), s.Radius(8), s.Background(s.RGBA(56, 189, 248, 0.12)), s.Padding(4, 3)).Children(func() {
+				}).Style(s.NoShrink(true), s.Align(s.Center), s.Gap(1), s.Radius(8), s.Background(settingsAccentTint), s.Padding(4, 3)).Children(func() {
 					action := func(text, title string, delta int, disabled bool) {
 						ui.ButtonBase().Label(title+name).Tooltip(title+name).Disabled(func() bool { return disabled }).
 							Style(s.Width(19), s.Height(22), s.Radius(4), s.Align(s.Center), s.Justify(s.Center), s.Hover(s.Background(s.Palette.SurfaceHover)), s.Cursor(s.CursorPointer)).
@@ -178,50 +177,58 @@ func (p *menuBarSettings) editor(monitor *ui.Signal[bool]) {
 			})
 			ui.Show(monitor.Get, func() {
 				if slices.ContainsFunc(items, func(key string) bool { return liveItem(key) && key != "network" }) {
-					captureField("指标排列", func() {
+					settingsHairline()
+					settingsRow("指标排列", "", func() {
 						ui.Segmented(p.layout, "分栏", "紧凑堆叠").Label("数据排列方式").OnChange(p.persist)
 					})
 				}
-				captureField("刷新间隔", func() {
+				settingsHairline()
+				settingsRow("刷新间隔", "温度和风扇至少间隔 3 秒，磁盘至少间隔 30 秒。", func() {
 					ui.Segmented(p.interval, "1 秒", "2 秒", "5 秒").Label("菜单栏刷新间隔").OnChange(p.persist)
 				})
-				captureNote(func() string { return "温度和风扇至少间隔 3 秒，磁盘至少间隔 30 秒。" }, s.Palette.TextMuted)
 			})
 		}
 	})
 }
 
 func (p *menuBarSettings) view(monitor *ui.Signal[bool]) {
-	captureScroll(func() {
-		captureCard("显示", func() {
-			captureField("在菜单栏显示 Tack", func() {
-				ui.Switch(p.show, "").Label("在菜单栏显示 Tack").OnChange(p.persist)
+	settingsScrollPage(nil, func() {
+		settingsCard("显示", func() {
+			ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2)).Children(func() {
+				settingsRow("在菜单栏显示 Tack", "", func() {
+					ui.Switch(p.show, "").Label("在菜单栏显示 Tack").OnChange(p.persist)
+				})
+				ui.Show(func() bool { return !p.show.Get() }, func() {
+					captureNote(func() string { return "重新打开 Tack 可进入设置，也可以使用下方的面板快捷键。" }, s.Palette.TextMuted)
+				})
 			})
-			ui.Show(func() bool { return !p.show.Get() }, func() {
-				captureNote(func() string { return "重新打开 Tack 可进入设置，也可以使用下方的面板快捷键。" }, s.Palette.TextMuted)
+			ui.Show(p.show.Get, func() {
+				settingsHairline()
+				p.editor(monitor)
 			})
-			ui.Show(p.show.Get, func() { p.editor(monitor) })
 		})
-		captureCard("交互", func() {
-			captureField("左右键操作", func() {
-				ui.Segmented(p.clicks, "经典", "交换左右键", "双面板").Label("左右键操作").OnChange(p.persist)
-			})
-			captureNote(func() string {
-				switch p.clicks.Get() {
-				case 1:
-					return "左键打开快捷菜单，右键打开浮窗。"
-				case 2:
-					if !monitor.Get() {
-						return "左键打开控制中心。系统监控已关闭，右键打开快捷菜单。"
+		settingsCard("交互", func() {
+			ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(2)).Children(func() {
+				settingsRow("左右键操作", "", func() {
+					ui.Segmented(p.clicks, "经典", "交换左右键", "双面板").Label("左右键操作").OnChange(p.persist)
+				})
+				captureNote(func() string {
+					switch p.clicks.Get() {
+					case 1:
+						return "左键打开快捷菜单，右键打开浮窗。"
+					case 2:
+						if !monitor.Get() {
+							return "左键打开控制中心。系统监控已关闭，右键打开快捷菜单。"
+						}
+						return "左键打开控制中心，右键打开系统监控。按住 ⌥ 点击打开快捷菜单。"
 					}
-					return "左键打开控制中心，右键打开系统监控。按住 ⌥ 点击打开快捷菜单。"
-				}
-				return "左键打开浮窗，右键打开快捷菜单。"
-			}, s.Palette.TextMuted)
-			captureRow(func() {
-				ui.Text("面板快捷键").Style(s.FontSize(12.5), s.Width(142))
+					return "左键打开浮窗，右键打开快捷菜单。"
+				}, s.Palette.TextMuted)
+			})
+			settingsHairline()
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12), s.NoShrink(true)).Children(func() {
+				ui.Text("面板快捷键").Style(s.Width(142), s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 				shortcutRecorderField(p.shortcut).Label("菜单栏面板快捷键")
-				ui.Button("清除").OnClick(func() { p.shortcut.Set("") })
 			})
 			ui.Watch(p.shortcut.Get, func(_, _ string) { p.persist() })
 		})
