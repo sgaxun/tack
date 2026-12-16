@@ -561,3 +561,42 @@ func TestMouseButtonsAndV2ToV3Migration(t *testing.T) {
 		t.Fatalf("v3 custom buttons unexpectedly altered: %+v", v3)
 	}
 }
+
+func TestMatchPointsSingleLegAngularFallback(t *testing.T) {
+	// Only cardinal [DirR] enabled (no [DirDR] rule).
+	onlyRight := []Rule{
+		{
+			ID:       "forward",
+			Name:     "前进",
+			Enabled:  true,
+			Pattern:  []Dir{DirR},
+			Action:   ActionShortcut,
+			Shortcut: "Super+]",
+		},
+	}
+
+	// Slightly skewed rightward stroke (~26 deg, quantized as DR) should fall back to [DirR].
+	skewedRight := strokeLine(Point{0, 0}, 100, 49, 8)
+	if r, pat, ok := MatchPoints(onlyRight, skewedRight); !ok || r.ID != "forward" || !PatternEqual(pat, []Dir{DirR}) {
+		t.Fatalf("skewedRight MatchPoints = (%+v, %v, %v), want forward [R]", r, pat, ok)
+	}
+
+	// Deliberate 45-deg diagonal stroke must NOT falsely match [DirR].
+	diag45 := strokeLine(Point{0, 0}, 100, 100, 8)
+	if r, _, ok := MatchPoints(onlyRight, diag45); ok {
+		t.Fatalf("diag45 falsely matched [R]: %+v", r)
+	}
+
+	// When an explicit [DirDR] rule exists, it takes precedence over [DirR] fallback.
+	withDiag := append(onlyRight, Rule{
+		ID:           "minimize",
+		Name:         "最小化",
+		Enabled:      true,
+		Pattern:      []Dir{DirDR},
+		Action:       ActionSystem,
+		SystemAction: SystemMinimizeWindow,
+	})
+	if r, pat, ok := MatchPoints(withDiag, skewedRight); !ok || r.ID != "minimize" || !PatternEqual(pat, []Dir{DirDR}) {
+		t.Fatalf("withDiag skewedRight MatchPoints = (%+v, %v, %v), want minimize [DR]", r, pat, ok)
+	}
+}

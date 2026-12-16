@@ -1239,6 +1239,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		initialSelectedMouse = cfg.MouseProfiles[0].Product
 	}
 	mouseSelectedKeySig := ui.NewSignal(initialSelectedMouse)
+	mouseDeleteConfirmOpenSig := ui.NewSignal(false)
+	mouseDeleteTargetSig := ui.NewSignal("")
 
 	type mouseListItem struct {
 		Product         string
@@ -2509,7 +2511,37 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 								})
 
-								// Master-Detail Surface (Full Height)
+								ui.AlertDialog(
+								mouseDeleteConfirmOpenSig,
+								func() string { return "删除「" + mouseDeleteTargetSig.Get() + "」的独立配置？" },
+								"将清除该鼠标的滚轮方向、速度倍率与按键映射，此操作无法撤销。",
+								ui.AlertButton{Label: "取消"},
+								ui.AlertButton{
+									Label:       "删除",
+									Destructive: true,
+									OnClick: func() {
+										target := mouseDeleteTargetSig.Peek()
+										if target == "" {
+											return
+										}
+										list := gesture.CloneMouseProfiles(mouseProfilesSig.Peek())
+										next := make([]gesture.MouseProfile, 0, len(list))
+										for _, p := range list {
+											if !strings.EqualFold(p.Product, target) {
+												next = append(next, p)
+											}
+										}
+										mouseProfilesSig.Set(next)
+										if strings.EqualFold(mouseSelectedKeySig.Peek(), target) {
+											mouseSelectedKeySig.Set("")
+										}
+										mouseDeleteTargetSig.Set("")
+										persistConfig()
+									},
+								},
+							)
+
+							// Master-Detail Surface (Full Height)
 								ui.Column().Style(
 									s.Width(s.Fill),
 									s.Height(0),
@@ -3965,6 +3997,36 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								})
 							})
 
+							ui.AlertDialog(
+								mouseDeleteConfirmOpenSig,
+								func() string { return "删除「" + mouseDeleteTargetSig.Get() + "」的独立配置？" },
+								"将清除该鼠标的滚轮方向、速度倍率与按键映射，此操作无法撤销。",
+								ui.AlertButton{Label: "取消"},
+								ui.AlertButton{
+									Label:       "删除",
+									Destructive: true,
+									OnClick: func() {
+										target := mouseDeleteTargetSig.Peek()
+										if target == "" {
+											return
+										}
+										list := gesture.CloneMouseProfiles(mouseProfilesSig.Peek())
+										next := make([]gesture.MouseProfile, 0, len(list))
+										for _, p := range list {
+											if !strings.EqualFold(p.Product, target) {
+												next = append(next, p)
+											}
+										}
+										mouseProfilesSig.Set(next)
+										if strings.EqualFold(mouseSelectedKeySig.Peek(), target) {
+											mouseSelectedKeySig.Set("")
+										}
+										mouseDeleteTargetSig.Set("")
+										persistConfig()
+									},
+								},
+							)
+
 							// Master-Detail Surface
 							ui.Column().Style(
 								s.Width(s.Fill),
@@ -4032,54 +4094,31 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														s.Align(s.Center),
 														s.Justify(s.SpaceBetween),
 														s.Gap(6),
+														s.Cursor(s.CursorPointer),
 														s.Hover(s.Background(s.Palette.SurfaceHover)),
 														s.When(func() bool { return strings.EqualFold(mouseSelectedKeySig.Get(), prod) },
 															s.Background(s.RGBA(56, 189, 248, 0.14)),
 														),
-													).Children(func() {
+													).OnClick(func() {
+														mouseSelectedKeySig.Set(prod)
+													}).ContextMenu(func(menu *ui.Menu) {
+														for _, item := range mouseMergedDevsMemo.Peek() {
+															if strings.EqualFold(item.Product, prod) && !item.Online && item.HasProfile {
+																menu.Item("删除独立配置…").Danger().OnClick(func() {
+																	mouseDeleteTargetSig.Set(prod)
+																	mouseDeleteConfirmOpenSig.Set(true)
+																})
+																break
+															}
+														}
+													}).Children(func() {
 														ui.Column().Style(
 															s.Width(0),
 															s.Grow(1),
 															s.Gap(2),
-															s.Cursor(s.CursorPointer),
-														).OnClick(func() {
-															mouseSelectedKeySig.Set(prod)
-														}).Children(func() {
+														).Children(func() {
 															ui.Text(prod).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.MaxLines(1))
 															ui.Text(statusSub).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
-														})
-														ui.Show(func() bool {
-															for _, item := range mouseMergedDevsMemo.Get() {
-																if strings.EqualFold(item.Product, prod) {
-																	return !item.Online && item.HasProfile
-																}
-															}
-															return false
-														}, func() {
-															ui.Box().Style(
-																s.Width(20),
-																s.Height(20),
-																s.Radius(6),
-																s.Align(s.Center),
-																s.Justify(s.Center),
-																s.Cursor(s.CursorPointer),
-																s.Hover(s.Background(s.Palette.SurfaceHover)),
-															).OnClick(func() {
-																list := gesture.CloneMouseProfiles(mouseProfilesSig.Peek())
-																next := make([]gesture.MouseProfile, 0, len(list))
-																for _, p := range list {
-																	if !strings.EqualFold(p.Product, prod) {
-																		next = append(next, p)
-																	}
-																}
-																mouseProfilesSig.Set(next)
-																if strings.EqualFold(mouseSelectedKeySig.Peek(), prod) {
-																	mouseSelectedKeySig.Set("")
-																}
-																persistConfig()
-															}).Children(func() {
-																ui.Text("×").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-															})
 														})
 													})
 												})

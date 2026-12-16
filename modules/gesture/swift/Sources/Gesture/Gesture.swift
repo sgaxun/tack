@@ -60,6 +60,22 @@ func applyMouseWheelPreferences(_ event: CGEvent, reverse: Bool, speed: Double) 
     event.setIntegerValueField(.scrollWheelEventFixedPtDeltaAxis1, value: newF1)
 }
 
+/// Converts a swallowed right-drag/up gesture event into `.mouseMoved` so WindowServer
+/// keeps the session cursor position synchronized without delivering right-button events.
+internal func convertGestureEventToMouseMoved(_ event: CGEvent) {
+    event.type = .mouseMoved
+    event.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+    event.setIntegerValueField(.mouseEventClickState, value: 0)
+}
+
+internal func resolveGestureWheelDelta(_ deltaY: Int64, isContinuous: Bool, reverseScroll: Bool) -> Int64 {
+    (!isContinuous && reverseScroll) ? -deltaY : deltaY
+}
+
+internal func shouldBypassRightGesture(flags: CGEventFlags) -> Bool {
+    flags.contains(.maskAlternate)
+}
+
 struct RecorderProtection {
     var shortcut = false
     var overPad = false
@@ -132,6 +148,7 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     private var isTracking = false
     private var isGestureActive = false
+    private var isCancelled = false
     private var wheelTriggered = false
     private var lastWheelTime: CFAbsoluteTime = 0
     private var activeBundleID = ""
@@ -144,6 +161,8 @@ final class MacGestureService: Service, @unchecked Sendable {
     private var replayBypassDown: Int = 0
     private var replayBypassUp: Int = 0
     private var idleWorkItem: DispatchWorkItem?
+    private var pendingOverlayPoints: [CGPoint] = []
+    private var overlayFlushScheduled = false
     private var swallowedOtherButtons = Set<Int64>()
     private var mouseTracker: MouseDeviceTracker?
     private var logiController: LogiHIDPPController?
@@ -851,6 +870,7 @@ final class MacGestureService: Service, @unchecked Sendable {
         onEvent = nil
         isTracking = false
         isGestureActive = false
+        isCancelled = false
         wheelTriggered = false
         lastWheelTime = 0
         activeBundleID = ""
@@ -863,6 +883,8 @@ final class MacGestureService: Service, @unchecked Sendable {
         replayBypassDown = 0
         replayBypassUp = 0
         idleWorkItem = nil
+        pendingOverlayPoints.removeAll(keepingCapacity: true)
+        overlayFlushScheduled = false
         swallowedOtherButtons.removeAll()
         switcherHoldModMask = []
         lock.unlock()
@@ -880,9 +902,11 @@ final class MacGestureService: Service, @unchecked Sendable {
             CFRunLoopStop(rl)
         }
 
-        Task { @MainActor [weak self] in
-            self?.overlay.hideImmediately()
-            self?.windowLayout.cancel()
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.overlay.hideImmediately()
+                self?.windowLayout.cancel()
+            }
         }
     }
 
@@ -1593,6 +1617,7 @@ final class MacGestureService: Service, @unchecked Sendable {
         let callback = onEvent
         let tracking = isTracking
         let active = isGestureActive
+        let cancelled = isCancelled
         let didWheel = wheelTriggered
         let origin = startPoint
         let prevEmitted = lastEmittedPoint
@@ -1794,7 +1819,7 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         switch type {
         case .rightMouseDown:
-            if !cfg.gesturesEnabled || switcher.containsCGPoint(loc) {
+            if !cfg.gesturesEnabled || shouldBypassRightGesture(flags: event.flags) || switcher.containsCGPoint(loc) {
                 return Unmanaged.passUnretained(event)
             }
             lock.lock()
@@ -1807,7 +1832,10 @@ final class MacGestureService: Service, @unchecked Sendable {
             idleWorkItem = nil
             isTracking = true
             isGestureActive = false
+            isCancelled = false
             wheelTriggered = false
+            pendingOverlayPoints.removeAll(keepingCapacity: true)
+            overlayFlushScheduled = false
             activeBundleID = frontBundleID
             startPoint = loc
             lastEmittedPoint = loc
@@ -1821,34 +1849,51 @@ final class MacGestureService: Service, @unchecked Sendable {
             guard tracking else {
                 return Unmanaged.passUnretained(event)
             }
-            if didWheel {
-                return nil
+            if didWheel || cancelled {
+                convertGestureEventToMouseMoved(event)
+                return Unmanaged.passUnretained(event)
             }
 
             if !active {
                 let dist = hypot(loc.x - origin.x, loc.y - origin.y)
                 if dist < cfg.threshold {
-                    return nil
+                    convertGestureEventToMouseMoved(event)
+                    return Unmanaged.passUnretained(event)
                 }
 
                 lock.lock()
                 isGestureActive = true
                 lastEmittedPoint = loc
                 lastIdleResetPoint = loc
+                pendingOverlayPoints.removeAll(keepingCapacity: true)
+                overlayFlushScheduled = false
                 lock.unlock()
 
                 scheduleIdleCancel(timeoutMs: cfg.idleCancelMs)
 
-                Task { @MainActor [weak self] in
-                    self?.overlay.begin(at: origin, config: cfg)
-                    self?.overlay.appendPoint(loc)
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.overlay.begin(at: origin, config: cfg)
+                        self?.overlay.appendPoints([loc])
+                    }
                 }
                 callback?(Event(kind: "start", x: Double(origin.x), y: Double(origin.y), bundleID: bundleID, extra: ""))
                 callback?(Event(kind: "move", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID, extra: ""))
-                return nil
+                convertGestureEventToMouseMoved(event)
+                return Unmanaged.passUnretained(event)
             } else {
-                Task { @MainActor [weak self] in
-                    self?.overlay.appendPoint(loc)
+                var shouldScheduleFlush = false
+                lock.lock()
+                pendingOverlayPoints.append(loc)
+                if !overlayFlushScheduled {
+                    overlayFlushScheduled = true
+                    shouldScheduleFlush = true
+                }
+                lock.unlock()
+                if shouldScheduleFlush {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.flushPendingOverlayPoints()
+                    }
                 }
                 if hypot(loc.x - prevIdlePoint.x, loc.y - prevIdlePoint.y) >= 4.0 {
                     lock.lock()
@@ -1862,7 +1907,8 @@ final class MacGestureService: Service, @unchecked Sendable {
                     lock.unlock()
                     callback?(Event(kind: "move", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID, extra: ""))
                 }
-                return nil
+                convertGestureEventToMouseMoved(event)
+                return Unmanaged.passUnretained(event)
             }
 
         case .rightMouseUp:
@@ -1880,30 +1926,47 @@ final class MacGestureService: Service, @unchecked Sendable {
             idleWorkItem = nil
             isTracking = false
             isGestureActive = false
+            isCancelled = false
             wheelTriggered = false
+            pendingOverlayPoints.removeAll(keepingCapacity: true)
+            overlayFlushScheduled = false
             lock.unlock()
             work?.cancel()
 
-            if didWheel {
-                return nil
+            if didWheel || cancelled {
+                convertGestureEventToMouseMoved(event)
+                return Unmanaged.passUnretained(event)
             }
             if active {
-                Task { @MainActor [weak self] in
-                    self?.overlay.finish()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.overlay.finish()
+                    }
                 }
                 callback?(Event(kind: "end", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID, extra: ""))
+                convertGestureEventToMouseMoved(event)
+                return Unmanaged.passUnretained(event)
             } else {
-                replayRightClick(downAt: origin, upAt: loc, flags: savedFlags, clickState: savedClickState)
+                replayRightClick(downAt: loc, upAt: loc, flags: savedFlags, clickState: savedClickState)
             }
             return nil
 
         case .scrollWheel:
+            if cancelled {
+                return nil
+            }
             var deltaY = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
             if deltaY == 0 {
                 deltaY = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
             }
             if deltaY == 0 {
                 return nil
+            }
+            let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            if !isContinuous {
+                let activeProduct = mouseTracker?.resolveActiveMouseProduct() ?? ""
+                let resolved = resolveMouseConfig(for: activeProduct, cfg: cfg)
+                deltaY = resolveGestureWheelDelta(deltaY, isContinuous: false, reverseScroll: resolved.reverseScroll)
             }
 
             let now = CFAbsoluteTimeGetCurrent()
@@ -1913,6 +1976,8 @@ final class MacGestureService: Service, @unchecked Sendable {
             idleWorkItem = nil
             wheelTriggered = true
             isGestureActive = false
+            pendingOverlayPoints.removeAll(keepingCapacity: true)
+            overlayFlushScheduled = false
             if now - lastWheelTime >= 0.14 {
                 lastWheelTime = now
                 shouldEmit = true
@@ -1921,8 +1986,10 @@ final class MacGestureService: Service, @unchecked Sendable {
             work?.cancel()
 
             if active {
-                Task { @MainActor [weak self] in
-                    self?.overlay.finish()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.overlay.finish()
+                    }
                 }
             }
             if shouldEmit {
@@ -1975,15 +2042,19 @@ final class MacGestureService: Service, @unchecked Sendable {
             lock.lock()
             let work = idleWorkItem
             idleWorkItem = nil
-            isTracking = false
             isGestureActive = false
+            isCancelled = true
             wheelTriggered = false
+            pendingOverlayPoints.removeAll(keepingCapacity: true)
+            overlayFlushScheduled = false
             lock.unlock()
             work?.cancel()
 
             if active {
-                Task { @MainActor [weak self] in
-                    self?.overlay.finish()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.overlay.finish()
+                    }
                 }
                 callback?(Event(kind: "cancel", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID, extra: ""))
             }
@@ -1991,6 +2062,18 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         default:
             return Unmanaged.passUnretained(event)
+        }
+    }
+
+    private func flushPendingOverlayPoints() {
+        lock.lock()
+        let pts = pendingOverlayPoints
+        pendingOverlayPoints.removeAll(keepingCapacity: true)
+        overlayFlushScheduled = false
+        lock.unlock()
+        guard !pts.isEmpty else { return }
+        MainActor.assumeIsolated {
+            self.overlay.appendPoints(pts)
         }
     }
 
@@ -2005,20 +2088,24 @@ final class MacGestureService: Service, @unchecked Sendable {
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let wasActive = self.isTracking && self.isGestureActive && !self.wheelTriggered
+            let wasActive = self.isTracking && self.isGestureActive && !self.wheelTriggered && !self.isCancelled
             let callback = self.onEvent
             let bundleID = self.activeBundleID
             let loc = self.lastEmittedPoint
             if wasActive {
-                self.isTracking = false
                 self.isGestureActive = false
+                self.isCancelled = true
                 self.idleWorkItem = nil
+                self.pendingOverlayPoints.removeAll(keepingCapacity: true)
+                self.overlayFlushScheduled = false
             }
             self.lock.unlock()
 
             if wasActive {
-                Task { @MainActor [weak self] in
-                    self?.overlay.finish()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.overlay.finish()
+                    }
                 }
                 callback?(Event(kind: "cancel", x: Double(loc.x), y: Double(loc.y), bundleID: bundleID, extra: ""))
             }
@@ -2221,15 +2308,22 @@ final class MacGestureService: Service, @unchecked Sendable {
 
 @MainActor
 private final class OverlayController {
-    private let panel: NSPanel
-    private let canvasView: OverlayCanvasView
+    private struct ScreenOverlay {
+        var frame: NSRect
+        let panel: NSPanel
+        let canvas: OverlayCanvasView
+    }
+
+    private var screenOverlays: [ScreenOverlay] = []
     private var generation: UInt64 = 0
-    private var activeScreenFrame: NSRect = .zero
 
     init() {
-        let initialFrame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        syncScreens()
+    }
+
+    private static func makeScreenOverlay(frame: NSRect) -> ScreenOverlay {
         let panel = NSPanel(
-            contentRect: initialFrame,
+            contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -2244,73 +2338,127 @@ private final class OverlayController {
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
 
-        let view = OverlayCanvasView(frame: NSRect(origin: .zero, size: initialFrame.size))
+        let view = OverlayCanvasView(frame: NSRect(origin: .zero, size: frame.size))
         view.autoresizingMask = [.width, .height]
         panel.contentView = view
 
-        self.panel = panel
-        self.canvasView = view
-        self.activeScreenFrame = initialFrame
+        return ScreenOverlay(frame: frame, panel: panel, canvas: view)
+    }
+
+    private func syncScreens() {
+        let screens = NSScreen.screens
+        let frames = screens.isEmpty
+            ? [NSRect(x: 0, y: 0, width: 1440, height: 900)]
+            : screens.map { $0.frame }
+
+        if screenOverlays.count == frames.count && zip(screenOverlays, frames).allSatisfy({ $0.frame == $1 }) {
+            return
+        }
+
+        if screenOverlays.count == frames.count {
+            for i in frames.indices {
+                let f = frames[i]
+                screenOverlays[i].frame = f
+                screenOverlays[i].panel.setFrame(f, display: false)
+                screenOverlays[i].canvas.frame = NSRect(origin: .zero, size: f.size)
+            }
+            return
+        }
+
+        for entry in screenOverlays {
+            entry.panel.orderOut(nil)
+        }
+        screenOverlays = frames.map { Self.makeScreenOverlay(frame: $0) }
     }
 
     func applyConfig(_ cfg: NativeConfig) {
-        canvasView.showTrail = cfg.showTrail
-        canvasView.showHUD = cfg.showHUD
-        canvasView.trailColor = Self.parseHexColor(cfg.trailColor) ?? .systemBlue
-        canvasView.trailWidth = max(1.0, CGFloat(cfg.trailWidth))
-        canvasView.needsDisplay = true
+        let color = Self.parseHexColor(cfg.trailColor) ?? .systemBlue
+        let width = max(1.0, CGFloat(cfg.trailWidth))
+        for entry in screenOverlays {
+            entry.canvas.showTrail = cfg.showTrail
+            entry.canvas.showHUD = cfg.showHUD
+            entry.canvas.trailColor = color
+            entry.canvas.trailWidth = width
+            entry.canvas.applyTrailStyle()
+            entry.canvas.needsDisplay = true
+        }
     }
 
     func begin(at cgPoint: CGPoint, config: NativeConfig) {
         generation &+= 1
-        applyConfig(config)
+        syncScreens()
 
         let cocoaPoint = Self.cocoaPoint(fromCG: cgPoint)
-        let screen = Self.screen(containing: cocoaPoint) ?? NSScreen.main ?? NSScreen.screens.first
-        let frame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        activeScreenFrame = frame
+        let hudScreen = Self.screen(containing: cocoaPoint) ?? NSScreen.main ?? NSScreen.screens.first
+        let hudFrame = hudScreen?.frame ?? screenOverlays.first?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let color = Self.parseHexColor(config.trailColor) ?? .systemBlue
+        let width = max(1.0, CGFloat(config.trailWidth))
 
-        panel.setFrame(frame, display: false)
-        canvasView.frame = NSRect(origin: .zero, size: frame.size)
-        canvasView.reset()
-        canvasView.appendPoint(Self.localPoint(cocoaPoint, in: frame))
+        for entry in screenOverlays {
+            entry.canvas.showTrail = config.showTrail
+            entry.canvas.showHUD = config.showHUD && (entry.frame == hudFrame)
+            entry.canvas.trailColor = color
+            entry.canvas.trailWidth = width
+            entry.canvas.applyTrailStyle()
+            entry.canvas.reset()
+            entry.canvas.appendPoints([Self.localPoint(cocoaPoint, in: entry.frame)])
 
-        panel.alphaValue = 1.0
-        panel.orderFrontRegardless()
+            entry.panel.alphaValue = 1.0
+            entry.panel.orderFrontRegardless()
+        }
     }
 
     func appendPoint(_ cgPoint: CGPoint) {
-        let cocoaPoint = Self.cocoaPoint(fromCG: cgPoint)
-        let local = Self.localPoint(cocoaPoint, in: activeScreenFrame)
-        canvasView.appendPoint(local)
+        appendPoints([cgPoint])
+    }
+
+    func appendPoints(_ cgPoints: [CGPoint]) {
+        guard !cgPoints.isEmpty else { return }
+        let cocoaPoints = cgPoints.map { Self.cocoaPoint(fromCG: $0) }
+        for entry in screenOverlays {
+            let localPoints = cocoaPoints.map { Self.localPoint($0, in: entry.frame) }
+            entry.canvas.appendPoints(localPoints)
+        }
     }
 
     func updateHUD(label: String, detail: String, matched: Bool) {
-        canvasView.hudLabel = label
-        canvasView.hudDetail = detail
-        canvasView.hudMatched = matched
-        canvasView.needsDisplay = true
+        for entry in screenOverlays where entry.canvas.showHUD {
+            entry.canvas.hudLabel = label
+            entry.canvas.hudDetail = detail
+            entry.canvas.hudMatched = matched
+            entry.canvas.needsDisplay = true
+        }
     }
 
     func flashHUD(label: String, detail: String, matched: Bool, nearCocoaPoint cocoaPoint: NSPoint, config: NativeConfig) {
         generation &+= 1
         let currentGen = generation
-        applyConfig(config)
+        syncScreens()
 
-        let screen = Self.screen(containing: cocoaPoint) ?? NSScreen.main ?? NSScreen.screens.first
-        let frame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        activeScreenFrame = frame
+        let hudScreen = Self.screen(containing: cocoaPoint) ?? NSScreen.main ?? NSScreen.screens.first
+        let hudFrame = hudScreen?.frame ?? screenOverlays.first?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let color = Self.parseHexColor(config.trailColor) ?? .systemBlue
+        let width = max(1.0, CGFloat(config.trailWidth))
 
-        panel.setFrame(frame, display: false)
-        canvasView.frame = NSRect(origin: .zero, size: frame.size)
-        canvasView.reset()
-        canvasView.hudLabel = label
-        canvasView.hudDetail = detail
-        canvasView.hudMatched = matched
-        canvasView.needsDisplay = true
-
-        panel.alphaValue = 1.0
-        panel.orderFrontRegardless()
+        for entry in screenOverlays {
+            let isTarget = (entry.frame == hudFrame)
+            entry.canvas.showTrail = config.showTrail
+            entry.canvas.showHUD = config.showHUD && isTarget
+            entry.canvas.trailColor = color
+            entry.canvas.trailWidth = width
+            entry.canvas.applyTrailStyle()
+            entry.canvas.reset()
+            if isTarget {
+                entry.canvas.hudLabel = label
+                entry.canvas.hudDetail = detail
+                entry.canvas.hudMatched = matched
+                entry.canvas.needsDisplay = true
+                entry.panel.alphaValue = 1.0
+                entry.panel.orderFrontRegardless()
+            } else {
+                entry.panel.orderOut(nil)
+            }
+        }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, self.generation == currentGen else { return }
@@ -2320,24 +2468,33 @@ private final class OverlayController {
 
     func finish() {
         let currentGen = generation
+        let panels = screenOverlays.map { $0.panel }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.12
-            panel.animator().alphaValue = 0.0
+            for panel in panels {
+                panel.animator().alphaValue = 0.0
+            }
         }, completionHandler: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.generation == currentGen else { return }
-                self.panel.orderOut(nil)
-                self.panel.alphaValue = 1.0
-                self.canvasView.reset()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == currentGen else { return }
+                    for entry in self.screenOverlays {
+                        entry.panel.orderOut(nil)
+                        entry.panel.alphaValue = 1.0
+                        entry.canvas.reset()
+                    }
+                }
             }
         })
     }
 
     func hideImmediately() {
         generation &+= 1
-        panel.orderOut(nil)
-        panel.alphaValue = 1.0
-        canvasView.reset()
+        for entry in screenOverlays {
+            entry.panel.orderOut(nil)
+            entry.panel.alphaValue = 1.0
+            entry.canvas.reset()
+        }
     }
 
     private static func cocoaPoint(fromCG cgPoint: CGPoint) -> NSPoint {
@@ -2391,69 +2548,126 @@ private final class OverlayCanvasView: NSView {
     var hudMatched: Bool = false
 
     private var points: [NSPoint] = []
+    private let startDotLayer = CAShapeLayer()
+    private let trailLayer = CAShapeLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        let root = layer ?? CALayer()
+        layer = root
+
+        startDotLayer.fillColor = trailColor.withAlphaComponent(0.95).cgColor
+        trailLayer.fillColor = nil
+        trailLayer.lineCap = .round
+        trailLayer.lineJoin = .round
+
+        root.addSublayer(trailLayer)
+        root.addSublayer(startDotLayer)
+        applyTrailStyle()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        startDotLayer.frame = bounds
+        trailLayer.frame = bounds
+        startDotLayer.contentsScale = scale
+        trailLayer.contentsScale = scale
+        CATransaction.commit()
+    }
+
+    func applyTrailStyle() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        startDotLayer.fillColor = trailColor.withAlphaComponent(0.95).cgColor
+        startDotLayer.isHidden = !showTrail
+        trailLayer.strokeColor = trailColor.withAlphaComponent(0.9).cgColor
+        trailLayer.lineWidth = trailWidth
+        trailLayer.isHidden = !showTrail
+        CATransaction.commit()
+    }
 
     func reset() {
         points.removeAll(keepingCapacity: true)
         hudLabel = ""
         hudDetail = ""
         hudMatched = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        startDotLayer.path = nil
+        trailLayer.path = nil
+        CATransaction.commit()
         needsDisplay = true
     }
 
     func appendPoint(_ point: NSPoint) {
-        if let last = points.last, hypot(point.x - last.x, point.y - last.y) < 1.5 {
-            return
-        }
-        points.append(point)
-        needsDisplay = true
+        appendPoints([point])
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-
-        if showTrail, !points.isEmpty {
-            drawTrail()
+    func appendPoints(_ newPoints: [NSPoint]) {
+        var appended = false
+        for point in newPoints {
+            if let last = points.last, hypot(point.x - last.x, point.y - last.y) < 1.5 {
+                continue
+            }
+            points.append(point)
+            appended = true
         }
-        if showHUD, (!hudLabel.isEmpty || !hudDetail.isEmpty) {
-            drawHUD()
-        }
+        guard appended else { return }
+        updateTrailLayers()
     }
 
-    private func drawTrail() {
+    private func updateTrailLayers() {
+        guard !points.isEmpty else { return }
         let dotRadius = max(trailWidth * 1.6, 4.5)
         let start = points[0]
-        let dotRect = NSRect(
+        let dotRect = CGRect(
             x: start.x - dotRadius,
             y: start.y - dotRadius,
             width: dotRadius * 2,
             height: dotRadius * 2
         )
-        trailColor.withAlphaComponent(0.95).setFill()
-        NSBezierPath(ovalIn: dotRect).fill()
+        let dotPath = CGPath(ellipseIn: dotRect, transform: nil)
 
-        guard points.count > 1 else { return }
-
-        let path = NSBezierPath()
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
-        path.lineWidth = trailWidth
-        path.move(to: points[0])
-
-        if points.count == 2 {
-            path.line(to: points[1])
-        } else {
-            for i in 1..<(points.count - 1) {
-                let mid = NSPoint(
-                    x: (points[i].x + points[i + 1].x) * 0.5,
-                    y: (points[i].y + points[i + 1].y) * 0.5
-                )
-                path.curve(to: mid, controlPoint1: points[i], controlPoint2: points[i])
+        var strokePath: CGPath?
+        if points.count > 1 {
+            let path = CGMutablePath()
+            path.move(to: points[0])
+            if points.count == 2 {
+                path.addLine(to: points[1])
+            } else {
+                for i in 1..<(points.count - 1) {
+                    let mid = CGPoint(
+                        x: (points[i].x + points[i + 1].x) * 0.5,
+                        y: (points[i].y + points[i + 1].y) * 0.5
+                    )
+                    path.addQuadCurve(to: mid, control: points[i])
+                }
+                path.addLine(to: points[points.count - 1])
             }
-            path.line(to: points[points.count - 1])
+            strokePath = path
         }
 
-        trailColor.withAlphaComponent(0.9).setStroke()
-        path.stroke()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        startDotLayer.path = dotPath
+        trailLayer.path = strokePath
+        CATransaction.commit()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+
+        if showHUD, (!hudLabel.isEmpty || !hudDetail.isEmpty) {
+            drawHUD()
+        }
     }
 
     private func drawHUD() {

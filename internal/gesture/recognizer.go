@@ -21,8 +21,9 @@ const (
 	minTotalLenPt    = 12.0
 	minSegmentAbsPt  = 16.0
 	minSegmentRatio  = 0.16
-	maxPatternDirs   = 4
-	maxAngleDiffDeg  = 36.0 // strictly < 45 deg so adjacent 8-dir templates never collide
+	maxPatternDirs           = 4
+	maxAngleDiffDeg          = 36.0 // strictly < 45 deg so adjacent 8-dir templates never collide
+	maxSingleLegAngleDiffDeg = 32.0 // allows slightly skewed cardinal strokes without matching 45-deg diagonals
 )
 
 // Recognize converts a raw pointer stroke into a sequence of up to 4 quantized
@@ -47,8 +48,10 @@ func MatchPoints(rules []Rule, points []Point) (Rule, []Dir, bool) {
 	if r, ok := Match(rules, pattern); ok {
 		return r, pattern, true
 	}
-	if len(legs) < 2 {
-		return Rule{}, pattern, false
+
+	maxDiff := maxAngleDiffDeg
+	if len(legs) == 1 {
+		maxDiff = maxSingleLegAngleDiffDeg
 	}
 
 	var (
@@ -64,7 +67,7 @@ func MatchPoints(rules []Rule, points []Point) (Rule, []Dir, bool) {
 		ok := true
 		for i, targetDir := range r.Pattern {
 			diff := angleDiffDeg(legs[i].angle, dirAngleDeg(targetDir))
-			if diff > maxAngleDiffDeg {
+			if diff > maxDiff {
 				ok = false
 				break
 			}
