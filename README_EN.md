@@ -2,7 +2,7 @@
 
 [中文](README.md) | **English**
 
-**A lightweight, all-in-one macOS menu bar utility** — combining a **Control Center popover, multi-display & brightness management, battery charge limit & calibration, Bluetooth device battery & proximity auto-unlock, input method pinning, global mouse & wheel gestures, external mouse button & scroll customization, app & window switcher, and Screen Clean / Keyboard Lock** in a single pin icon.
+**A lightweight, all-in-one macOS menu bar utility** — combining a **Control Center popover, multi-display & brightness management, battery charge limit & calibration, Bluetooth device battery & proximity auto-unlock, input method pinning & per-app switching, global mouse & wheel gestures, external mouse button & scroll customization, app & window switcher, and Screen Clean / Keyboard Lock** in a single pin icon.
 
 Built with Go and Swift ([MyGo](https://mygo.run) `v1.0.0-beta.9`) — zero cgo, zero WebView, zero Electron (optionally switching the menu bar pin to a compact inside-pill battery indicator).
 
@@ -75,7 +75,7 @@ Monitor device batteries, view connection HUDs, and bind nearby BLE devices for 
 ## Features
 
 ### 1. Control Center-Style Menu Bar Popover
-- **Left-click frosted-glass popover**: Displays **display brightness/volume & visual toggles** (Dark Mode, Night Shift, True Tone, Auto-Brightness, Keyboard Backlight), **Bluetooth device batteries & one-click connect**, **battery status & Top-Up**, **Bluetooth Auto-Unlock**, **Input Method Lock** (click `▾` to switch sources), **Right-Click Gestures**, **Keep Awake** (with duration & mode presets), and **Screen Clean & Keyboard Lock**, plus Settings, Check for Updates, and Quit.
+- **Left-click frosted-glass popover**: Displays **display brightness/volume & visual toggles** (Dark Mode, Night Shift, True Tone, Auto-Brightness, Keyboard Backlight), **Bluetooth device batteries & one-click connect**, **battery status & Top-Up**, **Bluetooth Auto-Unlock**, **Input Method** (shows current mode & active source; click to toggle on/off using the last active mode, or click `▾` to switch modes and active source), **Right-Click Gestures**, **Keep Awake** (with duration & mode presets), and **Screen Clean & Keyboard Lock**, plus Settings, Check for Updates, and Quit.
 - **Right-click classic menu**: Keeps the full native menu as a quick fallback.
 
 ### 2. Display Management & Visual Controls
@@ -96,9 +96,13 @@ Monitor device batteries, view connection HUDs, and bind nearby BLE devices for 
 - **CoreBluetooth proximity lock/unlock (multi-beacon & Wi-Fi safe zones)**: Bind multiple nearby devices (e.g., iPhone + Apple Watch) with selectable lock policies (**Any Present Leaves** with stationary-device unlock guard, **Primary Device Only**, or **All Devices Away**), and define safe Wi-Fi SSIDs where auto-lock on departure is paused.
 - **Active + Passive modes & fast unlock**: Polls `readRSSI()` with passive fallback, configurable RSSI thresholds/timeouts, optional media pause/screensaver/display-off on lock, and 20-char batched `CGEvent` Keychain unlock.
 
-### 5. Input Method Pinning
-- **Zero-intrusion pinning**: Calls Carbon TIS APIs directly via `purego` (`TISCreateInputSourceList`, `TISGetInputSourceProperty`, `TISSelectInputSource`) without modifying `com.apple.HIToolbox` or system preferences.
-- **Smart backoff & auto-refresh**: Applies exponential backoff (starting at 300 ms up to 4.8 s) for apps that aggressively reclaim their own input source, automatically detects newly installed input sources, and includes a dedicated settings tab.
+### 5. Input Method Pinning & Per-App Switching
+- **Three mutually exclusive modes**: Choose between **Off**, **Global Lock**, and **Per-App Rules** (backward compatible with legacy `locked` configs).
+  - **Global Lock**: Continuously enforces the target input source with settle bursts and exponential backoff (300 ms up to 4.8 s) for apps that aggressively reclaim their own source, suppressing transient HUD flicker during snap-back.
+  - **Per-App Rules**: Switches only when the frontmost app changes, using a 3-tier priority: **fixed app rule → auto-remembered last input source** (optional toggle for unconfigured apps, enabled by default) **→ shared default input source** (or **Don't Switch** to keep the current source without clearing the saved default). Manual switching within the same app is never pulled back.
+- **Control Center & tray menu**: The main tile displays the current mode and active input source (click to toggle on/off using the last active mode). The dropdown and tray menu let you switch between the 3 modes and change the active source; in **Per-App Rules** mode, switching from the menu or Control Center changes only the current source and updates memory for unconfigured apps without overwriting the shared default.
+- **Input-switch HUD**: A borderless, non-activating frosted-glass `NSPanel` overlay that never steals focus and respects macOS Reduce Motion. Displays the native macOS input source icon with a concise short name (cursor-side) or the icon with its full name (bottom-center pill)—never a misleading generic CN/EN badge, since TIS does not expose internal Shift CN/EN state. Supports configurable trigger (**App Switch Only** / **Every Change**), position (**Near Cursor** / **Bottom of Screen**), and an instant **Preview** button.
+- **Zero-intrusion & auto-refresh**: Calls Carbon TIS APIs directly via `purego` (`TISCreateInputSourceList`, `TISGetInputSourceProperty`, `TISSelectInputSource`) without modifying `com.apple.HIToolbox` or system preferences, and automatically detects newly installed input sources.
 
 ### 6. Global Right-Click & Wheel Gestures
 - **8-direction trails + wheel combos**: Supports 1–4 segment 8-direction gestures (`↑ ↓ ← → ↖ ↗ ↙ ↘`) and right-button + scroll wheel (`⇅↑` / `⇅↓`). Normal right-click context menus remain untouched below the drag threshold.
@@ -169,7 +173,7 @@ Tack requests system permissions on demand—if you don't use a feature, you don
 
 | Permission | Purpose | Requirement |
 | --- | --- | --- |
-| **Accessibility** | Global gesture recognition, mouse button mapping, scroll customization, window switcher control, Screen Clean / Keyboard Lock, and typing the login password on BLE unlock. **Not required if you only use Input Method pinning.** | Required for gestures, mouse, window switcher, clean/lock, or BLE unlock |
+| **Accessibility** | Global gesture recognition, mouse button mapping, scroll customization, window switcher control, Screen Clean / Keyboard Lock, and typing the login password on BLE unlock. **Not required if you only use Input Method features.** | Required for gestures, mouse, window switcher, clean/lock, or BLE unlock |
 | **Bluetooth** | Scanning nearby BLE devices and monitoring device batteries and RSSI for proximity auto-unlock. | Required only for Bluetooth Unlock or battery monitor |
 | **Input Monitoring** | Listening to and diverting the Logitech **Mode Shift** button via HID++ 2.0. | Required only for Logitech Mode Shift mapping |
 | **Screen Recording** | Screenshots, scrolling capture, on-screen QR codes and live window previews. | Required for screen capture. Clipboard images work without it. |
@@ -211,7 +215,9 @@ Runtime environment variables: `TACK_CONFIG` overrides the config file path; `TA
 
 ```text
 main.go                         Entry point, menu bar state, TIS polling, battery loop, updater & event dispatch
+app_input.go                    Input method mode dispatch, per-app rules/memory & TIS enforcement
 settings.go                     MyGo native Settings window (Input, Gestures, Mouse, Switcher, Bluetooth, Displays, Battery, General)
+settings_input.go               Input method settings view (mode, default, app rules & HUD)
 internal/tis/                   purego bindings for Carbon TIS APIs
 internal/gesture/               8-direction gesture recognizer, rule matching & config types
 internal/ble/                   BLE auto-lock/unlock config & threshold normalization
