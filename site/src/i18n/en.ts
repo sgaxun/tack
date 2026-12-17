@@ -5,7 +5,7 @@ export const enCopy: SiteCopy = {
   meta: {
     title: 'Tack — One pin. Everything Mac.',
     description:
-      'Open-source, free, pure-native macOS menu bar utility. Control Center, System Monitor, window switcher & layout, global mouse gestures, capture with OCR, battery care, and BLE unlock in 5.5 MB.',
+      'Open-source, free, pure-native macOS menu bar utility. Control Center, System Monitor, window switcher & layout, global mouse gestures, capture with OCR, battery care, and BLE unlock in 8.2 MB.',
   },
   nav: {
     features: 'Features',
@@ -44,8 +44,8 @@ export const enCopy: SiteCopy = {
       title: 'Every toggle, one click away.',
       body: [
         { text: 'Left-click the pin for a frosted popover with ' },
-        { text: 'multi-display DDC brightness, Bluetooth batteries, input pinning, and Keep Awake', strong: true },
-        { text: '—with customizable card order.' },
+        { text: 'multi-display DDC brightness, Bluetooth batteries, 3-mode input switching, and Keep Awake', strong: true },
+        { text: '—with global lock, per-app auto-memory, and customizable card order.' },
       ],
       tone: 'blue',
     },
@@ -149,7 +149,8 @@ export const enCopy: SiteCopy = {
       },
     ],
     chips: [
-      'Zero-Intrusion Carbon TIS Lock',
+      'Per-App Input Auto-Memory',
+      'Input Switch HUD',
       'Logitech HID++ 2.0',
       'Per-Keyboard HoldCombo',
       'Drag Shelf',
@@ -194,7 +195,7 @@ export const enCopy: SiteCopy = {
     items: [
       {
         q: 'Which permissions does Tack ask for, and are they required?',
-        a: 'Permissions are strictly on demand. Input Method Pinning needs zero permissions. Accessibility is only requested for gestures, mouse/keyboard tuning, window controls, and typing Keychain passwords on unlock. Screen Recording is only for region/scroll capture and window thumbnails (clipboard pins need none). Input Monitoring is only for Logitech HID++ 2.0, and the SMAppService daemon is only for battery discharge & calibration.',
+        a: 'Permissions are strictly on demand. Input Method Switching & HUD need zero permissions. Accessibility is only requested for gestures, mouse/keyboard tuning, window controls, and typing Keychain passwords on unlock. Screen Recording is only for region/scroll capture and window thumbnails (clipboard pins need none). Input Monitoring is only for Logitech HID++ 2.0, and the SMAppService daemon is only for battery discharge & calibration.',
       },
       {
         q: 'What macOS versions and Macs are supported?',
@@ -205,12 +206,12 @@ export const enCopy: SiteCopy = {
         a: 'Native PowerUI charge limits (80%–100%) require macOS 26.4+ / 27+ on Mac notebooks. On desktop Macs (Mac mini, Mac Studio, iMac), Tack automatically hides battery sections.',
       },
       {
-        q: 'Does Input Method Pinning modify system plists?',
-        a: 'No. Tack uses purego to call Carbon TIS APIs directly in memory without touching com.apple.HIToolbox. Quitting or removing Tack leaves your system completely untouched.',
+        q: 'Does Input Method Switching modify system plists?',
+        a: 'No. Tack uses purego to call Carbon TIS APIs directly in memory (supporting Off, Global Lock, and Per-App Rules with auto-memory and a native icon + short-name HUD) without touching com.apple.HIToolbox. Quitting or removing Tack leaves your system completely untouched.',
       },
       {
         q: 'What is on the Roadmap?',
-        a: 'Planned additions in ROADMAP.md include per-app mouse button rules, per-app input source memory, a lightweight input-switch HUD, and native clipboard history with one-click Pin & OCR.',
+        a: 'Planned additions in ROADMAP.md include per-app mouse button rules and native clipboard history with one-click Pin & OCR.',
       },
     ],
   },
