@@ -1,0 +1,631 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Navbar from './Navbar.astro';
+import BeforeAfter from './BeforeAfter.astro';
+import MediaShot from './MediaShot.astro';
+import { alternateLocalePath, getCopy, type Locale } from '../i18n';
+
+export interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const copy = getCopy(locale);
+const altHref = alternateLocalePath(locale);
+const releaseUrl = 'https://github.com/sgaxun/tack/releases/latest';
+const readmeUrl =
+  locale === 'en'
+    ? 'https://github.com/sgaxun/tack/blob/main/README_EN.md'
+    : 'https://github.com/sgaxun/tack/blob/main/README.md';
+---
+
+<BaseLayout locale={locale} title={copy.meta.title} description={copy.meta.description}>
+  <Navbar locale={locale} />
+
+  <main>
+    <!-- 1. Hero (#000000) -->
+    <header id="top" class="hero">
+      <div class="wrap hero-in">
+        <p class="eyebrow">{copy.hero.eyebrow}</p>
+        <h1 class="hero-h1">{copy.hero.title}</h1>
+        <p class="lede">
+          {copy.hero.lede.map((seg) => (seg.strong ? <strong>{seg.text}</strong> : seg.text))}
+        </p>
+
+        <div class="cta-row">
+          <a href={releaseUrl} data-release-download class="btn-apple">
+            {copy.hero.primaryCta}
+          </a>
+          <a
+            href="https://github.com/sgaxun/tack"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn-ghost"
+          >
+            {copy.hero.ghostCta}
+          </a>
+        </div>
+
+        <p class="hero-meta tabular">
+          <span data-release-meta>v0.14.0 · 5.5 MB</span>
+          <span> · {copy.hero.metaSuffix}</span>
+        </p>
+
+        <BeforeAfter
+          locale={locale}
+          beforeLabel={copy.hero.beforeLabel}
+          afterLabel={copy.hero.afterLabel}
+          replayLabel={copy.hero.replayLabel}
+        />
+      </div>
+    </header>
+
+    <!-- 2. Features: Borderless Alternating Editorial Rows (#000000) -->
+    <section id="features" class="band">
+      <div class="wrap">
+        <div class="sec-head reveal">
+          <h2 class="sec-h2">{copy.featuresHeader.title}</h2>
+          <p class="sec-sub">
+            {copy.featuresHeader.sub.map((seg) => (seg.strong ? <strong>{seg.text}</strong> : seg.text))}
+          </p>
+        </div>
+
+        <div class="rows">
+          {copy.featureRows.map((row, idx) => {
+            const flip = idx % 2 === 1;
+            return (
+              <div class={`row ${flip ? 'flip' : ''} reveal`}>
+                <div class="row-media">
+                  <MediaShot
+                    name={row.slot}
+                    alt={row.title}
+                    aspect="16/10"
+                    animatedHint={row.animatedHint}
+                    tone={row.tone}
+                  />
+                </div>
+                <div class="row-copy">
+                  <p class="kicker">{row.kicker}</p>
+                  <h3 class="row-h3">{row.title}</h3>
+                  <p class="row-p">
+                    {row.body.map((seg) => (seg.strong ? <strong>{seg.text}</strong> : seg.text))}
+                  </p>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Two-Column Gallery (#0b0b0d) -->
+    <section class="band alt">
+      <div class="wrap">
+        <div class="sec-head reveal">
+          <h2 class="sec-h2">{copy.gallery.title}</h2>
+          <p class="sec-sub">{copy.gallery.sub}</p>
+        </div>
+
+        <div class="gallery-grid reveal">
+          {copy.gallery.items.map((item) => (
+            <figure class="gal-item">
+              <MediaShot name={item.slot} alt={item.caption} aspect="16/10" tone={item.tone} />
+              <figcaption>{item.caption}</figcaption>
+            </figure>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Native Reliability: 3 Tiles + Quiet Chips (#000000) -->
+    <section id="more" class="band">
+      <div class="wrap">
+        <div class="sec-head reveal">
+          <h2 class="sec-h2">{copy.more.title}</h2>
+          <p class="sec-sub">
+            {copy.more.sub.map((seg) => (seg.strong ? <strong>{seg.text}</strong> : seg.text))}
+          </p>
+        </div>
+
+        <div class="grid3 reveal">
+          {copy.more.tiles.map((tile) => (
+            <div class="tile">
+              <div class="tile-ico" aria-hidden="true">
+                {tile.icon === 'bolt' && (
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" />
+                  </svg>
+                )}
+                {tile.icon === 'shield' && (
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 3l8 3.5v5.5c0 4.5-3.4 8.3-8 9.5-4.6-1.2-8-5-8-9.5V6.5Z" />
+                    <path d="M9 12l2 2 4-4" />
+                  </svg>
+                )}
+                {tile.icon === 'check' && (
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M9 12l2 2 4-4" />
+                  </svg>
+                )}
+              </div>
+              <h3>{tile.title}</h3>
+              <p>{tile.desc}</p>
+            </div>
+          ))}
+        </div>
+
+        <div class="chips reveal">
+          {copy.more.chips.map((chip) => (
+            <span class="chip">{chip}</span>
+          ))}
+        </div>
+
+        <p class="more-note reveal">{copy.more.note}</p>
+      </div>
+    </section>
+
+    <!-- 5. Install (#0b0b0d) -->
+    <section id="install" class="band alt">
+      <div class="wrap-narrow">
+        <div class="sec-head reveal">
+          <h2 class="sec-h2">{copy.install.title}</h2>
+          <p class="sec-sub">{copy.install.sub}</p>
+        </div>
+
+        <div class="install-steps reveal">
+          {copy.install.steps.map((st) => (
+            <div class="step-card">
+              <span class="step-num tabular">{st.num}</span>
+              <h3>{st.title}</h3>
+              <p>{st.desc}</p>
+            </div>
+          ))}
+        </div>
+
+        <div class="install-cta reveal">
+          <a href={releaseUrl} data-release-download class="btn-apple">
+            {copy.hero.primaryCta}
+          </a>
+        </div>
+
+        <div class="code-wrap reveal">
+          <div class="code-head">
+            <span>{copy.install.sourceLabel}</span>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy-btn
+              data-copy={copy.install.copyBtn}
+              data-copied={copy.install.copiedBtn}
+            >
+              {copy.install.copyBtn}
+            </button>
+          </div>
+          <pre class="code-block mono" data-copy-target>{copy.install.sourceCmd}</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. FAQ (#000000) -->
+    <section id="faq" class="band">
+      <div class="wrap-narrow">
+        <div class="sec-head reveal">
+          <h2 class="sec-h2">{copy.faq.title}</h2>
+        </div>
+
+        <div class="faq-list reveal">
+          {copy.faq.items.map((item) => (
+            <details class="faq-item">
+              <summary>{item.q}</summary>
+              <p>{item.a}</p>
+            </details>
+          ))}
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 7. Footer (#0b0b0d) -->
+  <footer class="foot">
+    <div class="wrap foot-in">
+      <p class="foot-left">{copy.footer.left}</p>
+      <div class="foot-links">
+        <a href="https://github.com/sgaxun/tack" target="_blank" rel="noopener noreferrer">{copy.footer.links.github}</a>
+        <a href={releaseUrl} target="_blank" rel="noopener noreferrer">{copy.footer.links.releases}</a>
+        <a href="https://github.com/sgaxun/tack/blob/main/ROADMAP.md" target="_blank" rel="noopener noreferrer">{copy.footer.links.roadmap}</a>
+        <a href={readmeUrl} target="_blank" rel="noopener noreferrer">{copy.footer.links.readme}</a>
+        <a href={altHref}>{copy.nav.altLangLabel}</a>
+      </div>
+    </div>
+  </footer>
+</BaseLayout>
+
+<script is:inline>
+  (() => {
+    document.querySelectorAll('[data-copy-btn]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const wrap = btn.closest('.code-wrap');
+        const target = wrap ? wrap.querySelector('[data-copy-target]') : null;
+        if (!target) return;
+        try {
+          await navigator.clipboard.writeText(target.textContent || '');
+          const orig = btn.getAttribute('data-copy') || 'Copy';
+          btn.textContent = btn.getAttribute('data-copied') || 'Copied';
+          setTimeout(() => {
+            btn.textContent = orig;
+          }, 1600);
+        } catch {
+          // Ignore clipboard permissions error in headless contexts
+        }
+      });
+    });
+  })();
+</script>
+
+<style>
+  /* Hero */
+  .hero {
+    background: var(--bg);
+    padding: 84px 0 96px;
+    text-align: center;
+    overflow: hidden;
+  }
+
+  .hero-in {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .cta-row {
+    margin-top: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 14px;
+  }
+
+  .hero-meta {
+    margin: 18px 0 0;
+    font-size: 13px;
+    color: var(--dim);
+  }
+
+  /* Section Headers */
+  .sec-head {
+    text-align: center;
+    margin-bottom: 64px;
+  }
+
+  /* Alternating Borderless Feature Rows */
+  .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 110px;
+  }
+
+  .row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: clamp(28px, 4vw, 56px);
+    align-items: center;
+  }
+
+  .row.flip {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  }
+
+  .row-media,
+  .row-copy,
+  .gal-item {
+    min-width: 0;
+  }
+
+  .row.flip .row-media {
+    order: 2;
+  }
+
+  .row.flip .row-copy {
+    order: 1;
+  }
+
+  /* Two-Column Gallery */
+  .gallery-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 24px;
+  }
+
+  .gal-item {
+    margin: 0;
+  }
+
+  .gal-item figcaption {
+    margin-top: 14px;
+    text-align: center;
+    font-size: 14px;
+    color: var(--dim);
+  }
+
+  /* Native Reliability 3-Col Tiles + Quiet Chips */
+  .grid3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 20px;
+  }
+
+  .tile {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-tile);
+    padding: 28px 26px;
+  }
+
+  .tile-ico {
+    width: 40px;
+    height: 40px;
+    border-radius: 11px;
+    background: rgba(41, 151, 255, 0.14);
+    color: var(--accent-2);
+    display: grid;
+    place-items: center;
+    margin-bottom: 18px;
+  }
+
+  .tile h3 {
+    margin: 0 0 8px;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--text);
+  }
+
+  .tile p {
+    margin: 0;
+    font-size: 15px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+
+  .chips {
+    margin-top: 32px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+  }
+
+  .chip {
+    padding: 8px 15px;
+    border-radius: var(--radius-pill);
+    background: var(--card);
+    border: 1px solid var(--line);
+    font-size: 13.5px;
+    color: var(--muted);
+  }
+
+  .more-note {
+    margin: 22px 0 0;
+    text-align: center;
+    font-size: 13.5px;
+    color: var(--dim);
+  }
+
+  /* Install */
+  .install-steps {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+  }
+
+  .step-card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-tile);
+    padding: 24px 22px;
+  }
+
+  .step-num {
+    display: inline-grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--card-2);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    margin-bottom: 14px;
+  }
+
+  .step-card h3 {
+    margin: 0 0 6px;
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .step-card p {
+    margin: 0;
+    font-size: 14.5px;
+    line-height: 1.5;
+    color: var(--muted);
+  }
+
+  .install-cta {
+    margin-top: 32px;
+    text-align: center;
+  }
+
+  .code-wrap {
+    margin-top: 36px;
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    overflow: hidden;
+  }
+
+  .code-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+    font-size: 12.5px;
+    color: var(--dim);
+  }
+
+  .copy-btn {
+    border: 0;
+    background: var(--card-2);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 11px;
+    border-radius: 8px;
+    transition: background-color 0.15s ease;
+  }
+
+  .copy-btn:hover {
+    background: #28282d;
+  }
+
+  .code-block {
+    margin: 0;
+    padding: 16px;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--text);
+    overflow-x: auto;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+  }
+
+  .code-block::-webkit-scrollbar {
+    height: 6px;
+  }
+
+  .code-block::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .code-block::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.2);
+    border-radius: 99px;
+  }
+
+  /* FAQ */
+  .faq-list {
+    border-top: 1px solid var(--line);
+  }
+
+  .faq-item {
+    border-bottom: 1px solid var(--line);
+  }
+
+  .faq-item summary {
+    position: relative;
+    padding: 20px 36px 20px 0;
+    font-size: 17px;
+    font-weight: 500;
+    color: var(--text);
+    cursor: pointer;
+    list-style: none;
+  }
+
+  .faq-item summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .faq-item summary::after {
+    content: '+';
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    font-size: 22px;
+    font-weight: 300;
+    color: var(--muted);
+    transition: transform 0.25s var(--ease);
+  }
+
+  .faq-item[open] summary::after {
+    transform: translateY(-50%) rotate(45deg);
+  }
+
+  .faq-item p {
+    margin: 0 0 20px;
+    font-size: 15px;
+    line-height: 1.65;
+    color: var(--muted);
+  }
+
+  /* Footer */
+  .foot {
+    background: var(--bg-alt);
+    border-top: 1px solid var(--line);
+    padding: 36px 0;
+  }
+
+  .foot-in {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 16px;
+    font-size: 13px;
+  }
+
+  .foot-left {
+    margin: 0;
+    color: var(--dim);
+  }
+
+  .foot-links {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 20px;
+    color: var(--muted);
+  }
+
+  .foot-links a:hover {
+    color: var(--text);
+  }
+
+  /* Responsive */
+  @media (max-width: 900px) {
+    .row,
+    .row.flip {
+      grid-template-columns: 1fr;
+      gap: 26px;
+    }
+
+    .row.flip .row-media,
+    .row.flip .row-copy {
+      order: initial;
+    }
+
+    .rows {
+      gap: 72px;
+    }
+
+    .gallery-grid,
+    .grid3,
+    .install-steps {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .hero {
+      padding: 56px 0 68px;
+    }
+
+    .sec-head {
+      margin-bottom: 40px;
+    }
+  }
+</style>

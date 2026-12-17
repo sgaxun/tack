@@ -1,0 +1,916 @@
+---
+import { resolveMedia } from '../lib/media';
+import { withBase, type Locale } from '../i18n';
+
+export interface Props {
+  locale: Locale;
+  beforeLabel: string;
+  afterLabel: string;
+  replayLabel: string;
+}
+
+const { locale, beforeLabel, afterLabel, replayLabel } = Astro.props;
+const beforeMedia = resolveMedia('hero-before');
+const afterMedia = resolveMedia('hero-after');
+const ccMedia = resolveMedia('control-center');
+const iconSrc = withBase('icon.png');
+const zh = locale === 'zh';
+---
+
+<div class="stage-wrap" data-ba-root>
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <div class="mac-frame">
+    <div class="mac-screen" data-ba-screen style="--pos: 30%">
+      <!-- Base Layer: After (Clean Tack Desktop) -->
+      <div class="ba-layer ba-after">
+        {afterMedia ? (
+          afterMedia.kind === 'video' ? (
+            <video src={afterMedia.src} autoplay loop muted playsinline class="ba-media"></video>
+          ) : (
+            <img src={afterMedia.src} alt="Tack clean desktop" class="ba-media" />
+          )
+        ) : (
+          <div class="sim-desktop sim-after">
+            <div class="sim-wallpaper after-wall"></div>
+            <div class="sim-menubar">
+              <div class="sim-mb-left">
+                <span></span>
+                <strong>Finder</strong>
+                <span>File</span>
+                <span>Edit</span>
+                <span>View</span>
+              </div>
+              <div class="sim-mb-right">
+                <span class="sim-tack-pin">
+                  <img src={iconSrc} alt="Tack" width="13" height="13" />
+                </span>
+                <span>Wi-Fi</span>
+                <span class="tabular">17:55</span>
+              </div>
+            </div>
+
+            <div class="after-editorial">
+              <div class="after-ed-kicker">{zh ? '一处收齐' : 'All in one place'}</div>
+              <div class="after-ed-title">
+                {zh ? '1 枚图钉，替代一整排工具' : 'One pin. Zero clutter.'}
+              </div>
+            </div>
+
+            {ccMedia ? (
+              <img src={ccMedia.src} alt="Tack Control Center" class="sim-real-cc" />
+            ) : (
+              <div class="sim-popover-ghost">
+                <div class="sp-seg">
+                  <span class="sp-active">{zh ? '控制中心' : 'Control Center'}</span>
+                  <span>{zh ? '系统监控' : 'Monitor'}</span>
+                </div>
+                <div class="sp-card">
+                  <div class="sp-line w70"></div>
+                  <div class="sp-slider"><i></i></div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        <span class="corner-tag tag-after">{afterLabel}</span>
+      </div>
+
+      <!-- Top Clipped Layer: Before (Cluttered Menu Bar & Overlapping Popups) -->
+      <div class="ba-layer ba-before" data-ba-before>
+        {beforeMedia ? (
+          beforeMedia.kind === 'video' ? (
+            <video src={beforeMedia.src} autoplay loop muted playsinline class="ba-media"></video>
+          ) : (
+            <img src={beforeMedia.src} alt="Cluttered menu bar before Tack" class="ba-media" />
+          )
+        ) : (
+          <div class="sim-desktop sim-before">
+            <div class="sim-wallpaper before-wall"></div>
+
+            <!-- Overloaded Menu Bar -->
+            <div class="sim-menubar before-menubar">
+              <div class="sim-mb-left">
+                <span></span>
+                <strong>Finder</strong>
+                <span class="hide-sm">File</span>
+                <span class="hide-sm">Edit</span>
+              </div>
+              <div class="sim-mb-right before-mb-items tabular">
+                <span class="mb-chip warn">CPU 38%</span>
+                <span class="mb-chip">RAM 74%</span>
+                <span class="mb-chip">↓1.2M ↑180K</span>
+                <span class="mb-chip">80%</span>
+                <span class="mb-ico">☀</span>
+                <span class="mb-ico">BT</span>
+                <span class="mb-ico badge-dot">中</span>
+                <span class="mb-ico">✂</span>
+                <span class="mb-ico">⊞</span>
+                <span class="mb-ico">☕</span>
+                <span class="mb-ico badge-dot">🖱</span>
+                <span class="mb-ico">🔒</span>
+                <span>Wi-Fi</span>
+                <span>17:55</span>
+              </div>
+            </div>
+
+            <!-- Cluttered Overlapping Floating Utility Popups & Alerts -->
+            <div class="clutter-stage">
+              <!-- 1. Left-upper: Display Brightness Mini App -->
+              <div class="noise-win nw-disp">
+                <div class="nw-head">
+                  <span>{zh ? '显示器亮度工具' : 'Display Brightness'}</span>
+                  <span class="nw-badge red">1</span>
+                </div>
+                <div class="nw-slider-row">
+                  <span>Studio</span>
+                  <div class="nw-bar"><i style="width:76%"></i></div>
+                </div>
+                <div class="nw-slider-row">
+                  <span>Built-in</span>
+                  <div class="nw-bar"><i style="width:62%"></i></div>
+                </div>
+              </div>
+
+              <!-- 2. Left-lower: Mouse Driver Update Nag -->
+              <div class="noise-win nw-update">
+                <div class="nw-alert-dot">!</div>
+                <div class="nw-up-body">
+                  <div class="nw-up-title">
+                    {zh ? '「外接鼠标驱动」有可用更新' : 'Mouse Driver Update Available'}
+                  </div>
+                  <div class="nw-up-sub">
+                    {zh ? '后台驻留进程占用 420 MB · 需要重启生效' : 'Background helper 420 MB · Restart required'}
+                  </div>
+                  <div class="nw-up-btns">
+                    <span class="nw-btn">{zh ? '稍后提醒' : 'Later'}</span>
+                    <span class="nw-btn primary">{zh ? '立即更新' : 'Install'}</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 3. Center: Window Tiling Legacy Menu -->
+              <div class="noise-win nw-menu">
+                <div class="nw-menu-item active">
+                  <span>{zh ? '左半屏' : 'Left Half'}</span>
+                  <span class="mono">⌃⌥←</span>
+                </div>
+                <div class="nw-menu-item">
+                  <span>{zh ? '右半屏' : 'Right Half'}</span>
+                  <span class="mono">⌃⌥→</span>
+                </div>
+                <div class="nw-menu-item">
+                  <span>{zh ? '最大化' : 'Maximize'}</span>
+                  <span class="mono">⌃⌥↩</span>
+                </div>
+                <div class="nw-menu-item">
+                  <span>{zh ? '居中' : 'Center'}</span>
+                  <span class="mono">⌃⌥C</span>
+                </div>
+                <div class="nw-menu-sep"></div>
+                <div class="nw-menu-item muted">
+                  <span>{zh ? '偏好设置…' : 'Preferences…'}</span>
+                  <span>⌘,</span>
+                </div>
+              </div>
+
+              <!-- 4. Center-right: Separate System Stats Widget -->
+              <div class="noise-win nw-mon">
+                <div class="nw-head">
+                  <span>{zh ? '系统状态监视器' : 'System Monitor'}</span>
+                  <span class="nw-dim">v2.4</span>
+                </div>
+                <div class="nw-stats tabular">
+                  <div><span>CPU</span><strong>38%</strong></div>
+                  <div><span>RAM</span><strong>23.7G</strong></div>
+                  <div><span>FAN</span><strong>2500</strong></div>
+                </div>
+              </div>
+
+              <!-- 5. Bottom-right: Permission Re-auth Toast -->
+              <div class="noise-win nw-perm">
+                <span class="nw-warn-pill">{zh ? '权限失效' : 'Permission'}</span>
+                <span>
+                  {zh ? '「鼠标手势助手」需重新勾选辅助功能' : 'Gesture Helper needs Accessibility'}
+                </span>
+              </div>
+
+              <!-- 6. Top-right: Overlapping Battery & Input Popups -->
+              <div class="noise-win nw-bat">
+                <div class="nw-head">
+                  <span>{zh ? '电池限充助手' : 'Battery Limiter'}</span>
+                  <span class="nw-dim">80%</span>
+                </div>
+                <div class="nw-bat-row">
+                  <span>{zh ? '停止充电' : 'Paused'}</span>
+                  <span class="nw-pill-off">{zh ? '未连接助手' : 'No helper'}</span>
+                </div>
+              </div>
+
+              <div class="noise-win nw-capture">
+                <span>{zh ? '截图工具栏 · 按 F1' : 'Capture Tool · F1'}</span>
+                <span class="nw-dim">⌘⇧4</span>
+              </div>
+            </div>
+          </div>
+        )}
+        <span class="corner-tag tag-before">{beforeLabel}</span>
+      </div>
+
+      <!-- Divider Line & Handle -->
+      <div class="ba-divider" data-ba-divider>
+        <div class="ba-handle" aria-hidden="true">
+          <span>‹ ›</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="mac-stand" aria-hidden="true"></div>
+
+  <button type="button" class="replay-btn" data-ba-replay>
+    {replayLabel}
+  </button>
+</div>
+
+<script is:inline>
+  (() => {
+    document.querySelectorAll('[data-ba-root]').forEach((root) => {
+      const screen = root.querySelector('[data-ba-screen]');
+      const replayBtn = root.querySelector('[data-ba-replay]');
+      if (!screen) return;
+
+      let pos = 30;
+      let dragging = false;
+      let animId = 0;
+
+      const setPos = (next) => {
+        pos = Math.max(4, Math.min(96, next));
+        screen.style.setProperty('--pos', `${pos.toFixed(2)}%`);
+      };
+
+      const runAutoWipe = () => {
+        cancelAnimationFrame(animId);
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          setPos(30);
+          return;
+        }
+        const from = 84;
+        const to = 30;
+        const duration = 1400;
+        const start = performance.now();
+        setPos(from);
+
+        const step = (now) => {
+          const t = Math.min(1, (now - start) / duration);
+          const eased = 1 - Math.pow(1 - t, 3);
+          setPos(from + (to - from) * eased);
+          if (t < 1 && !dragging) {
+            animId = requestAnimationFrame(step);
+          }
+        };
+        animId = requestAnimationFrame(step);
+      };
+
+      const updateFromPointer = (clientX) => {
+        const rect = screen.getBoundingClientRect();
+        if (!rect.width) return;
+        const pct = ((clientX - rect.left) / rect.width) * 100;
+        setPos(pct);
+      };
+
+      screen.addEventListener('pointerdown', (e) => {
+        dragging = true;
+        cancelAnimationFrame(animId);
+        screen.setPointerCapture(e.pointerId);
+        updateFromPointer(e.clientX);
+      });
+
+      screen.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        updateFromPointer(e.clientX);
+      });
+
+      const stopDrag = () => {
+        dragging = false;
+      };
+      screen.addEventListener('pointerup', stopDrag);
+      screen.addEventListener('pointercancel', stopDrag);
+
+      if (replayBtn) {
+        replayBtn.addEventListener('click', runAutoWipe);
+      }
+
+      setTimeout(runAutoWipe, 550);
+    });
+  })();
+</script>
+
+<style>
+  .stage-wrap {
+    position: relative;
+    width: 100%;
+    max-width: 1040px;
+    margin: 56px auto 0;
+  }
+
+  .ambient-glow {
+    position: absolute;
+    inset: -80px -40px -20px;
+    background:
+      radial-gradient(circle at 30% 45%, rgba(41, 151, 255, 0.28), transparent 55%),
+      radial-gradient(circle at 72% 40%, rgba(91, 91, 240, 0.34), transparent 55%);
+    filter: blur(80px);
+    opacity: 0.58;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .mac-frame {
+    position: relative;
+    z-index: 1;
+    border-radius: 14px;
+    box-shadow:
+      0 0 0 10px #111113,
+      0 0 0 11px #2a2a2d,
+      0 40px 120px -20px rgba(41, 151, 255, 0.24),
+      0 30px 80px rgba(0, 0, 0, 0.85);
+    overflow: hidden;
+    background: #0b0b0e;
+  }
+
+  .mac-screen {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    overflow: hidden;
+    cursor: ew-resize;
+    user-select: none;
+    touch-action: pan-y;
+  }
+
+  .ba-layer {
+    position: absolute;
+    inset: 0;
+    isolation: isolate;
+  }
+
+  .ba-after {
+    z-index: 1;
+  }
+
+  .ba-before {
+    z-index: 2;
+    clip-path: inset(0 calc(100% - var(--pos, 30%)) 0 0);
+  }
+
+  .ba-media {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .ba-divider {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: var(--pos, 30%);
+    width: 2px;
+    background: rgba(255, 255, 255, 0.85);
+    transform: translateX(-1px);
+    pointer-events: none;
+    z-index: 10;
+  }
+
+  .ba-handle {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: rgba(20, 20, 24, 0.9);
+    border: 1.5px solid rgba(255, 255, 255, 0.85);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 600;
+    display: grid;
+    place-items: center;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  }
+
+  .corner-tag {
+    position: absolute;
+    bottom: 16px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 12px;
+    border-radius: 980px;
+    background: rgba(0, 0, 0, 0.65);
+    backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: var(--text);
+    z-index: 6;
+    pointer-events: none;
+  }
+
+  .tag-before { left: 16px; }
+  .tag-after { right: 16px; }
+
+  .mac-stand {
+    width: 26%;
+    height: 14px;
+    margin: 10px auto 0;
+    border-radius: 0 0 10px 10px;
+    background: linear-gradient(180deg, #2a2a2d 0%, #141416 100%);
+  }
+
+  .replay-btn {
+    margin: 18px auto 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px 16px;
+    border-radius: 980px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    transition: color 0.18s ease, background-color 0.18s ease;
+  }
+
+  .replay-btn:hover {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.11);
+  }
+
+  /* Desktop Scenes */
+  .sim-desktop {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .sim-wallpaper {
+    position: absolute;
+    inset: 0;
+  }
+
+  .after-wall {
+    background:
+      radial-gradient(ellipse at 25% 30%, rgba(41, 151, 255, 0.34), transparent 55%),
+      radial-gradient(ellipse at 78% 72%, rgba(91, 91, 240, 0.4), transparent 55%),
+      linear-gradient(135deg, #0b1021 0%, #121226 50%, #090b12 100%);
+  }
+
+  .before-wall {
+    background:
+      radial-gradient(ellipse at 40% 35%, rgba(80, 82, 95, 0.24), transparent 60%),
+      linear-gradient(135deg, #16161b 0%, #0e0e12 100%);
+  }
+
+  .sim-menubar {
+    position: relative;
+    z-index: 4;
+    height: 28px;
+    padding: 0 14px;
+    background: rgba(14, 14, 18, 0.88);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: rgba(245, 245, 247, 0.88);
+  }
+
+  .sim-mb-left,
+  .sim-mb-right {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+  }
+
+  .sim-mb-left span {
+    opacity: 0.72;
+  }
+
+  .sim-tack-pin {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(41, 151, 255, 0.28);
+  }
+
+  .sim-tack-pin img {
+    border-radius: 3px;
+  }
+
+  /* After Editorial Callout */
+  .after-editorial {
+    position: absolute;
+    left: 6%;
+    bottom: 16%;
+    max-width: 44%;
+    text-align: left;
+  }
+
+  .after-ed-kicker {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent-2);
+    margin-bottom: 6px;
+  }
+
+  .after-ed-title {
+    font-size: clamp(18px, 2.5vw, 28px);
+    font-weight: 700;
+    line-height: 1.2;
+    letter-spacing: -0.025em;
+    color: var(--text);
+  }
+
+  .sim-real-cc {
+    position: absolute;
+    top: 36px;
+    right: 48px;
+    height: 85%;
+    max-height: calc(100% - 48px);
+    width: auto;
+    max-width: 34%;
+    border-radius: 13px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 24px 54px rgba(0, 0, 0, 0.65);
+    object-fit: contain;
+  }
+
+  /* Before: Overloaded Menu Bar & Cluttered Popups */
+  .before-menubar {
+    background: rgba(24, 24, 28, 0.94);
+  }
+
+  .before-mb-items {
+    gap: 7px;
+    font-size: 10px;
+    overflow: hidden;
+  }
+
+  .mb-chip {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.09);
+    color: rgba(245, 245, 247, 0.88);
+    white-space: nowrap;
+  }
+
+  .mb-chip.warn {
+    background: rgba(245, 158, 11, 0.22);
+    color: #fbbf24;
+  }
+
+  .mb-ico {
+    position: relative;
+    padding: 1px 4px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.07);
+    font-size: 10px;
+    white-space: nowrap;
+  }
+
+  .mb-ico.badge-dot::after {
+    content: '';
+    position: absolute;
+    top: -1px;
+    right: -1px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #ef4444;
+  }
+
+  .clutter-stage {
+    position: relative;
+    width: 100%;
+    height: calc(100% - 28px);
+    text-align: left;
+  }
+
+  .noise-win {
+    position: absolute;
+    border-radius: 10px;
+    background: rgba(34, 34, 40, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.58);
+    padding: 10px 12px;
+    font-size: 11px;
+    color: var(--text);
+  }
+
+  .nw-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    font-weight: 600;
+    margin-bottom: 8px;
+  }
+
+  .nw-dim {
+    font-size: 10px;
+    font-weight: 400;
+    color: var(--dim);
+  }
+
+  .nw-badge.red {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #ef4444;
+    color: #fff;
+    font-size: 10px;
+    display: grid;
+    place-items: center;
+  }
+
+  /* 1. Left-upper display popup */
+  .nw-disp {
+    left: 4%;
+    top: 8%;
+    width: 22%;
+  }
+
+  .nw-slider-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 10px;
+    color: var(--muted);
+    margin-top: 6px;
+  }
+
+  .nw-bar {
+    flex: 1;
+    height: 5px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.12);
+    overflow: hidden;
+  }
+
+  .nw-bar i {
+    display: block;
+    height: 100%;
+    background: #d4d4d8;
+    border-radius: 99px;
+  }
+
+  /* 2. Left-lower update nag */
+  .nw-update {
+    left: 6%;
+    top: 38%;
+    width: 30%;
+    background: #2c2c32;
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+  }
+
+  .nw-alert-dot {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: rgba(245, 158, 11, 0.2);
+    color: #fbbf24;
+    font-weight: 700;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .nw-up-title {
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .nw-up-sub {
+    margin-top: 3px;
+    font-size: 10px;
+    color: var(--muted);
+  }
+
+  .nw-up-btns {
+    margin-top: 9px;
+    display: flex;
+    gap: 6px;
+  }
+
+  .nw-btn {
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.09);
+    font-size: 10px;
+    color: var(--muted);
+  }
+
+  .nw-btn.primary {
+    background: #f59e0b;
+    color: #111;
+    font-weight: 600;
+  }
+
+  /* 3. Center tiling dropdown */
+  .nw-menu {
+    left: 38%;
+    top: 14%;
+    width: 21%;
+    padding: 6px;
+    background: rgba(38, 38, 44, 0.96);
+  }
+
+  .nw-menu-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 8px;
+    border-radius: 6px;
+    font-size: 10.5px;
+  }
+
+  .nw-menu-item.active {
+    background: #3b82f6;
+    color: #fff;
+  }
+
+  .nw-menu-item.muted {
+    color: var(--muted);
+  }
+
+  .nw-menu-sep {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.1);
+    margin: 4px 6px;
+  }
+
+  /* 4. Center-right monitor widget */
+  .nw-mon {
+    left: 52%;
+    top: 46%;
+    width: 23%;
+    background: #1d1d22;
+  }
+
+  .nw-stats {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    text-align: center;
+  }
+
+  .nw-stats div {
+    background: rgba(255, 255, 255, 0.05);
+    border-radius: 6px;
+    padding: 6px 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .nw-stats span {
+    font-size: 9px;
+    color: var(--dim);
+  }
+
+  .nw-stats strong {
+    font-size: 11.5px;
+    color: #fbbf24;
+  }
+
+  /* 5. Bottom-right permission toast */
+  .nw-perm {
+    right: 6%;
+    bottom: 14%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 10.5px;
+    background: rgba(42, 24, 26, 0.94);
+    border-color: rgba(239, 68, 68, 0.35);
+  }
+
+  .nw-warn-pill {
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: #ef4444;
+    color: #fff;
+    font-size: 9.5px;
+    font-weight: 600;
+  }
+
+  /* 6. Top-right battery & capture popups */
+  .nw-bat {
+    right: 4%;
+    top: 6%;
+    width: 21%;
+  }
+
+  .nw-bat-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+
+  .nw-pill-off {
+    font-size: 9.5px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(239, 68, 68, 0.2);
+    color: #fca5a5;
+  }
+
+  .nw-capture {
+    right: 14%;
+    top: 26%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 10.5px;
+    background: #28282f;
+  }
+
+  .sim-popover-ghost {
+    position: absolute;
+    top: 38px;
+    right: 68px;
+    width: 240px;
+    padding: 10px;
+    border-radius: 14px;
+    background: rgba(24, 24, 30, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .sp-seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 2px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.06);
+    font-size: 10px;
+    text-align: center;
+    color: var(--muted);
+  }
+
+  .sp-seg .sp-active {
+    background: var(--accent);
+    color: #fff;
+    padding: 4px 0;
+    border-radius: 6px;
+  }
+
+  .sp-card {
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 9px;
+    padding: 9px;
+  }
+
+  .sp-line {
+    height: 7px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.2);
+  }
+
+  .sp-line.w70 { width: 70%; margin-bottom: 6px; }
+  .sp-slider { height: 6px; border-radius: 99px; background: rgba(255, 255, 255, 0.14); }
+  .sp-slider i { display: block; height: 100%; width: 72%; border-radius: 99px; background: #fff; }
+
+  @media (max-width: 768px) {
+    .stage-wrap {
+      margin-top: 36px;
+    }
+
+    .hide-sm,
+    .after-editorial,
+    .sim-real-cc,
+    .sim-popover-ghost {
+      display: none;
+    }
+
+    .clutter-stage {
+      transform: scale(0.76);
+      transform-origin: top left;
+      width: 131.5%;
+      height: 131.5%;
+    }
+  }
+</style>

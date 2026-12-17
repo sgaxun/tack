@@ -1,0 +1,234 @@
+---
+import { resolveMedia } from '../lib/media';
+
+export interface Props {
+  name: string;
+  alt: string;
+  aspect?: '16/10' | '16/9';
+  fit?: 'cover' | 'stage';
+  animatedHint?: boolean;
+  tone?: 'blue' | 'indigo' | 'teal' | 'violet';
+}
+
+const {
+  name,
+  alt,
+  aspect = '16/10',
+  fit = 'stage',
+  animatedHint = false,
+  tone = 'blue',
+} = Astro.props;
+
+const media = resolveMedia(name);
+const hintExt = animatedHint ? 'mp4 / gif' : 'jpg / png';
+---
+
+<div class={`shot tone-${tone} ${media ? `fit-${fit}` : ''}`} style={`aspect-ratio: ${aspect}`}>
+  {media ? (
+    <div class="shot-stage-inner">
+      {media.kind === 'video' ? (
+        <video
+          src={media.src}
+          autoplay
+          loop
+          muted
+          playsinline
+          class="shot-media"
+          aria-label={alt}
+        ></video>
+      ) : (
+        <img
+          src={media.src}
+          alt={alt}
+          loading="lazy"
+          decoding="async"
+          class="shot-media"
+        />
+      )}
+    </div>
+  ) : (
+    <div class="shot-placeholder" aria-label={alt}>
+      <div class="ph-ambient"></div>
+      <div class="ph-menubar">
+        <span class="ph-dot"></span>
+      </div>
+      <div class="ph-window">
+        <div class="ph-bar">
+          <i></i><i></i><i></i>
+        </div>
+        <div class="ph-body">
+          <span class="ph-line w60"></span>
+          <span class="ph-line w40"></span>
+        </div>
+      </div>
+      <span class="ph-path mono">public/media/{name}.{hintExt}</span>
+    </div>
+  )}
+</div>
+
+<style>
+  .shot {
+    position: relative;
+    width: 100%;
+    border-radius: var(--radius-shot);
+    overflow: hidden;
+    background: #0d0d10;
+    border: 1px solid var(--line);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  }
+
+  .shot.fit-stage {
+    background: #0c0c10;
+  }
+
+  .shot-stage-inner {
+    position: absolute;
+    inset: 0;
+  }
+
+  .shot.fit-stage .shot-stage-inner {
+    padding: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .shot.fit-stage.tone-blue {
+    background: radial-gradient(circle at 35% 35%, rgba(41, 151, 255, 0.16), transparent 65%), #0c0c10;
+  }
+
+  .shot.fit-stage.tone-indigo {
+    background: radial-gradient(circle at 65% 35%, rgba(91, 91, 240, 0.2), transparent 65%), #0c0c10;
+  }
+
+  .shot.fit-stage.tone-teal {
+    background: radial-gradient(circle at 40% 60%, rgba(100, 210, 255, 0.15), transparent 65%), #0c0c10;
+  }
+
+  .shot.fit-stage.tone-violet {
+    background: radial-gradient(circle at 60% 40%, rgba(124, 58, 237, 0.18), transparent 65%), #0c0c10;
+  }
+
+  .shot.fit-cover .shot-media {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .shot.fit-stage .shot-media {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    border-radius: 10px;
+    display: block;
+  }
+
+  .shot-placeholder {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: grid;
+    place-items: center;
+    background: #0c0c10;
+  }
+
+  .ph-ambient {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .tone-blue .ph-ambient {
+    background: radial-gradient(circle at 35% 35%, rgba(41, 151, 255, 0.2), transparent 60%);
+  }
+
+  .tone-indigo .ph-ambient {
+    background: radial-gradient(circle at 65% 35%, rgba(91, 91, 240, 0.24), transparent 60%);
+  }
+
+  .tone-teal .ph-ambient {
+    background: radial-gradient(circle at 40% 60%, rgba(100, 210, 255, 0.18), transparent 60%);
+  }
+
+  .tone-violet .ph-ambient {
+    background: radial-gradient(circle at 60% 40%, rgba(124, 58, 237, 0.22), transparent 60%);
+  }
+
+  .ph-menubar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 20px;
+    background: rgba(255, 255, 255, 0.03);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding-inline: 12px;
+  }
+
+  .ph-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    opacity: 0.75;
+  }
+
+  .ph-window {
+    width: 58%;
+    height: 52%;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    overflow: hidden;
+  }
+
+  .ph-bar {
+    height: 22px;
+    padding: 0 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .ph-bar i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.18);
+  }
+
+  .ph-body {
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .ph-line {
+    height: 8px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .ph-line.w60 { width: 60%; }
+  .ph-line.w40 { width: 40%; opacity: 0.6; }
+
+  .ph-path {
+    position: absolute;
+    left: 14px;
+    bottom: 12px;
+    font-size: 11px;
+    color: var(--dim);
+  }
+
+  @media (max-width: 640px) {
+    .shot.fit-stage .shot-stage-inner {
+      padding: 12px;
+    }
+  }
+</style>

@@ -19,3 +19,8 @@ modules/*/.build/
 *.certSigningRequest
 *.key
 notary-*.json
+
+# Official website (Astro)
+site/node_modules/
+site/dist/
+site/.astro/
