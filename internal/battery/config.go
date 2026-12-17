@@ -28,6 +28,25 @@ const (
 	ModeForceDischarge = "force_discharge"
 )
 
+// MagSafeLED mode values for Config.MagSafeLED.
+const (
+	MagSafeLEDSystem = "system"
+	MagSafeLEDAuto   = "auto"
+	MagSafeLEDGreen  = "green"
+	MagSafeLEDAmber  = "amber"
+	MagSafeLEDOff    = "off"
+)
+
+// AppleSMC ACLC raw byte codes for MagSafe LED state.
+const (
+	MagSafeCodeSystem    byte = 0x00
+	MagSafeCodeOff       byte = 0x01
+	MagSafeCodeGreen     byte = 0x03
+	MagSafeCodeAmber     byte = 0x04
+	MagSafeCodeBlinkSlow byte = 0x06
+	MagSafeCodeBlinkFast byte = 0x07
+)
+
 // Config holds user-configurable battery charge limiting and calibration settings.
 type Config struct {
 	Enabled          bool   `json:"enabled"`
@@ -38,6 +57,7 @@ type Config struct {
 	CalibrationMin   int    `json:"calibrationMin"`
 	LastCalibratedAt int64  `json:"lastCalibratedAt,omitempty"`
 	MenuBarStyle     string `json:"menuBarStyle,omitempty"`
+	MagSafeLED       string `json:"magSafeLED,omitempty"`
 }
 
 // DefaultConfig returns the recommended defaults (80% limit, 5% sailing, auto-discharge on).
@@ -50,6 +70,7 @@ func DefaultConfig() Config {
 		AutoDischarge:  true,
 		CalibrationMin: 15,
 		MenuBarStyle:   MenuBarIcon,
+		MagSafeLED:     MagSafeLEDSystem,
 	}
 }
 
@@ -86,6 +107,11 @@ func NormalizeConfig(cfg Config) Config {
 	case MenuBarIcon, MenuBarBatteryPercent, MenuBarIconPercent:
 	default:
 		cfg.MenuBarStyle = MenuBarIcon
+	}
+	switch cfg.MagSafeLED {
+	case MagSafeLEDSystem, MagSafeLEDAuto, MagSafeLEDGreen, MagSafeLEDAmber, MagSafeLEDOff:
+	default:
+		cfg.MagSafeLED = MagSafeLEDSystem
 	}
 	return cfg
 }
@@ -356,4 +382,35 @@ func ResolveTrayState(cfg Config, info LiveInfo, topUp bool, cal CalibrationStat
 		return "charging"
 	}
 	return "normal"
+}
+
+// ResolveMagSafeLEDCode returns the target AppleSMC ACLC byte for the given
+// battery config, live info, and resolved tray state ("charging", "paused",
+// "discharging", "normal").
+func ResolveMagSafeLEDCode(cfg Config, info LiveInfo, trayState string) byte {
+	cfg = NormalizeConfig(cfg)
+	if !info.PluggedIn() {
+		return MagSafeCodeSystem
+	}
+	switch cfg.MagSafeLED {
+	case MagSafeLEDOff:
+		return MagSafeCodeOff
+	case MagSafeLEDGreen:
+		return MagSafeCodeGreen
+	case MagSafeLEDAmber:
+		return MagSafeCodeAmber
+	case MagSafeLEDAuto:
+		switch trayState {
+		case "paused":
+			return MagSafeCodeGreen
+		case "charging":
+			return MagSafeCodeAmber
+		case "discharging":
+			return MagSafeCodeBlinkSlow
+		default:
+			return MagSafeCodeSystem
+		}
+	default:
+		return MagSafeCodeSystem
+	}
 }

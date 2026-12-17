@@ -190,15 +190,21 @@ type app struct {
 	settingsBluetoothSync func()
 	settingsBatterySync   func()
 
-	batteryInfo         battery.LiveInfo
-	batteryTopUp        bool
-	batteryCal          battery.CalibrationState
-	batteryHelperOK     bool
+	batteryInfo            battery.LiveInfo
+	batteryTopUp           bool
+	batteryCal             battery.CalibrationState
+	batteryHelperOK        bool
+	batteryHelperOutdated  bool
+	batteryHelperUpgrading bool
+	batterySailingOK       bool
+	batteryMagSafeOK       bool
 	batteryDaemonStatus string
 	batteryBackend      string
 	batteryApplyErr     string
 	batteryLastApplied  string
 	batteryLastPowerUI  string
+	batteryLastLEDSet   bool
+	batteryLastLED      byte
 	batteryCalKeepAwake    bool
 	batteryWakeCh          chan struct{}
 	batteryBurstSeq        uint64
@@ -290,34 +296,40 @@ func (a *app) save() {
 }
 
 type state struct {
-	cfg             config
-	sources         []tis.Source
-	current         string
-	err             string
-	batteryInfo     battery.LiveInfo
-	batteryTopUp    bool
-	batteryCal      battery.CalibrationState
-	batteryHelperOK bool
-	batteryDaemonStatus string
-	batteryBackend  string
-	batteryApplyErr string
+	cfg                   config
+	sources               []tis.Source
+	current               string
+	err                   string
+	batteryInfo           battery.LiveInfo
+	batteryTopUp          bool
+	batteryCal            battery.CalibrationState
+	batteryHelperOK       bool
+	batteryHelperOutdated bool
+	batterySailingOK      bool
+	batteryMagSafeOK      bool
+	batteryDaemonStatus   string
+	batteryBackend        string
+	batteryApplyErr       string
 }
 
 func (a *app) state() state {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return state{
-		cfg:             a.cfg,
-		sources:         a.sources,
-		current:         a.current,
-		err:             a.lastErr,
-		batteryInfo:     a.batteryInfo,
-		batteryTopUp:    a.batteryTopUp,
-		batteryCal:      a.batteryCal,
-		batteryHelperOK: a.batteryHelperOK,
-		batteryDaemonStatus: a.batteryDaemonStatus,
-		batteryBackend:  a.batteryBackend,
-		batteryApplyErr: a.batteryApplyErr,
+		cfg:                   a.cfg,
+		sources:               a.sources,
+		current:               a.current,
+		err:                   a.lastErr,
+		batteryInfo:           a.batteryInfo,
+		batteryTopUp:          a.batteryTopUp,
+		batteryCal:            a.batteryCal,
+		batteryHelperOK:       a.batteryHelperOK,
+		batteryHelperOutdated: a.batteryHelperOutdated,
+		batterySailingOK:      a.batterySailingOK,
+		batteryMagSafeOK:      a.batteryMagSafeOK,
+		batteryDaemonStatus:   a.batteryDaemonStatus,
+		batteryBackend:        a.batteryBackend,
+		batteryApplyErr:       a.batteryApplyErr,
 	}
 }
 
@@ -2068,7 +2080,10 @@ func (a *app) batteryTick() {
 	a.mu.Unlock()
 
 	daemonSt, pingErr := battery.PingDaemon()
-	helperOK := (pingErr == nil && daemonSt.OK)
+	outdated := (pingErr == nil && daemonSt.IsOutdated())
+	helperOK := (pingErr == nil && daemonSt.OK && !outdated)
+	sailingOK := helperOK && daemonSt.SailingSupported()
+	magSafeOK := helperOK && daemonSt.MagSafeLEDSupported
 	powerUIOK := svc != nil && svc.PowerUISupported()
 	backend := ""
 	if powerUIOK {
@@ -2095,6 +2110,8 @@ func (a *app) batteryTick() {
 	cal := a.batteryCal
 	lastApplied := a.batteryLastApplied
 	lastPowerUI := a.batteryLastPowerUI
+	lastLEDSet := a.batteryLastLEDSet
+	lastLED := a.batteryLastLED
 	prevCalKeepAwake := a.batteryCalKeepAwake
 	if err == nil {
 		a.batteryInfo = info
@@ -2102,6 +2119,24 @@ func (a *app) batteryTick() {
 		info = a.batteryInfo
 	}
 	a.batteryHelperOK = helperOK
+	a.batterySailingOK = sailingOK
+	a.batteryMagSafeOK = magSafeOK
+	if helperOK {
+		a.batteryHelperOutdated = false
+	}
+	var startUpgrade bool
+	if outdated {
+		a.batteryHelperOutdated = true
+		a.batteryLastApplied = ""
+		a.batteryLastLEDSet = false
+		if !a.batteryHelperUpgrading {
+			a.batteryHelperUpgrading = true
+			startUpgrade = true
+		}
+	}
+	if !magSafeOK {
+		a.batteryLastLEDSet = false
+	}
 	a.batteryBackend = backend
 	if a.batteryOptimisticState != "" {
 		expired := time.Now().After(a.batteryOptimisticUntil)
@@ -2120,6 +2155,9 @@ func (a *app) batteryTick() {
 		a.mu.Lock()
 		a.batteryDaemonStatus = ds
 		a.mu.Unlock()
+	}
+	if startUpgrade {
+		go a.upgradeOutdatedBatteryDaemon(daemonSt.ProtocolVersion)
 	}
 
 	act, nextCal := battery.DecideAction(cfg, info, topUp, cal, time.Now().Unix())
@@ -2198,6 +2236,25 @@ func (a *app) batteryTick() {
 	if act.Mode == battery.ModeForceDischarge {
 		applyDaemon()
 	}
+	if magSafeOK {
+		trayState := battery.ResolveTrayState(cfg, info, topUp, cal, "")
+		ledCode := battery.ResolveMagSafeLEDCode(cfg, info, trayState)
+		if !lastLEDSet || ledCode != lastLED || ledCode != battery.MagSafeCodeSystem {
+			if err := battery.SetMagSafeLEDViaDaemon(ledCode); err == nil {
+				a.mu.Lock()
+				a.batteryLastLED = ledCode
+				a.batteryLastLEDSet = true
+				a.mu.Unlock()
+			} else {
+				if a.debug {
+					log.Println("battery magsafe led:", err)
+				}
+				if applyErrStr == "" && cfg.MagSafeLED != "" && cfg.MagSafeLED != battery.MagSafeLEDSystem {
+					applyErrStr = err.Error()
+				}
+			}
+		}
+	}
 	a.mu.Lock()
 	a.batteryApplyErr = applyErrStr
 	a.mu.Unlock()
@@ -2235,6 +2292,7 @@ func (a *app) setBatteryConfig(cfg battery.Config) {
 	a.cfg.Battery = cfg
 	a.batteryLastApplied = ""
 	a.batteryLastPowerUI = ""
+	a.batteryLastLEDSet = false
 	if !cfg.Enabled || cfg.ChargeLimit >= 100 {
 		if a.batteryInfo.Percent < 100 {
 			a.setBatteryOptimisticLocked("charging")
@@ -2258,6 +2316,7 @@ func (a *app) toggleBatteryTopUp() {
 	a.batteryTopUp = !a.batteryTopUp
 	a.batteryLastApplied = ""
 	a.batteryLastPowerUI = ""
+	a.batteryLastLEDSet = false
 	if a.batteryTopUp {
 		a.setBatteryOptimisticLocked("charging")
 	} else if a.cfg.Battery.Enabled {
@@ -2284,6 +2343,7 @@ func (a *app) startBatteryCalibration() {
 	}
 	a.batteryLastApplied = ""
 	a.batteryLastPowerUI = ""
+	a.batteryLastLEDSet = false
 	if a.batteryInfo.Percent < 100 {
 		a.setBatteryOptimisticLocked("charging")
 	} else {
@@ -2302,6 +2362,7 @@ func (a *app) stopBatteryCalibration() {
 	a.batteryCal = battery.CalibrationState{Phase: battery.CalIdle}
 	a.batteryLastApplied = ""
 	a.batteryLastPowerUI = ""
+	a.batteryLastLEDSet = false
 	if a.cfg.Battery.Enabled && a.batteryInfo.Percent >= a.cfg.Battery.ChargeLimit {
 		a.setBatteryOptimisticLocked("paused")
 	}
@@ -2311,6 +2372,59 @@ func (a *app) stopBatteryCalibration() {
 	a.notifySettingsBatterySync()
 	a.wakeBatteryLoop()
 	a.scheduleBatteryBurstRefresh()
+}
+
+func (a *app) upgradeOutdatedBatteryDaemon(oldProto int) {
+	defer func() {
+		a.mu.Lock()
+		a.batteryHelperUpgrading = false
+		a.mu.Unlock()
+	}()
+
+	if oldProto >= 2 {
+		if err := battery.RestartDaemon(); err == nil {
+			for i := 0; i < 15; i++ {
+				if st, err := battery.PingDaemon(); err == nil && st.OK && !st.IsOutdated() {
+					a.mu.Lock()
+					a.batteryHelperOutdated = false
+					a.batteryLastApplied = ""
+					a.batteryLastLEDSet = false
+					a.mu.Unlock()
+					a.notifySettingsBatterySync()
+					a.wakeBatteryLoop()
+					return
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+		}
+	}
+
+	_ = battery.ResetViaDaemon()
+	a.mu.Lock()
+	svc := a.gestureSvc
+	a.mu.Unlock()
+	if svc != nil {
+		_ = svc.UnregisterBatteryDaemon()
+	}
+	for i := 0; i < 10; i++ {
+		if !battery.DaemonAvailable() {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	a.mu.Lock()
+	a.batteryHelperOutdated = true
+	a.batteryHelperOK = false
+	a.batterySailingOK = false
+	a.batteryMagSafeOK = false
+	a.batteryDaemonStatus = "not_registered"
+	a.batteryBackend = ""
+	a.batteryLastApplied = ""
+	a.batteryLastLEDSet = false
+	a.mu.Unlock()
+	a.notifySettingsBatterySync()
+	a.wakeBatteryLoop()
 }
 
 func (a *app) installBatteryDaemon() (string, error) {
@@ -2324,9 +2438,11 @@ func (a *app) installBatteryDaemon() (string, error) {
 	if err != nil {
 		return status, err
 	}
+	outdated := false
 	if status == "enabled" {
 		for i := 0; i < 15; i++ {
-			if battery.DaemonAvailable() {
+			if st, perr := battery.PingDaemon(); perr == nil && st.OK {
+				outdated = st.IsOutdated()
 				break
 			}
 			time.Sleep(200 * time.Millisecond)
@@ -2334,7 +2450,11 @@ func (a *app) installBatteryDaemon() (string, error) {
 	}
 	a.mu.Lock()
 	a.batteryDaemonStatus = status
+	if status == "enabled" && !outdated {
+		a.batteryHelperOutdated = false
+	}
 	a.batteryLastApplied = ""
+	a.batteryLastLEDSet = false
 	a.mu.Unlock()
 	a.wakeBatteryLoop()
 	return status, nil
@@ -2353,7 +2473,11 @@ func (a *app) uninstallBatteryDaemon() error {
 	}
 	a.mu.Lock()
 	a.batteryLastApplied = ""
+	a.batteryLastLEDSet = false
 	a.batteryHelperOK = false
+	a.batteryHelperOutdated = false
+	a.batterySailingOK = false
+	a.batteryMagSafeOK = false
 	a.batteryDaemonStatus = "not_registered"
 	a.batteryBackend = ""
 	a.mu.Unlock()

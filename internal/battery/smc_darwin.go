@@ -64,6 +64,7 @@ type smcKeyData struct {
 type SMCCapabilities struct {
 	LimitBackend     string // "CHLS", "CH0J", "CHTE", "CH0B", "BCLM", ""
 	DischargeBackend string // "CHIE", "CH0I", ""
+	MagSafeLED       bool   // "ACLC" (1-byte writable)
 }
 
 // SMCKeyMeta describes the metadata and current value of an AppleSMC key.
@@ -426,7 +427,29 @@ func ProbeCapabilities() SMCCapabilities {
 			break
 		}
 	}
+	m := inspectSMCKeyConn(conn, "ACLC")
+	caps.MagSafeLED = (m.Error == "" && m.Size == 1 && m.Writable)
 	return caps
+}
+
+// ApplyMagSafeLED writes the target MagSafe LED state code to AppleSMC key ACLC.
+func ApplyMagSafeLED(caps SMCCapabilities, code byte) error {
+	if !caps.MagSafeLED {
+		if code == MagSafeCodeSystem {
+			return nil
+		}
+		return errors.New("MagSafe LED SMC key (ACLC) not supported")
+	}
+	smcMu.Lock()
+	defer smcMu.Unlock()
+
+	conn, err := openSMC()
+	if err != nil {
+		return err
+	}
+	defer ioServiceClose(conn)
+
+	return writeSMCKeyConn(conn, "ACLC", []byte{code})
 }
 
 // ApplyChargeControl writes the appropriate AppleSMC keys for the desired mode.

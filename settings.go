@@ -1398,6 +1398,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 	batInfoSig := ui.NewSignal(st.batteryInfo)
 	batHelperOKSig := ui.NewSignal(st.batteryHelperOK)
+	batHelperOutdatedSig := ui.NewSignal(st.batteryHelperOutdated)
+	batSailingOKSig := ui.NewSignal(st.batterySailingOK)
+	batMagSafeOKSig := ui.NewSignal(st.batteryMagSafeOK)
 	batDaemonStatusSig := ui.NewSignal(st.batteryDaemonStatus)
 	batBackendSig := ui.NewSignal(st.batteryBackend)
 	batApplyErrSig := ui.NewSignal(st.batteryApplyErr)
@@ -1408,6 +1411,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	batSailingEnabledSig := ui.NewSignal(batCfg.SailingEnabled)
 	batSailingIdxSig := ui.NewSignal(sailingDeltaToIdx(batCfg.SailingDelta))
 	batAutoDischargeSig := ui.NewSignal(batCfg.AutoDischarge)
+	batMagSafeLEDIdxSig := ui.NewSignal(magSafeLEDToIdx(batCfg.MagSafeLED))
 	batCalMinIdxSig := ui.NewSignal(calMinToIdx(batCfg.CalibrationMin))
 	batLastCalAtSig := ui.NewSignal(batCfg.LastCalibratedAt)
 	batHelperBusySig := ui.NewSignal(false)
@@ -1418,6 +1422,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		batInfoSig.Set(cur.batteryInfo)
 		menuPage.batteryPresent.Set(cur.batteryInfo.Present)
 		batHelperOKSig.Set(cur.batteryHelperOK)
+		batHelperOutdatedSig.Set(cur.batteryHelperOutdated)
+		batSailingOKSig.Set(cur.batterySailingOK)
+		batMagSafeOKSig.Set(cur.batteryMagSafeOK)
 		batDaemonStatusSig.Set(cur.batteryDaemonStatus)
 		batBackendSig.Set(cur.batteryBackend)
 		batApplyErrSig.Set(cur.batteryApplyErr)
@@ -1433,6 +1440,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			SailingEnabled:   batSailingEnabledSig.Peek(),
 			SailingDelta:     idxToSailingDelta(batSailingIdxSig.Peek()),
 			AutoDischarge:    batAutoDischargeSig.Peek(),
+			MagSafeLED:       idxToMagSafeLED(batMagSafeLEDIdxSig.Peek()),
 			CalibrationMin:   idxToCalMin(batCalMinIdxSig.Peek()),
 			LastCalibratedAt: a.state().cfg.Battery.LastCalibratedAt,
 			MenuBarStyle:     a.state().cfg.Battery.MenuBarStyle,
@@ -6016,8 +6024,10 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 					func() {
 						noBattery := func() bool { return !batInfoSig.Get().Present }
 						batLimitDisabled := func() bool { return noBattery() || !batEnabledSig.Get() }
-						batSailingDisabled := func() bool { return noBattery() || !batSailingEnabledSig.Get() }
+						batSailingSwitchDisabled := func() bool { return noBattery() || !batSailingOKSig.Get() }
+						batSailingDisabled := func() bool { return batSailingSwitchDisabled() || !batSailingEnabledSig.Get() }
 						batAutoDischargeDisabled := func() bool { return noBattery() || !batHelperOKSig.Get() }
+						batMagSafeDisabled := func() bool { return noBattery() || !batHelperOKSig.Get() || !batMagSafeOKSig.Get() }
 
 						settingsScrollPage(func() {
 							settingsPageHeader("电池", "80% 充电上限、航行模式、自动放电、电池校准与菜单栏显示", nil)
@@ -6128,29 +6138,38 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												if batDaemonStatusSig.Get() == "requires_approval" {
 													return "请在「系统设置 → 通用 → 登录项与扩展」中批准 Tack（支持触控 ID 指纹）"
 												}
+												if batHelperOutdatedSig.Get() {
+													return "检测到 Tack 已更新，已自动卸载旧版助手，请点击「重新安装助手」以启用最新功能"
+												}
 												return "限充与充满已通过系统 PowerUI 就绪；启用助手可解锁自动放电与电池校准"
 											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
 										ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+											installHelper := func() {
+												batHelperBusySig.Set(true)
+												batHelperErrSig.Set("")
+												go func() {
+													_, err := a.installBatteryDaemon()
+													if w := a.settingsWin; w != nil {
+														w.Update(func() {
+															batHelperBusySig.Set(false)
+															if err != nil {
+																batHelperErrSig.Set("启用失败：" + err.Error())
+															}
+															refreshBatteryUI()
+														})
+													}
+												}()
+											}
 											ui.Show(func() bool {
-												return !batHelperOKSig.Get() && batDaemonStatusSig.Get() != "requires_approval"
+												return !batHelperOKSig.Get() && batDaemonStatusSig.Get() != "requires_approval" && !batHelperOutdatedSig.Get()
 											}, func() {
-												ui.PrimaryButton("启用助手").Disabled(func() bool { return noBattery() || batHelperBusySig.Get() }).OnClick(func() {
-													batHelperBusySig.Set(true)
-													batHelperErrSig.Set("")
-													go func() {
-														_, err := a.installBatteryDaemon()
-														if w := a.settingsWin; w != nil {
-															w.Update(func() {
-																batHelperBusySig.Set(false)
-																if err != nil {
-																	batHelperErrSig.Set("启用失败：" + err.Error())
-																}
-																refreshBatteryUI()
-															})
-														}
-													}()
-												})
+												ui.PrimaryButton("启用助手").Disabled(func() bool { return noBattery() || batHelperBusySig.Get() }).OnClick(installHelper)
+											})
+											ui.Show(func() bool {
+												return !batHelperOKSig.Get() && batDaemonStatusSig.Get() != "requires_approval" && batHelperOutdatedSig.Get()
+											}, func() {
+												ui.PrimaryButton("重新安装助手").Disabled(func() bool { return noBattery() || batHelperBusySig.Get() }).OnClick(installHelper)
 											})
 											ui.Show(func() bool {
 												return !batHelperOKSig.Get() && batDaemonStatusSig.Get() == "requires_approval"
@@ -6211,12 +6230,24 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
 											ui.Text("航行模式（Sailing）").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 											ui.Text(func() string {
+												if !batSailingOKSig.Get() {
+													if strings.Contains(batBackendSig.Get(), "PowerUI") {
+														return "当前设备由系统 PowerUI 原生管理限充防抖，不支持手动设置航行模式"
+													}
+													if batHelperOKSig.Get() {
+														return "当前设备限充接口不支持手动设置航行模式"
+													}
+													if batHelperOutdatedSig.Get() {
+														return "旧版助手已自动卸载，请在上方点击「重新安装助手」后可用"
+													}
+													return "需先启用上方特权控制助手（SMC）后可用"
+												}
 												lim := idxToLimit(batLimitIdxSig.Get())
 												delta := idxToSailingDelta(batSailingIdxSig.Get())
 												return fmt.Sprintf("到达 %d%% 后暂停，电量降至 %d%% 以下再恢复充电", lim, max(10, lim-delta))
 											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 										})
-										ui.Switch(batSailingEnabledSig, "").Label("航行模式").Disabled(noBattery).OnChange(func() {
+										ui.Switch(batSailingEnabledSig, "").Label("航行模式").Disabled(batSailingSwitchDisabled).OnChange(func() {
 											persistBatteryConfig()
 										})
 									})
@@ -6234,6 +6265,40 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										})
 										ui.Switch(batAutoDischargeSig, "").Label("自动放电").Disabled(batAutoDischargeDisabled).OnChange(func() {
 											persistBatteryConfig()
+										})
+									})
+									settingsHairline()
+									ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+										ui.Column().Style(s.Gap(2)).Children(func() {
+											ui.Text("MagSafe 充电指示灯").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+											ui.Text(func() string {
+												if !batHelperOKSig.Get() {
+													if batHelperOutdatedSig.Get() {
+														return "旧版助手已自动卸载，请在上方点击「重新安装助手」后可用"
+													}
+													return "需先启用上方特权控制助手（SMC）后可用"
+												}
+												if !batMagSafeOKSig.Get() {
+													return "当前设备不支持 MagSafe 指示灯控制（未检测到可写的 ACLC 键）"
+												}
+												switch idxToMagSafeLED(batMagSafeLEDIdxSig.Get()) {
+												case battery.MagSafeLEDAuto:
+													return "充电亮橙、达上限亮绿、放电慢闪橙；需 MagSafe 充电线与特权助手"
+												case battery.MagSafeLEDGreen:
+													return "插电时常亮绿灯"
+												case battery.MagSafeLEDAmber:
+													return "插电时常亮橙灯"
+												case battery.MagSafeLEDOff:
+													return "插电时熄灭 MagSafe 指示灯"
+												default:
+													return "由 macOS 系统自动控制 MagSafe 指示灯"
+												}
+											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+											ui.Segmented(batMagSafeLEDIdxSig, "系统默认", "自动联动", "绿灯", "橙灯", "熄灭").Label("MagSafe 充电指示灯").Disabled(batMagSafeDisabled).OnChange(func() {
+												persistBatteryConfig()
+											})
 										})
 									})
 								})
@@ -6516,6 +6581,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														batSailingEnabledSig.Set(ib.SailingEnabled)
 														batSailingIdxSig.Set(sailingDeltaToIdx(ib.SailingDelta))
 														batAutoDischargeSig.Set(ib.AutoDischarge)
+														batMagSafeLEDIdxSig.Set(magSafeLEDToIdx(ib.MagSafeLED))
 														batCalMinIdxSig.Set(calMinToIdx(ib.CalibrationMin))
 														batLastCalAtSig.Set(ib.LastCalibratedAt)
 														a.setBatteryConfig(ib)
@@ -6974,4 +7040,34 @@ func detectConflictingMouseApps() []string {
 		return nil
 	}
 	return parseConflictingMouseApps(string(out))
+}
+
+func magSafeLEDToIdx(mode string) int {
+	switch mode {
+	case battery.MagSafeLEDAuto:
+		return 1
+	case battery.MagSafeLEDGreen:
+		return 2
+	case battery.MagSafeLEDAmber:
+		return 3
+	case battery.MagSafeLEDOff:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func idxToMagSafeLED(idx int) string {
+	switch idx {
+	case 1:
+		return battery.MagSafeLEDAuto
+	case 2:
+		return battery.MagSafeLEDGreen
+	case 3:
+		return battery.MagSafeLEDAmber
+	case 4:
+		return battery.MagSafeLEDOff
+	default:
+		return battery.MagSafeLEDSystem
+	}
 }

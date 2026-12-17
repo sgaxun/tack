@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	DaemonLabel     = "dev.sgaxun.tack.smc"
-	DaemonPlistPath = "/Library/LaunchDaemons/dev.sgaxun.tack.smc.plist"
-	SocketPath      = "/var/run/tack-smc.sock"
+	DaemonLabel           = "dev.sgaxun.tack.smc"
+	DaemonPlistPath       = "/Library/LaunchDaemons/dev.sgaxun.tack.smc.plist"
+	SocketPath            = "/var/run/tack-smc.sock"
+	DaemonProtocolVersion = 2
 )
 
 type daemonRequest struct {
@@ -28,15 +29,38 @@ type daemonRequest struct {
 	Limit   int    `json:"limit,omitempty"`
 	Delta   int    `json:"delta,omitempty"`
 	Inhibit bool   `json:"inhibit,omitempty"`
+	LEDCode byte   `json:"ledCode,omitempty"`
 }
 
 // DaemonStatus reports the running SMC daemon's detected backend keys.
 type DaemonStatus struct {
-	OK               bool         `json:"ok"`
-	Error            string       `json:"error,omitempty"`
-	LimitBackend     string       `json:"limitBackend,omitempty"`
-	DischargeBackend string       `json:"dischargeBackend,omitempty"`
-	Keys             []SMCKeyMeta `json:"keys,omitempty"`
+	OK                  bool         `json:"ok"`
+	Error               string       `json:"error,omitempty"`
+	ProtocolVersion     int          `json:"protocolVersion,omitempty"`
+	LimitBackend        string       `json:"limitBackend,omitempty"`
+	DischargeBackend    string       `json:"dischargeBackend,omitempty"`
+	MagSafeLEDSupported bool         `json:"magSafeLEDSupported,omitempty"`
+	Keys                []SMCKeyMeta `json:"keys,omitempty"`
+}
+
+// IsOutdated reports whether a responding daemon is running an older protocol
+// version than this app build.
+func (s DaemonStatus) IsOutdated() bool {
+	return s.OK && s.ProtocolVersion < DaemonProtocolVersion
+}
+
+// SailingSupported reports whether the daemon's charge-limit SMC backend
+// honors software-controlled sailing hysteresis (CHLS/CH0J/CHTE/CH0B).
+func (s DaemonStatus) SailingSupported() bool {
+	if !s.OK {
+		return false
+	}
+	switch s.LimitBackend {
+	case "CHLS", "CH0J", "CHTE", "CH0B":
+		return true
+	default:
+		return false
+	}
 }
 
 // RunSMCDaemon runs the root LaunchDaemon Unix socket server that applies
@@ -59,6 +83,9 @@ func RunSMCDaemon() error {
 	go func() {
 		<-sigCh
 		_ = ApplyChargeControl(caps, ModeNormal, 100, 0, false)
+		if caps.MagSafeLED {
+			_ = ApplyMagSafeLED(caps, MagSafeCodeSystem)
+		}
 		_ = ln.Close()
 		_ = os.Remove(SocketPath)
 		os.Exit(0)
@@ -91,17 +118,31 @@ func handleDaemonConn(conn net.Conn, caps SMCCapabilities) {
 	}
 
 	resp := DaemonStatus{
-		OK:               true,
-		LimitBackend:     caps.LimitBackend,
-		DischargeBackend: caps.DischargeBackend,
+		OK:                  true,
+		ProtocolVersion:     DaemonProtocolVersion,
+		LimitBackend:        caps.LimitBackend,
+		DischargeBackend:    caps.DischargeBackend,
+		MagSafeLEDSupported: caps.MagSafeLED,
 	}
 
 	switch req.Op {
 	case "ping":
+	case "restart":
+		writeDaemonResp(conn, resp)
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			os.Exit(0)
+		}()
+		return
 	case "probe":
-		resp.Keys = InspectSMCKeys([]string{"CHLS", "CH0J", "CHLT", "CHIE", "CHNC", "CHTE", "CH0B", "CH0C", "BCLM"})
+		resp.Keys = InspectSMCKeys([]string{"CHLS", "CH0J", "CHLT", "CHIE", "CHNC", "CHTE", "CH0B", "CH0C", "BCLM", "ACLC"})
 	case "apply":
 		if err := ApplyChargeControl(caps, req.Mode, req.Limit, req.Delta, req.Inhibit); err != nil {
+			resp.OK = false
+			resp.Error = err.Error()
+		}
+	case "led":
+		if err := ApplyMagSafeLED(caps, req.LEDCode); err != nil {
 			resp.OK = false
 			resp.Error = err.Error()
 		}
@@ -109,6 +150,9 @@ func handleDaemonConn(conn net.Conn, caps SMCCapabilities) {
 		if err := ApplyChargeControl(caps, ModeNormal, 100, 0, false); err != nil {
 			resp.OK = false
 			resp.Error = err.Error()
+		}
+		if caps.MagSafeLED {
+			_ = ApplyMagSafeLED(caps, MagSafeCodeSystem)
 		}
 	default:
 		resp.OK = false
@@ -165,6 +209,12 @@ func PingDaemon() (DaemonStatus, error) {
 	return callDaemon(daemonRequest{Op: "ping"})
 }
 
+// RestartDaemon asks a v2+ SMC daemon to exit so launchd respawns it with the latest binary.
+func RestartDaemon() error {
+	_, err := callDaemon(daemonRequest{Op: "restart"})
+	return err
+}
+
 // ProbeDaemonKeys inspects SMC keys from the root daemon.
 func ProbeDaemonKeys() ([]SMCKeyMeta, error) {
 	st, err := callDaemon(daemonRequest{Op: "probe"})
@@ -186,6 +236,15 @@ func ApplyViaDaemon(mode string, limit, delta int, inhibit bool) error {
 // ResetViaDaemon restores normal 100% charging and disables force discharge.
 func ResetViaDaemon() error {
 	_, err := callDaemon(daemonRequest{Op: "reset"})
+	return err
+}
+
+// SetMagSafeLEDViaDaemon writes the desired ACLC byte via the root SMC daemon.
+func SetMagSafeLEDViaDaemon(code byte) error {
+	_, err := callDaemon(daemonRequest{
+		Op:      "led",
+		LEDCode: code,
+	})
 	return err
 }
 

@@ -8,7 +8,7 @@ import (
 
 func TestNormalizeConfig(t *testing.T) {
 	def := NormalizeConfig(Config{})
-	if def.ChargeLimit != 80 || def.SailingDelta != 5 || def.CalibrationMin != 15 || def.MenuBarStyle != MenuBarIcon {
+	if def.ChargeLimit != 80 || def.SailingDelta != 5 || def.CalibrationMin != 15 || def.MenuBarStyle != MenuBarIcon || def.MagSafeLED != MagSafeLEDSystem {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
 
@@ -17,8 +17,9 @@ func TestNormalizeConfig(t *testing.T) {
 		SailingDelta:   40,
 		CalibrationMin: 5,
 		MenuBarStyle:   "invalid",
+		MagSafeLED:     "invalid",
 	})
-	if clamped.ChargeLimit != 50 || clamped.SailingDelta != 20 || clamped.CalibrationMin != 10 || clamped.MenuBarStyle != MenuBarIcon {
+	if clamped.ChargeLimit != 50 || clamped.SailingDelta != 20 || clamped.CalibrationMin != 10 || clamped.MenuBarStyle != MenuBarIcon || clamped.MagSafeLED != MagSafeLEDSystem {
 		t.Fatalf("unexpected clamped config: %+v", clamped)
 	}
 }
@@ -172,5 +173,93 @@ func TestResolveTrayStateAllCases(t *testing.T) {
 	// 7. Truly unplugged -> "normal"
 	if got := ResolveTrayState(cfg, LiveInfo{Present: true, Percent: 85, ExternalConnected: false, AdapterWatts: 0}, false, CalibrationState{}, "charging"); got != "normal" {
 		t.Fatalf("unplugged = %q, want normal", got)
+	}
+}
+
+func TestResolveMagSafeLEDCode(t *testing.T) {
+	plugged := LiveInfo{Present: true, ExternalConnected: true}
+	unplugged := LiveInfo{Present: true, ExternalConnected: false, AdapterWatts: 0}
+
+	// Unplugged always returns MagSafeCodeSystem regardless of mode or trayState.
+	for _, mode := range []string{MagSafeLEDSystem, MagSafeLEDAuto, MagSafeLEDGreen, MagSafeLEDAmber, MagSafeLEDOff} {
+		for _, state := range []string{"charging", "paused", "discharging", "normal"} {
+			if got := ResolveMagSafeLEDCode(Config{MagSafeLED: mode}, unplugged, state); got != MagSafeCodeSystem {
+				t.Fatalf("unplugged mode=%q state=%q: got 0x%02x, want 0x%02x", mode, state, got, MagSafeCodeSystem)
+			}
+		}
+	}
+
+	// Fixed modes when plugged in.
+	fixedCases := []struct {
+		mode string
+		want byte
+	}{
+		{MagSafeLEDSystem, MagSafeCodeSystem},
+		{MagSafeLEDOff, MagSafeCodeOff},
+		{MagSafeLEDGreen, MagSafeCodeGreen},
+		{MagSafeLEDAmber, MagSafeCodeAmber},
+	}
+	for _, tc := range fixedCases {
+		for _, state := range []string{"charging", "paused", "discharging", "normal"} {
+			if got := ResolveMagSafeLEDCode(Config{MagSafeLED: tc.mode}, plugged, state); got != tc.want {
+				t.Fatalf("mode=%q state=%q: got 0x%02x, want 0x%02x", tc.mode, state, got, tc.want)
+			}
+		}
+	}
+
+	// Auto mode across tray states.
+	autoCases := []struct {
+		state string
+		want  byte
+	}{
+		{"charging", MagSafeCodeAmber},
+		{"paused", MagSafeCodeGreen},
+		{"discharging", MagSafeCodeBlinkSlow},
+		{"normal", MagSafeCodeSystem},
+	}
+	for _, tc := range autoCases {
+		if got := ResolveMagSafeLEDCode(Config{MagSafeLED: MagSafeLEDAuto}, plugged, tc.state); got != tc.want {
+			t.Fatalf("auto state=%q: got 0x%02x, want 0x%02x", tc.state, got, tc.want)
+		}
+	}
+}
+
+func TestDaemonStatusIsOutdated(t *testing.T) {
+	cases := []struct {
+		name string
+		st   DaemonStatus
+		want bool
+	}{
+		{"not ok", DaemonStatus{OK: false, ProtocolVersion: 0}, false},
+		{"legacy v0", DaemonStatus{OK: true, ProtocolVersion: 0}, true},
+		{"older proto", DaemonStatus{OK: true, ProtocolVersion: DaemonProtocolVersion - 1}, true},
+		{"current proto", DaemonStatus{OK: true, ProtocolVersion: DaemonProtocolVersion}, false},
+		{"newer proto", DaemonStatus{OK: true, ProtocolVersion: DaemonProtocolVersion + 1}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.st.IsOutdated(); got != tc.want {
+			t.Fatalf("%s (%+v): IsOutdated() = %v, want %v", tc.name, tc.st, got, tc.want)
+		}
+	}
+}
+
+func TestDaemonStatusSailingSupported(t *testing.T) {
+	cases := []struct {
+		name string
+		st   DaemonStatus
+		want bool
+	}{
+		{"not ok", DaemonStatus{OK: false, LimitBackend: "CHLS"}, false},
+		{"empty backend", DaemonStatus{OK: true, LimitBackend: ""}, false},
+		{"BCLM", DaemonStatus{OK: true, LimitBackend: "BCLM"}, false},
+		{"CHLS", DaemonStatus{OK: true, LimitBackend: "CHLS"}, true},
+		{"CH0J", DaemonStatus{OK: true, LimitBackend: "CH0J"}, true},
+		{"CHTE", DaemonStatus{OK: true, LimitBackend: "CHTE"}, true},
+		{"CH0B", DaemonStatus{OK: true, LimitBackend: "CH0B"}, true},
+	}
+	for _, tc := range cases {
+		if got := tc.st.SailingSupported(); got != tc.want {
+			t.Fatalf("%s (%+v): SailingSupported() = %v, want %v", tc.name, tc.st, got, tc.want)
+		}
 	}
 }
