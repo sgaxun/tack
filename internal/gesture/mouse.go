@@ -189,11 +189,11 @@ func ResolveMouseSettings(cfg Config, product string) (reverseScroll bool, scrol
 // ConfigNeedsMouseTap reports whether global mouse settings or any per-device profile
 // requires the native CGEventTap to be running.
 func ConfigNeedsMouseTap(cfg Config) bool {
-	if cfg.ButtonsEnabled || cfg.ReverseScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) {
+	if cfg.ButtonsEnabled || cfg.ReverseScroll || cfg.SmoothScroll || (cfg.ScrollSpeed > 0 && cfg.ScrollSpeed != 1.0) {
 		return true
 	}
 	for _, p := range cfg.MouseProfiles {
-		if p.ButtonsEnabled || p.ReverseScroll || (p.ScrollSpeed > 0 && p.ScrollSpeed != 1.0) {
+		if p.ButtonsEnabled || p.ReverseScroll || p.SmoothScroll || (p.ScrollSpeed > 0 && p.ScrollSpeed != 1.0) {
 			return true
 		}
 	}

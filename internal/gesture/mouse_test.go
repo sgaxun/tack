@@ -129,9 +129,23 @@ func TestConfigNeedsMouseTapAndInputMonitoring(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.ButtonsEnabled = false
 	cfg.ReverseScroll = false
+	cfg.SmoothScroll = false
 	cfg.ScrollSpeed = 1.0
 	if ConfigNeedsMouseTap(cfg) {
 		t.Fatalf("expected ConfigNeedsMouseTap = false when all disabled")
+	}
+
+	cfg.SmoothScroll = true
+	if !ConfigNeedsMouseTap(cfg) {
+		t.Fatalf("expected ConfigNeedsMouseTap = true when global SmoothScroll is enabled")
+	}
+	cfg.SmoothScroll = false
+
+	cfg.MouseProfiles = []MouseProfile{
+		{Product: "Razer Viper", SmoothScroll: true, ScrollSpeed: 1.0, ButtonsEnabled: false},
+	}
+	if !ConfigNeedsMouseTap(cfg) {
+		t.Fatalf("expected ConfigNeedsMouseTap = true when a MouseProfile enables SmoothScroll")
 	}
 
 	cfg.MouseProfiles = []MouseProfile{

@@ -351,19 +351,6 @@ func sailingDelta(cfg Config) int {
 	if !cfg.SailingEnabled {
 		return 0
 	}
-	switch cfg.CalibrationRemindDays {
-	case 0, 14, 30, 60:
-	default:
-		if cfg.CalibrationRemindDays < 14 {
-			cfg.CalibrationRemindDays = 0
-		} else if cfg.CalibrationRemindDays < 30 {
-			cfg.CalibrationRemindDays = 14
-		} else if cfg.CalibrationRemindDays < 60 {
-			cfg.CalibrationRemindDays = 30
-		} else {
-			cfg.CalibrationRemindDays = 60
-		}
-	}
 	return cfg.SailingDelta
 }
 
