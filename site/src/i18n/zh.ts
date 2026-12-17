@@ -5,7 +5,7 @@ export const zhCopy: SiteCopy = {
   meta: {
     title: 'Tack — 一枚图钉，钉住你的 Mac 日常',
     description:
-      '开源、免费、纯原生的 macOS 菜单栏效率工具。把控制中心、系统监控、窗口切换与布局、右键手势、截图贴图与 OCR、电池限充与蓝牙解锁收进一枚图标，仅 8.2 MB。',
+      '开源、免费、纯原生的 macOS 菜单栏效率工具。把控制中心、系统监控、分应用输入法与 HUD、窗口切换与布局、右键手势、截图贴图与 OCR、电池限充与蓝牙解锁收进一枚图标，仅 8.2 MB。',
   },
   nav: {
     features: '功能',
@@ -16,7 +16,7 @@ export const zhCopy: SiteCopy = {
     altLangLabel: 'English',
   },
   hero: {
-    eyebrow: '开源 · 免费 · 纯原生',
+    eyebrow: 'v0.15.0 · 现已支持分应用输入法与 HUD',
     title: 'Tack',
     lede: [
       { text: '把十二项高频桌面工具，收进菜单栏的一枚图钉。' },
@@ -48,6 +48,17 @@ export const zhCopy: SiteCopy = {
         { text: '顺手直达；支持全局锁定与分应用自动记忆，卡片顺序也可自由编排。' },
       ],
       tone: 'blue',
+    },
+    {
+      slot: 'input-method',
+      kicker: '输入法',
+      title: '切应用，自动切好输入法。',
+      body: [
+        { text: '支持关闭、全局锁定与分应用规则三种互斥模式，按' },
+        { text: '固定规则 → 自动记忆 → 共享默认（或保持当前）', strong: true },
+        { text: '智能切换，应用内手动切换绝不拉回；并附带不抢焦点的图标 + 简称轻提示 HUD。' },
+      ],
+      tone: 'violet',
     },
     {
       slot: 'system-monitor',

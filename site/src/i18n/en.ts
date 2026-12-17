@@ -5,7 +5,7 @@ export const enCopy: SiteCopy = {
   meta: {
     title: 'Tack — One pin. Everything Mac.',
     description:
-      'Open-source, free, pure-native macOS menu bar utility. Control Center, System Monitor, window switcher & layout, global mouse gestures, capture with OCR, battery care, and BLE unlock in 8.2 MB.',
+      'Open-source, free, pure-native macOS menu bar utility. Control Center, System Monitor, per-app input switching & HUD, window switcher & layout, global mouse gestures, capture with OCR, battery care, and BLE unlock in 8.2 MB.',
   },
   nav: {
     features: 'Features',
@@ -16,7 +16,7 @@ export const enCopy: SiteCopy = {
     altLangLabel: '中文',
   },
   hero: {
-    eyebrow: 'Open Source · Free · Native',
+    eyebrow: 'v0.15.0 · Now with Per-App Input & HUD',
     title: 'Tack',
     lede: [
       { text: 'Twelve everyday Mac utilities distilled into one menu bar pin. ' },
@@ -48,6 +48,17 @@ export const enCopy: SiteCopy = {
         { text: '—with global lock, per-app auto-memory, and customizable card order.' },
       ],
       tone: 'blue',
+    },
+    {
+      slot: 'input-method',
+      kicker: 'Input Method',
+      title: 'Switch apps. Keep the right input.',
+      body: [
+        { text: 'Three mutually exclusive modes — Off, Global Lock, and Per-App Rules — resolved by ' },
+        { text: 'fixed rule → auto-memory → shared default (or keep current)', strong: true },
+        { text: '. Manual switches stay put, paired with a non-activating icon + short-name HUD.' },
+      ],
+      tone: 'violet',
     },
     {
       slot: 'system-monitor',

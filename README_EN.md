@@ -2,7 +2,7 @@
 
 [中文](README.md) | **English**
 
-**A lightweight, all-in-one macOS menu bar utility** — combining a **Control Center popover, multi-display & brightness management, battery charge limit & calibration, Bluetooth device battery & proximity auto-unlock, input method pinning & per-app switching, global mouse & wheel gestures, external mouse button & scroll customization, app & window switcher, and Screen Clean / Keyboard Lock** in a single pin icon.
+**A lightweight, all-in-one macOS menu bar utility** — combining a **Control Center popover, multi-display & brightness management, battery charge limit & calibration, Bluetooth device battery & proximity auto-unlock, input method pinning, per-app switching & HUD, global mouse & wheel gestures, external mouse button & scroll customization, app & window switcher, and Screen Clean / Keyboard Lock** in a single pin icon.
 
 Built with Go and Swift ([MyGo](https://mygo.run) `v1.0.0-beta.9`) — zero cgo, zero WebView, zero Electron (optionally switching the menu bar pin to a compact inside-pill battery indicator).
 
@@ -28,6 +28,11 @@ Click the menu bar pin to toggle Bluetooth Unlock, pin/switch input sources, ena
   &nbsp;&nbsp;&nbsp;&nbsp;
   <img src="docs/screenshots/system-monitor.png" alt="System Monitor Popover" width="300" />
 </p>
+
+### Input Method (3 Modes & Switch HUD)
+Switch between Off, Global Lock, and Per-App Rules with a shared default source (or keep current), auto-memory for unconfigured apps, and a non-activating icon + short-name switch HUD:
+
+![Input Method Settings & Switch HUD](docs/screenshots/settings-input.png)
 
 ### App & Window Switcher
 Two switcher styles, both supporting live multi-window hover previews and single-window close:
