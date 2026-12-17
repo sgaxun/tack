@@ -58,4 +58,28 @@ func TestNormalizeConfig(t *testing.T) {
 	if len(clamped.HiddenDeviceIDs) != 2 || clamped.HiddenDeviceIDs[0] != "AA:BB" || clamped.HiddenDeviceIDs[1] != "CC:DD" {
 		t.Fatalf("expected deduplicated HiddenDeviceIDs, got %+v", clamped.HiddenDeviceIDs)
 	}
+
+	multi := NormalizeConfig(Config{
+		DeviceID: "DEV-1",
+		ExtraDevices: []BeaconDevice{
+			{ID: "DEV-1", Name: "Primary Dup"},
+			{ID: "dev-2", Name: "Watch"},
+			{ID: "DEV-2", Name: "Watch Dup"},
+			{ID: "", Name: "Empty"},
+		},
+		SafeWiFiSSIDs: []string{" HomeWiFi ", "homewifi", "", "Office-5G"},
+	})
+	if len(multi.ExtraDevices) != 1 || multi.ExtraDevices[0].ID != "dev-2" {
+		t.Fatalf("unexpected normalized ExtraDevices: %+v", multi.ExtraDevices)
+	}
+	if len(multi.SafeWiFiSSIDs) != 2 || multi.SafeWiFiSSIDs[0] != "HomeWiFi" || multi.SafeWiFiSSIDs[1] != "Office-5G" {
+		t.Fatalf("unexpected normalized SafeWiFiSSIDs: %+v", multi.SafeWiFiSSIDs)
+	}
+	if multi.MultiDeviceLockMode != MultiDeviceLockAnyPresent {
+		t.Fatalf("expected default MultiDeviceLockMode=%q, got %q", MultiDeviceLockAnyPresent, multi.MultiDeviceLockMode)
+	}
+	customMode := NormalizeConfig(Config{MultiDeviceLockMode: MultiDeviceLockPrimaryOnly})
+	if customMode.MultiDeviceLockMode != MultiDeviceLockPrimaryOnly {
+		t.Fatalf("expected MultiDeviceLockPrimaryOnly preserved, got %q", customMode.MultiDeviceLockMode)
+	}
 }

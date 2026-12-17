@@ -111,6 +111,7 @@ final class MacGestureService: Service, @unchecked Sendable {
         divertLogiModeShift: false,
         reverseScroll: false,
         scrollSpeed: 1.0,
+        smoothScroll: false,
         defaultInterceptButtons: [],
         defaultDivertLogiCIDs: [],
         mouseProfiles: [],
@@ -147,6 +148,7 @@ final class MacGestureService: Service, @unchecked Sendable {
     private var tapThread: Thread?
 
     private var isTracking = false
+    private let smoothScroller = SmoothScrollAnimator()
     private var isGestureActive = false
     private var isCancelled = false
     private var wheelTriggered = false
@@ -998,7 +1000,7 @@ final class MacGestureService: Service, @unchecked Sendable {
             let frontApp = NSWorkspace.shared.frontmostApplication
             let local = frontApp?.processIdentifier == getpid()
             switch action {
-            case "capture_capture", "capture_pin", "capture_toggle", "capture_shelf", "capture_qr":
+            case "capture_capture", "capture_pin", "capture_toggle", "capture_shelf", "capture_qr", "capture_ocr":
                 self.lock.lock()
                 let callback = self.auxEventHandler ?? self.onEvent
                 self.lock.unlock()
@@ -1148,6 +1150,22 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     func lockScreenNow() throws {
         bleController.lockScreenNow()
+    }
+
+    func currentWiFiSSID() -> String {
+        bleController.currentWiFiSSID(forceRefresh: true)
+    }
+
+    func locationAuthStatus() -> String {
+        bleController.locationAuthStatus()
+    }
+
+    func openLocationSettings() throws {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(url)
+            }
+        }
     }
 
     func setBluetoothDeviceSettings(cfg: BluetoothDeviceSettings) throws {
@@ -1576,6 +1594,9 @@ final class MacGestureService: Service, @unchecked Sendable {
     // MARK: - Event Tap Handling
 
     private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if event.getIntegerValueField(.eventSourceUserData) == kTackSmoothScrollTag {
+            return Unmanaged.passUnretained(event)
+        }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             lock.lock()
             let tap = eventTap
@@ -1603,9 +1624,27 @@ final class MacGestureService: Service, @unchecked Sendable {
         if type == .scrollWheel && usesMouseWheelPreferences(captureActive: captureActive, tracking: isTracking) {
             let cfg = config
             let tracker = mouseTracker
+            let isCapture = captureActive
             lock.unlock()
             let activeProduct = tracker?.resolveActiveMouseProduct() ?? ""
             let resolved = resolveMouseConfig(for: activeProduct, cfg: cfg)
+            if !isCapture && resolved.smoothScroll && event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0 {
+                let d1 = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+                let p1 = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+                let d2 = event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
+                let p2 = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+                let (dx, dy) = computeSmoothWheelPixels(
+                    deltaAxis1: d1, pointDeltaAxis1: p1,
+                    deltaAxis2: d2, pointDeltaAxis2: p2,
+                    reverse: resolved.reverseScroll,
+                    speed: resolved.scrollSpeed,
+                    shiftPressed: event.flags.contains(.maskShift)
+                )
+                if dx != 0 || dy != 0 {
+                    smoothScroller.enqueue(dx: dx, dy: dy, flags: event.flags)
+                    return nil
+                }
+            }
             applyMouseWheelPreferences(event, reverse: resolved.reverseScroll, speed: resolved.scrollSpeed)
             return Unmanaged.passUnretained(event)
         }
@@ -2118,13 +2157,13 @@ final class MacGestureService: Service, @unchecked Sendable {
         )
     }
 
-    private func resolveMouseConfig(for product: String, cfg: NativeConfig) -> (reverseScroll: Bool, scrollSpeed: Double, buttonsEnabled: Bool, interceptButtons: Set<Int64>) {
+    private func resolveMouseConfig(for product: String, cfg: NativeConfig) -> (reverseScroll: Bool, scrollSpeed: Double, smoothScroll: Bool, buttonsEnabled: Bool, interceptButtons: Set<Int64>) {
         let key = product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !key.isEmpty {
             for p in cfg.mouseProfiles {
                 if p.product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key {
                     let btns = Set(p.interceptButtons.map { Int64($0) })
-                    return (p.reverseScroll, p.scrollSpeed, p.buttonsEnabled, btns)
+                    return (p.reverseScroll, p.scrollSpeed, p.smoothScroll, p.buttonsEnabled, btns)
                 }
             }
         }
@@ -2134,7 +2173,7 @@ final class MacGestureService: Service, @unchecked Sendable {
             if cfg.interceptBack { defaultBtns.insert(3) }
             if cfg.interceptForward { defaultBtns.insert(4) }
         }
-        return (cfg.reverseScroll, cfg.scrollSpeed, cfg.buttonsEnabled, defaultBtns)
+        return (cfg.reverseScroll, cfg.scrollSpeed, cfg.smoothScroll, cfg.buttonsEnabled, defaultBtns)
     }
 
     private func handleLogiButtonPressed(product: String, cid: UInt16) {

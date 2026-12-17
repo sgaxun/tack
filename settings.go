@@ -1,16 +1,12 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -26,750 +22,7 @@ import (
 	gesturemod "tack/modules/gesture"
 )
 
-func deepEqual[T any](a, b T) bool {
-	return reflect.DeepEqual(a, b)
-}
 
-var presetTrailColors = []string{
-	"#38BDF8",
-	"#34D399",
-	"#FBBF24",
-	"#F87171",
-	"#A78BFA",
-	"#F8FAFC",
-}
-
-type scopeOption struct {
-	BundleID string
-	Name     string
-	Label    string
-}
-
-func cloneRules(in []gesture.Rule) []gesture.Rule {
-	out := make([]gesture.Rule, len(in))
-	for i, r := range in {
-		cp := r
-		if r.Pattern != nil {
-			cp.Pattern = append([]gesture.Dir(nil), r.Pattern...)
-		}
-		out[i] = cp
-	}
-	return out
-}
-
-func cloneExcluded(in []gesture.ExcludedApp) []gesture.ExcludedApp {
-	out := make([]gesture.ExcludedApp, len(in))
-	copy(out, in)
-	return out
-}
-
-func cloneButtonRules(in []gesture.ButtonRule) []gesture.ButtonRule {
-	out := make([]gesture.ButtonRule, len(in))
-	copy(out, in)
-	return out
-}
-
-func buttonActionSummary(r gesture.ButtonRule) string {
-	return ruleActionSummary(gesture.Rule{
-		Action:       r.Action,
-		Shortcut:     r.Shortcut,
-		SystemAction: r.SystemAction,
-		Command:      r.Command,
-	})
-}
-
-func gesturePreviewArea(content func()) {
-	// Keep the hint, recording area and optional conflict message together.
-	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.NoShrink(true), s.Gap(6)).Children(content)
-}
-
-func gestureRuleEditor(content func()) {
-	editor := ui.ScrollView().Style(
-		s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0),
-	)
-	size := editor.Size()
-	// Ease the spacing back to normal as the editor grows from 330 to 410 pt.
-	space := func() float32 { return min(1, max(0, (size.Get().Height-330)/80)) }
-	editor.Children(func() {
-		// Scroll views measure content at its natural height. Give the pad
-		// the spare space, but let the form scroll once it reaches its minimum.
-		ui.Column().Style(
-			s.Width(s.Fill), s.MinHeight(func() float32 { return max(0, size.Get().Height) }),
-			s.Padding(func() s.Edges { return s.Pad(10+6*space(), 16) }),
-			s.Gap(func() float32 { return 6 + 4*space() }),
-		).Children(content)
-	})
-}
-
-func ruleActionSummary(r gesture.Rule) string {
-	switch r.Action {
-	case gesture.ActionSystem:
-		return gesture.FormatSystemAction(r.SystemAction)
-	case gesture.ActionCommand:
-		cmd := strings.TrimSpace(r.Command)
-		if cmd == "" {
-			return "未设置命令"
-		}
-		return cmd
-	default:
-		if strings.TrimSpace(r.Shortcut) == "" {
-			return "未设置快捷键"
-		}
-		return gesture.FormatShortcut(r.Shortcut)
-	}
-}
-
-// drawPattern draws a normalized pattern polyline inside a centered 1:1 square
-// within r so horizontal, vertical, and diagonal strokes keep their aspect ratio.
-func drawPattern(p *ui.Painter, r ui.Rect, pattern []gesture.Dir, col s.Color, strokeWidth float32, pad float32) {
-	pts := gesture.PatternPolyline(pattern)
-	if len(pts) < 2 {
-		return
-	}
-	w := r.W - 2*pad
-	h := r.H - 2*pad
-	if w <= 2 || h <= 2 {
-		return
-	}
-	side := min(w, h)
-	ox := r.X + (r.W-side)/2
-	oy := r.Y + (r.H-side)/2
-
-	var path ui.Path
-	for i, pt := range pts {
-		x := ox + float32(pt.X)*side
-		y := oy + float32(pt.Y)*side
-		if i == 0 {
-			path.MoveTo(x, y)
-		} else {
-			path.LineTo(x, y)
-		}
-	}
-	p.StrokePath(&path, strokeWidth, col)
-
-	sx := ox + float32(pts[0].X)*side
-	sy := oy + float32(pts[0].Y)*side
-	var dot ui.Path
-	dot.Circle(sx, sy, strokeWidth*1.4)
-	p.FillPath(&dot, col)
-}
-
-func colorWithAlpha(p *ui.Painter, c s.Color, alpha float32) s.Color {
-	if alpha < 0 {
-		alpha = 0
-	} else if alpha > 1 {
-		alpha = 1
-	}
-	res := p.Theme().Resolve(c)
-	return s.RGBA(res.R, res.G, res.B, (float32(res.A)/255.0)*alpha)
-}
-
-func drawPatternAnimated(p *ui.Painter, r ui.Rect, pattern []gesture.Dir, progress float32, alpha float32, trailCol s.Color, strokeW float32) {
-	if strokeW < 1.5 {
-		strokeW = 1.5
-	} else if strokeW > 10 {
-		strokeW = 10
-	}
-	pts := gesture.PatternPolyline(pattern)
-	if len(pts) < 2 {
-		return
-	}
-	pad := min(float32(26), max(r.H/6, strokeW*2.2))
-	w := r.W - 2*pad
-	h := r.H - 2*pad
-	if w <= 2 || h <= 2 {
-		return
-	}
-	side := min(w, h)
-	ox := r.X + (r.W-side)/2
-	oy := r.Y + (r.H-side)/2
-
-	px := make([]float32, len(pts))
-	py := make([]float32, len(pts))
-	cumLen := make([]float32, len(pts))
-	var totalLen float32
-	for i, pt := range pts {
-		px[i] = ox + float32(pt.X)*side
-		py[i] = oy + float32(pt.Y)*side
-		if i > 0 {
-			seg := float32(math.Hypot(float64(px[i]-px[i-1]), float64(py[i]-py[i-1])))
-			totalLen += seg
-			cumLen[i] = totalLen
-		}
-	}
-
-	var basePath ui.Path
-	for i := range pts {
-		if i == 0 {
-			basePath.MoveTo(px[i], py[i])
-		} else {
-			basePath.LineTo(px[i], py[i])
-		}
-	}
-	p.StrokePath(&basePath, 3.5, s.Palette.Border)
-	var ghostStart ui.Path
-	ghostStart.Circle(px[0], py[0], 5.5)
-	p.StrokePath(&ghostStart, 1.5, s.Palette.BorderStrong)
-
-	if progress <= 0.001 || alpha <= 0.01 || totalLen <= 0 {
-		return
-	}
-	if progress > 1 {
-		progress = 1
-	}
-
-	activeCol := colorWithAlpha(p, trailCol, alpha)
-	var activePath ui.Path
-	for i := range pts {
-		if i == 0 {
-			activePath.MoveTo(px[i], py[i])
-		} else {
-			activePath.LineTo(px[i], py[i])
-		}
-	}
-	p.StrokePath(activePath.Trim(0, progress), strokeW, activeCol)
-
-	dotR := max(float32(3.5), strokeW*1.15)
-	var startDot ui.Path
-	startDot.Circle(px[0], py[0], dotR)
-	p.FillPath(&startDot, activeCol)
-
-	targetDist := progress * totalLen
-	hx, hy := px[len(px)-1], py[len(py)-1]
-	for i := 1; i < len(pts); i++ {
-		if targetDist <= cumLen[i] {
-			segLen := cumLen[i] - cumLen[i-1]
-			if segLen > 0 {
-				t := (targetDist - cumLen[i-1]) / segLen
-				hx = px[i-1] + (px[i]-px[i-1])*t
-				hy = py[i-1] + (py[i]-py[i-1])*t
-			} else {
-				hx, hy = px[i], py[i]
-			}
-			break
-		}
-	}
-	var halo ui.Path
-	halo.Circle(hx, hy, max(float32(8.0), strokeW*2.2))
-	p.FillPath(&halo, colorWithAlpha(p, trailCol, alpha*0.28))
-
-	var tip ui.Path
-	tip.Circle(hx, hy, dotR)
-	p.FillPath(&tip, activeCol)
-}
-
-func acceleratorKeyName(k ui.Key) string {
-	switch {
-	case k >= ui.KeyA && k <= ui.KeyZ:
-		return string(rune('A' + k - ui.KeyA))
-	case k >= ui.Key0 && k <= ui.Key9:
-		return string(rune('0' + k - ui.Key0))
-	case k >= ui.KeyF1 && k <= ui.KeyF12:
-		return fmt.Sprintf("F%d", int(k-ui.KeyF1)+1)
-	}
-	switch k {
-	case ui.KeyBracketLeft:
-		return "["
-	case ui.KeyBracketRight:
-		return "]"
-	case ui.KeyMinus:
-		return "-"
-	case ui.KeyEqual:
-		return "="
-	case ui.KeySemicolon:
-		return ";"
-	case ui.KeyQuote:
-		return "'"
-	case ui.KeyComma:
-		return ","
-	case ui.KeyPeriod:
-		return "."
-	case ui.KeySlash:
-		return "/"
-	case ui.KeyBackslash:
-		return `\`
-	case ui.KeyBackquote:
-		return "`"
-	case ui.KeySpace:
-		return "Space"
-	case ui.KeyEnter:
-		return "Enter"
-	case ui.KeyTab:
-		return "Tab"
-	case ui.KeyUp:
-		return "Up"
-	case ui.KeyDown:
-		return "Down"
-	case ui.KeyLeft:
-		return "Left"
-	case ui.KeyRight:
-		return "Right"
-	case ui.KeyHome:
-		return "Home"
-	case ui.KeyEnd:
-		return "End"
-	case ui.KeyPageUp:
-		return "PageUp"
-	case ui.KeyPageDown:
-		return "PageDown"
-	default:
-		return ""
-	}
-}
-
-func formatAcceleratorFromKeyEvent(ev ui.KeyEvent) (string, bool) {
-	key := acceleratorKeyName(ev.Key)
-	if key == "" {
-		return "", false
-	}
-	isFn := ev.Key >= ui.KeyF1 && ev.Key <= ui.KeyF12
-	if !isFn && ev.Mods&(ui.Super|ui.Ctrl|ui.Alt) == 0 {
-		return "", false
-	}
-	var parts []string
-	if ev.Mods&ui.Super != 0 {
-		parts = append(parts, "Super")
-	}
-	if ev.Mods&ui.Ctrl != 0 {
-		parts = append(parts, "Control")
-	}
-	if ev.Mods&ui.Alt != 0 {
-		parts = append(parts, "Alt")
-	}
-	if ev.Mods&ui.Shift != 0 {
-		parts = append(parts, "Shift")
-	}
-	parts = append(parts, key)
-	return strings.Join(parts, "+"), true
-}
-
-func switcherHotkeyWarning(accel string) string {
-	key, cmd, opt, ctrl, shift, ok := gesture.ParseAccelerator(accel)
-	if !ok {
-		return ""
-	}
-	switch {
-	case cmd && !opt && !ctrl && !shift && key == "tab":
-		return "提示：⌘⇥ 在 Tack 运行期间将自动接管 macOS 原生应用切换器；若同时使用其他窗口切换或启动器工具请避免重复占用"
-	case cmd && !opt && !ctrl && !shift && key == "space":
-		return "注意：⌘Space 通常为 macOS 聚焦搜索或输入法切换快捷键，设置后将被 Tack 全局拦截"
-	case ctrl && !cmd && !opt && !shift && key == "space":
-		return "注意：⌃Space 通常为 macOS 输入法切换快捷键，设置后将被 Tack 全局拦截"
-	case cmd && !opt && !ctrl && !shift && (key == "q" || key == "w" || key == "h" || key == "m" || key == "c" || key == "v" || key == "z"):
-		return "注意：该快捷键为常用系统/编辑快捷键，设置后将在全局被 Tack 拦截"
-	case ctrl && !cmd && !opt && !shift && (key == "up" || key == "down" || key == "left" || key == "right"):
-		return "注意：该快捷键为 macOS 调度中心/桌面切换快捷键，设置后将被 Tack 全局拦截"
-	default:
-		return ""
-	}
-}
-
-var (
-	setHoldComboPausedHook func(bool)
-	holdComboPauseCount    atomic.Int32
-)
-
-func acquireHoldComboPause() {
-	if holdComboPauseCount.Add(1) == 1 && setHoldComboPausedHook != nil {
-		setHoldComboPausedHook(true)
-	}
-}
-
-func releaseHoldComboPause() {
-	for {
-		cur := holdComboPauseCount.Load()
-		if cur <= 0 {
-			return
-		}
-		if holdComboPauseCount.CompareAndSwap(cur, cur-1) {
-			if cur-1 == 0 && setHoldComboPausedHook != nil {
-				setHoldComboPausedHook(false)
-			}
-			return
-		}
-	}
-}
-
-func resetHoldComboPause() {
-	holdComboPauseCount.Store(0)
-	if setHoldComboPausedHook != nil {
-		setHoldComboPausedHook(false)
-	}
-}
-
-func shortcutRecordingState() *ui.Signal[bool] {
-	recording := ui.NewSignal(false)
-	ui.Effect(func() {
-		if recording.Get() {
-			acquireHoldComboPause()
-			ui.OnCleanup(releaseHoldComboPause)
-		}
-	})
-	return recording
-}
-
-func shortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
-	return shortcutRecorderFieldDisabled(accelSig, nil)
-}
-
-func shortcutRecorderFieldDisabled(accelSig *ui.Signal[string], disabledFn func() bool) ui.Element {
-	recording := shortcutRecordingState()
-	isDisabled := func() bool {
-		return disabledFn != nil && disabledFn()
-	}
-	var field ui.Element
-	row := ui.Row().Ref(&field).Focusable().OnFocusLeave(func() { recording.Set(false) }).Style(
-		s.Grow(1),
-		s.MinWidth(140),
-		s.Height(30),
-		s.Padding(0, 10),
-		s.Radius(6),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Background(s.Palette.Background),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.BorderStrong),
-		s.Cursor(s.CursorPointer),
-		s.When(func() bool { return recording.Get() },
-			s.BorderColor(s.Palette.Accent),
-		),
-	)
-	if disabledFn != nil {
-		row.Disabled(isDisabled)
-	}
-	return row.OnClick(func() {
-		if isDisabled() {
-			return
-		}
-		recording.Set(true)
-		field.Focus()
-	}).OnKey(func(ev ui.KeyEvent) bool {
-		if isDisabled() {
-			return false
-		}
-		if !recording.Peek() {
-			if ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace {
-				recording.Set(true)
-				return true
-			}
-			return false
-		}
-		if ev.Key == ui.KeyTab && ev.Mods&(ui.Super|ui.Ctrl|ui.Alt|ui.Shift) == 0 {
-			recording.Set(false)
-			return false
-		}
-		if ev.Key == ui.KeyEscape {
-			recording.Set(false)
-			return true
-		}
-		if (ev.Key == ui.KeyBackspace || ev.Key == ui.KeyDelete) && ev.Mods&(ui.Super|ui.Ctrl|ui.Alt) == 0 {
-			accelSig.Set("")
-			recording.Set(false)
-			return true
-		}
-		if accel, ok := formatAcceleratorFromKeyEvent(ev); ok {
-			accelSig.Set(accel)
-			recording.Set(false)
-			return true
-		}
-		return true
-	}).Children(func() {
-		ui.Text(func() string {
-			if recording.Get() {
-				return "请按下快捷键…"
-			}
-			cur := strings.TrimSpace(accelSig.Get())
-			if cur == "" {
-				return "点击录制快捷键"
-			}
-			return gesture.FormatShortcut(cur)
-		}).Style(
-			s.FontSize(12.5),
-			s.TextColor(s.Palette.Text),
-			s.When(func() bool { return recording.Get() }, s.TextColor(s.Palette.Accent)),
-			s.When(func() bool { return !recording.Get() && strings.TrimSpace(accelSig.Get()) == "" }, s.TextColor(s.Palette.TextMuted)),
-		)
-
-		ui.Show(func() bool { return !isDisabled() && (strings.TrimSpace(accelSig.Get()) != "" || recording.Get()) }, func() {
-			ui.Box().Label("清除").Style(
-				s.Width(18),
-				s.Height(18),
-				s.Radius(9),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Cursor(s.CursorPointer),
-				s.Hover(s.Background(s.Palette.SurfaceHover)),
-			).OnClick(func() {
-				if isDisabled() {
-					return
-				}
-				if recording.Peek() {
-					recording.Set(false)
-					return
-				}
-				accelSig.Set("")
-			}).Children(func() {
-				ui.Text("×").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-			})
-		})
-	})
-}
-
-func singleKeyName(k ui.Key) string {
-	if name := acceleratorKeyName(k); name != "" {
-		return name
-	}
-	return ""
-}
-
-func comboKeyName(k ui.Key) string {
-	if name := acceleratorKeyName(k); name != "" {
-		return name
-	}
-	switch k {
-	case ui.KeyBackspace:
-		return "Backspace"
-	case ui.KeyDelete:
-		return "Delete"
-	case ui.KeyEscape:
-		return "Escape"
-	default:
-		return ""
-	}
-}
-
-func formatComboShortcutFromKeyEvent(ev ui.KeyEvent) (string, bool) {
-	key := comboKeyName(ev.Key)
-	if key == "" {
-		return "", false
-	}
-	var parts []string
-	if ev.Mods&ui.Super != 0 {
-		parts = append(parts, "Super")
-	}
-	if ev.Mods&ui.Ctrl != 0 {
-		parts = append(parts, "Control")
-	}
-	if ev.Mods&ui.Alt != 0 {
-		parts = append(parts, "Alt")
-	}
-	if ev.Mods&ui.Shift != 0 {
-		parts = append(parts, "Shift")
-	}
-	parts = append(parts, key)
-	return strings.Join(parts, "+"), true
-}
-
-func comboShortcutRecorderField(accelSig *ui.Signal[string]) ui.Element {
-	recording := shortcutRecordingState()
-	var field ui.Element
-	return ui.Row().Ref(&field).Focusable().OnFocusLeave(func() { recording.Set(false) }).Style(
-		s.Width(s.Fill),
-		s.Height(30),
-		s.Padding(0, 10),
-		s.Radius(6),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Gap(6),
-		s.Background(s.Palette.Background),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.BorderStrong),
-		s.Cursor(s.CursorPointer),
-		s.When(func() bool { return recording.Get() },
-			s.BorderColor(s.Palette.Accent),
-		),
-	).OnClick(func() {
-		recording.Set(true)
-		field.Focus()
-	}).OnKey(func(ev ui.KeyEvent) bool {
-		if !recording.Peek() {
-			if ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace {
-				recording.Set(true)
-				return true
-			}
-			return false
-		}
-		if accel, ok := formatComboShortcutFromKeyEvent(ev); ok {
-			accelSig.Set(accel)
-			recording.Set(false)
-			return true
-		}
-		return true
-	}).Children(func() {
-		ui.Text(func() string {
-			if recording.Get() {
-				return "请按下按键或快捷键…"
-			}
-			cur := strings.TrimSpace(accelSig.Get())
-			if cur == "" {
-				return "点击录制任意按键或快捷键"
-			}
-			return gesture.FormatShortcut(cur)
-		}).Style(
-			s.Width(0),
-			s.Grow(1),
-			s.FontSize(12.5),
-			s.MaxLines(1),
-			s.TextColor(s.Palette.Text),
-			s.When(func() bool { return recording.Get() }, s.TextColor(s.Palette.Accent)),
-			s.When(func() bool { return !recording.Get() && strings.TrimSpace(accelSig.Get()) == "" }, s.TextColor(s.Palette.TextMuted)),
-		)
-
-		ui.Show(func() bool { return strings.TrimSpace(accelSig.Get()) != "" || recording.Get() }, func() {
-			ui.Box().Style(
-				s.Width(18),
-				s.Height(18),
-				s.Radius(9),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Cursor(s.CursorPointer),
-				s.Hover(s.Background(s.Palette.SurfaceHover)),
-			).OnClick(func() {
-				if recording.Peek() {
-					recording.Set(false)
-					return
-				}
-				accelSig.Set("")
-			}).Children(func() {
-				ui.Text("×").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-			})
-		})
-	})
-}
-
-func formatSingleKeyDisplay(key string) string {
-	switch key {
-	case "Space":
-		return "Space (空格)"
-	case "Return":
-		return "Return (回车)"
-	case "CapsLock":
-		return "Caps Lock"
-	default:
-		return key
-	}
-}
-
-func singleKeyRecorderField(keySig *ui.Signal[string], placeholder string) ui.Element {
-	recording := shortcutRecordingState()
-	var field ui.Element
-	return ui.Row().Ref(&field).Focusable().OnFocusLeave(func() { recording.Set(false) }).Style(
-		s.Width(s.Fill),
-		s.Height(30),
-		s.Padding(0, 10),
-		s.Radius(6),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Gap(6),
-		s.Background(s.Palette.Background),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.BorderStrong),
-		s.Cursor(s.CursorPointer),
-		s.When(func() bool { return recording.Get() },
-			s.BorderColor(s.Palette.Accent),
-		),
-	).OnClick(func() {
-		recording.Set(true)
-		field.Focus()
-	}).OnKey(func(ev ui.KeyEvent) bool {
-		if !recording.Peek() {
-			if ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace {
-				recording.Set(true)
-				return true
-			}
-			return false
-		}
-		if ev.Key == ui.KeyEscape {
-			recording.Set(false)
-			return true
-		}
-		if name := singleKeyName(ev.Key); name != "" {
-			keySig.Set(name)
-			recording.Set(false)
-			return true
-		}
-		return true
-	}).Children(func() {
-		ui.Text(func() string {
-			if recording.Get() {
-				return "请按下按键…"
-			}
-			cur := strings.TrimSpace(keySig.Get())
-			if cur == "" {
-				return placeholder
-			}
-			return formatSingleKeyDisplay(cur)
-		}).Style(
-			s.Width(0),
-			s.Grow(1),
-			s.FontSize(12.5),
-			s.MaxLines(1),
-			s.TextColor(s.Palette.Text),
-			s.When(func() bool { return recording.Get() }, s.TextColor(s.Palette.Accent)),
-			s.When(func() bool { return !recording.Get() && strings.TrimSpace(keySig.Get()) == "" }, s.TextColor(s.Palette.TextMuted)),
-		)
-
-		ui.Show(func() bool { return strings.TrimSpace(keySig.Get()) != "" || recording.Get() }, func() {
-			ui.Box().Style(
-				s.Width(18),
-				s.Height(18),
-				s.Radius(9),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Cursor(s.CursorPointer),
-				s.Hover(s.Background(s.Palette.SurfaceHover)),
-			).OnClick(func() {
-				if recording.Peek() {
-					recording.Set(false)
-					return
-				}
-				keySig.Set("")
-			}).Children(func() {
-				ui.Text("×").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-			})
-		})
-	})
-}
-
-func buildScopeOptions(rules []gesture.Rule, extraApps []scopeOption) []scopeOption {
-	opts := []scopeOption{{BundleID: "", Name: "全局手势", Label: "全局手势"}}
-	seen := map[string]bool{"": true}
-	for _, r := range rules {
-		if r.AppBundleID == "" || seen[r.AppBundleID] {
-			continue
-		}
-		seen[r.AppBundleID] = true
-		name := r.AppName
-		if name == "" {
-			name = r.AppBundleID
-		}
-		opts = append(opts, scopeOption{BundleID: r.AppBundleID, Name: name, Label: name})
-	}
-	for _, ex := range extraApps {
-		if ex.BundleID == "" || seen[ex.BundleID] {
-			continue
-		}
-		seen[ex.BundleID] = true
-		name := ex.Name
-		if name == "" {
-			name = ex.BundleID
-		}
-		opts = append(opts, scopeOption{BundleID: ex.BundleID, Name: name, Label: name})
-	}
-	return opts
-}
-
-func filterRulesByScope(rules []gesture.Rule, scopeBundleID string) []gesture.Rule {
-	out := make([]gesture.Rule, 0, len(rules))
-	for _, r := range rules {
-		if r.AppBundleID == scopeBundleID {
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
-// openSettings opens (or focuses) the Tack gesture settings window on the main thread.
 func (a *app) openSettings() {
 	a.openSettingsTab(0, false)
 }
@@ -1076,6 +329,16 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	bleEnabledSig := ui.NewSignal(bleCfg.Enabled)
 	bleDeviceIDSig := ui.NewSignal(bleCfg.DeviceID)
 	bleDeviceNameSig := ui.NewSignal(bleCfg.DeviceName)
+	bleExtraDevicesSig := ui.NewSignalFunc(append([]ble.BeaconDevice(nil), bleCfg.ExtraDevices...), deepEqual)
+	bleMultiLockModeIdxSig := ui.NewSignal(multiLockModeToIdx(bleCfg.MultiDeviceLockMode))
+	bleSafeWiFiSSIDsSig := ui.NewSignalFunc(append([]string(nil), bleCfg.SafeWiFiSSIDs...), deepEqual)
+	bleWiFiInputSig := ui.NewSignal("")
+	bleCurrentSSIDSig := ui.NewSignal("")
+	bleLocAuthSig := ui.NewSignal("authorized")
+	if a.gestureSvc != nil {
+		bleCurrentSSIDSig.Set(strings.TrimSpace(a.gestureSvc.CurrentWiFiSSID()))
+		bleLocAuthSig.Set(a.gestureSvc.LocationAuthStatus())
+	}
 	bleLockRSSISig := ui.NewSignal(float64(bleCfg.LockRSSI))
 	bleUnlockRSSISig := ui.NewSignal(float64(bleCfg.UnlockRSSI))
 	bleMinRSSISig := ui.NewSignal(float64(bleCfg.MinRSSI))
@@ -1119,6 +382,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			Enabled:                    bleEnabledSig.Peek(),
 			DeviceID:                   bleDeviceIDSig.Peek(),
 			DeviceName:                 bleDeviceNameSig.Peek(),
+			ExtraDevices:               append([]ble.BeaconDevice(nil), bleExtraDevicesSig.Peek()...),
+			MultiDeviceLockMode:        idxToMultiLockMode(bleMultiLockModeIdxSig.Peek()),
+			SafeWiFiSSIDs:              append([]string(nil), bleSafeWiFiSSIDsSig.Peek()...),
 			LockRSSI:                   int(math.Round(bleLockRSSISig.Peek())),
 			UnlockRSSI:                 int(math.Round(bleUnlockRSSISig.Peek())),
 			MinRSSI:                    int(math.Round(bleMinRSSISig.Peek())),
@@ -1162,6 +428,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		if err == nil {
 			bleDevicesSig.Set(devs)
 		}
+		bleCurrentSSIDSig.Set(strings.TrimSpace(a.gestureSvc.CurrentWiFiSSID()))
+		bleLocAuthSig.Set(a.gestureSvc.LocationAuthStatus())
 	}
 
 	// Tab 0 state: scope + rules + editor
@@ -1211,6 +479,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	// Tab 1 state: mouse buttons
 	buttonsEnabledSig := ui.NewSignal(cfg.ButtonsEnabled)
 	reverseScrollSig := ui.NewSignal(cfg.ReverseScroll)
+	smoothScrollSig := ui.NewSignal(cfg.SmoothScroll)
 	scrollSpeedOptions := []float64{0.5, 1.0, 1.5, 2.0, 3.0}
 	scrollSpeedToIdx := func(v float64) int {
 		best := 1
@@ -1413,6 +682,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	batAutoDischargeSig := ui.NewSignal(batCfg.AutoDischarge)
 	batMagSafeLEDIdxSig := ui.NewSignal(magSafeLEDToIdx(batCfg.MagSafeLED))
 	batCalMinIdxSig := ui.NewSignal(calMinToIdx(batCfg.CalibrationMin))
+	batCalRemindIdxSig := ui.NewSignal(calRemindToIdx(batCfg.CalibrationRemindDays))
 	batLastCalAtSig := ui.NewSignal(batCfg.LastCalibratedAt)
 	batHelperBusySig := ui.NewSignal(false)
 	batHelperErrSig := ui.NewSignal("")
@@ -1441,7 +711,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			SailingDelta:     idxToSailingDelta(batSailingIdxSig.Peek()),
 			AutoDischarge:    batAutoDischargeSig.Peek(),
 			MagSafeLED:       idxToMagSafeLED(batMagSafeLEDIdxSig.Peek()),
-			CalibrationMin:   idxToCalMin(batCalMinIdxSig.Peek()),
+			CalibrationMin:        idxToCalMin(batCalMinIdxSig.Peek()),
+			CalibrationRemindDays: idxToCalRemind(batCalRemindIdxSig.Peek()),
 			LastCalibratedAt: a.state().cfg.Battery.LastCalibratedAt,
 			MenuBarStyle:     a.state().cfg.Battery.MenuBarStyle,
 		})
@@ -1594,6 +865,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			ButtonsEnabled:       buttonsEnabledSig.Peek(),
 			Buttons:              cloneButtonRules(buttonsSig.Peek()),
 			ReverseScroll:        reverseScrollSig.Peek(),
+			SmoothScroll:         smoothScrollSig.Peek(),
 			ScrollSpeed:          scrollSpeedOptions[scrollSpeedIdxSig.Peek()],
 			MouseProfiles:        gesture.CloneMouseProfiles(mouseProfilesSig.Peek()),
 			SwitcherShortcut:     switcherShortcutSig.Peek(),
@@ -1676,6 +948,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		excludedSig.Set(cloneExcluded(next.Excluded))
 		buttonsEnabledSig.Set(next.ButtonsEnabled)
 		reverseScrollSig.Set(next.ReverseScroll)
+		smoothScrollSig.Set(next.SmoothScroll)
 		scrollSpeedIdxSig.Set(scrollSpeedToIdx(next.ScrollSpeed))
 		switcherShortcutSig.Set(next.SwitcherShortcut)
 		mode := next.SwitcherShortcutMode
@@ -1719,6 +992,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		excludedSig.Set(cloneExcluded(next.Excluded))
 		buttonsEnabledSig.Set(next.ButtonsEnabled)
 		reverseScrollSig.Set(next.ReverseScroll)
+		smoothScrollSig.Set(next.SmoothScroll)
 		scrollSpeedIdxSig.Set(scrollSpeedToIdx(next.ScrollSpeed))
 		switcherShortcutSig.Set(next.SwitcherShortcut)
 		mode := next.SwitcherShortcutMode
@@ -1829,6 +1103,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 				IsLogitech:     liveInfo.IsLogitech,
 				ReverseScroll:  reverseScrollSig.Peek(),
 				ScrollSpeed:    scrollSpeedOptions[scrollSpeedIdxSig.Peek()],
+				SmoothScroll:   smoothScrollSig.Peek(),
 				ButtonsEnabled: buttonsEnabledSig.Peek(),
 				Buttons:        initBtns,
 			})
@@ -4201,6 +3476,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 
 											// Scroll wheel card
 											revSig := ui.NewSignal(false)
+											smoothSig := ui.NewSignal(false)
 											speedIdxSig := ui.NewSignal(1)
 											btnsEnSig := ui.NewSignal(true)
 											syncingRightPane := false
@@ -4208,8 +3484,15 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											ui.Effect(func() {
 												sel := mouseSelectedKeySig.Get()
 												rev, sp, btnsEn, _, _ := resolveMouseUI(sel)
+												sm := smoothScrollSig.Get()
+												if strings.TrimSpace(sel) != "" {
+													if prof, ok := gesture.FindMouseProfile(mouseProfilesSig.Get(), sel); ok {
+														sm = prof.SmoothScroll
+													}
+												}
 												syncingRightPane = true
 												revSig.Set(rev)
+												smoothSig.Set(sm)
 												speedIdxSig.Set(scrollSpeedToIdx(sp))
 												btnsEnSig.Set(btnsEn)
 												syncingRightPane = false
@@ -4231,6 +3514,34 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														mutateSelectedMouse(mouseSelectedKeySig.Peek(), func(rev *bool, _ *float64, _ *bool, _ *[]gesture.ButtonRule) {
 															*rev = want
 														})
+													})
+												})
+
+												settingsRow("平滑滚动", "将外接鼠标离散滚轮插值为丝滑像素滚动", func() {
+													ui.Switch(smoothSig, "").Label("平滑滚动").OnChange(func() {
+														if syncingRightPane {
+															return
+														}
+														want := smoothSig.Peek()
+														sel := strings.TrimSpace(mouseSelectedKeySig.Peek())
+														if sel == "" {
+															syncingGeneral = true
+															smoothScrollSig.Set(want)
+															syncingGeneral = false
+															persistConfig()
+															return
+														}
+														// Ensure profile exists via mutateSelectedMouse, then set SmoothScroll.
+														mutateSelectedMouse(sel, func(_ *bool, _ *float64, _ *bool, _ *[]gesture.ButtonRule) {})
+														list := gesture.CloneMouseProfiles(mouseProfilesSig.Peek())
+														for i := range list {
+															if strings.EqualFold(strings.TrimSpace(list[i].Product), sel) {
+																list[i].SmoothScroll = want
+																break
+															}
+														}
+														mouseProfilesSig.Set(list)
+														persistConfig()
 													})
 												})
 
@@ -5239,6 +4550,8 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 												prox = "距离较远"
 											case "away":
 												prox = "信号丢失"
+											case "safe_wifi":
+												prox = "安全 Wi-Fi"
 											}
 											return fmt.Sprintf("%s  ·  设备：%s  ·  状态：%s (%s)", bt, dev, prox, st.SignalMode)
 										}).Style(s.Width(0), s.Grow(1), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
@@ -5323,6 +4636,35 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 													})
 													ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 														ui.Text(fmt.Sprintf("%d dBm", d.RSSI)).Style(s.FontSize(11), settingsMonoFont(), s.TextColor(s.Palette.TextMuted))
+														isExtra := false
+														for _, ex := range bleExtraDevicesSig.Get() {
+															if strings.EqualFold(ex.ID, d.ID) {
+																isExtra = true
+																break
+															}
+														}
+														if !selected {
+															extraLabel := "设为备用"
+															if isExtra {
+																extraLabel = "移除备用"
+															}
+															ui.Button(extraLabel).OnClick(func() {
+																cur := append([]ble.BeaconDevice(nil), bleExtraDevicesSig.Peek()...)
+																if isExtra {
+																	next := make([]ble.BeaconDevice, 0, len(cur))
+																	for _, ex := range cur {
+																		if !strings.EqualFold(ex.ID, d.ID) {
+																			next = append(next, ex)
+																		}
+																	}
+																	cur = next
+																} else {
+																	cur = append(cur, ble.BeaconDevice{ID: d.ID, Name: d.Name})
+																}
+																bleExtraDevicesSig.Set(cur)
+																persistBLE()
+															})
+														}
 														btnLabel := "选择"
 														if selected {
 															btnLabel = "已选择"
@@ -5336,6 +4678,133 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 															}
 															refreshBLE()
 														})
+													})
+												})
+											}
+										})
+									})
+									ui.Dynamic(func() {
+										extras := bleExtraDevicesSig.Get()
+										if len(extras) == 0 {
+											return
+										}
+										ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+											hairline()
+											ui.Text("额外绑定设备（任一靠近即可解锁）").Style(s.FontSize(11.5), s.FontWeight(s.Medium))
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+												ui.Text("多设备锁屏策略").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+												ui.Segmented(bleMultiLockModeIdxSig, "任一离开即锁", "仅主设备锁", "全部离开才锁").Label("多设备锁屏策略").OnChange(func() {
+													persistBLE()
+												})
+											})
+											ui.Text(func() string {
+												switch bleMultiLockModeIdxSig.Get() {
+												case 1:
+													return "仅当主设备离开时锁屏；备用设备仅用于在主设备未靠近时辅助解锁。"
+												case 2:
+													return "所有已绑定设备都离开后才触发锁屏，适合防止单个设备蓝牙断流误锁。"
+												default:
+													return "仅监控本轮解锁后在场的设备：任一离开即锁屏，并自动忽略留在桌上的设备防误解锁。"
+												}
+											}).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+											for _, ex := range extras {
+												exItem := ex
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(6, 10), s.Radius(8), s.Background(settingsFlatRowBg)).Children(func() {
+													ui.Text(exItem.Name).Style(s.FontSize(12), s.FontWeight(s.Medium))
+													ui.Button("移除").OnClick(func() {
+														cur := bleExtraDevicesSig.Peek()
+														next := make([]ble.BeaconDevice, 0, len(cur))
+														for _, item := range cur {
+															if !strings.EqualFold(item.ID, exItem.ID) {
+																next = append(next, item)
+															}
+														}
+														bleExtraDevicesSig.Set(next)
+														persistBLE()
+													})
+												})
+											}
+										})
+									})
+								})
+
+								// Card 2.5: Wi-Fi Safe Zone
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Background(s.Palette.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border),
+									s.Radius(10),
+									s.Padding(12, 14),
+									s.Gap(8),
+								).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
+											ui.Text("Wi-Fi 安全区").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+											ui.Text("连接到指定 Wi-Fi 时暂停离开自动锁屏（适用于家中或安全办公网络）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Show(func() bool { return bleCurrentSSIDSig.Get() != "" }, func() {
+											ui.Button(func() string {
+												return "添加当前：" + bleCurrentSSIDSig.Get()
+											}).OnClick(func() {
+												cur := strings.TrimSpace(bleCurrentSSIDSig.Peek())
+												if cur == "" {
+													return
+												}
+												list := append([]string(nil), bleSafeWiFiSSIDsSig.Peek()...)
+												list = append(list, cur)
+												bleSafeWiFiSSIDsSig.Set(ble.NormalizeConfig(ble.Config{SafeWiFiSSIDs: list}).SafeWiFiSSIDs)
+												persistBLE()
+											})
+										})
+									})
+									ui.Show(func() bool { return bleLocAuthSig.Get() != "authorized" }, func() {
+										settingsWarningBanner("macOS 需要「定位服务」权限才能读取当前 Wi-Fi 名称，请在系统设置中开启", func() {
+											ui.Button("打开定位设置").OnClick(func() {
+												if a.gestureSvc != nil {
+													_ = a.gestureSvc.OpenLocationSettings()
+												}
+											})
+											ui.Button("刷新").OnClick(func() {
+												refreshBLE()
+											})
+										})
+									})
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+										ui.TextInput(bleWiFiInputSig).Placeholder("输入 Wi-Fi 名称 (SSID)").Style(s.Width(0), s.Grow(1))
+										ui.Button("添加").OnClick(func() {
+											val := strings.TrimSpace(bleWiFiInputSig.Peek())
+											if val == "" {
+												return
+											}
+											list := append([]string(nil), bleSafeWiFiSSIDsSig.Peek()...)
+											list = append(list, val)
+											bleSafeWiFiSSIDsSig.Set(ble.NormalizeConfig(ble.Config{SafeWiFiSSIDs: list}).SafeWiFiSSIDs)
+											bleWiFiInputSig.Set("")
+											persistBLE()
+										})
+									})
+									ui.Dynamic(func() {
+										ssids := bleSafeWiFiSSIDsSig.Get()
+										if len(ssids) == 0 {
+											ui.Text("暂未添加安全 Wi-Fi").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+											return
+										}
+										ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+											for _, ssid := range ssids {
+												sName := ssid
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(6, 10), s.Radius(8), s.Background(settingsFlatRowBg)).Children(func() {
+													ui.Text(sName).Style(s.FontSize(12), s.FontWeight(s.Medium))
+													ui.Button("移除").OnClick(func() {
+														cur := bleSafeWiFiSSIDsSig.Peek()
+														next := make([]string, 0, len(cur))
+														for _, item := range cur {
+															if !strings.EqualFold(item, sName) {
+																next = append(next, item)
+															}
+														}
+														bleSafeWiFiSSIDsSig.Set(next)
+														persistBLE()
 													})
 												})
 											}
@@ -6349,6 +5818,12 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 											persistBatteryConfig()
 										})
 									})
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+										ui.Text("定时校准提醒").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+										ui.Segmented(batCalRemindIdxSig, "关闭", "14 天", "30 天", "60 天").Label("定时校准提醒").Disabled(noBattery).OnChange(func() {
+											persistBatteryConfig()
+										})
+									})
 									ui.Text(func() string {
 										ts := batLastCalAtSig.Get()
 										status := battery.CalibrationPhaseLabel(batCalPhaseSig.Get())
@@ -6395,6 +5870,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 									})
 								})
 							})
+
+							// Global shortcuts overview card
+							shortcutsOverviewCard(a, tabSig)
 
 							// Screen clean & keyboard lock card
 							settingsCardRaw(func() {
@@ -6583,6 +6061,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 														batAutoDischargeSig.Set(ib.AutoDischarge)
 														batMagSafeLEDIdxSig.Set(magSafeLEDToIdx(ib.MagSafeLED))
 														batCalMinIdxSig.Set(calMinToIdx(ib.CalibrationMin))
+														batCalRemindIdxSig.Set(calRemindToIdx(ib.CalibrationRemindDays))
 														batLastCalAtSig.Set(ib.LastCalibratedAt)
 														a.setBatteryConfig(ib)
 														ikm := keymap.NormalizeConfig(imported.Keymap)
@@ -6718,7 +6197,16 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 					func() {
 						ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Gap(10)).Children(func() {
 							settingsPageHeader("菜单栏", "选择常驻指标、排列方式和浮窗操作", nil)
-							menuPage.view(monitorEnabledSig)
+							menuSubTabSig := ui.NewSignal(0)
+							ui.Segmented(menuSubTabSig, "菜单栏显示", "控制中心编排").FillEqually().Label("菜单栏分类").Style(s.NoShrink(true))
+							ui.TabPanels(menuSubTabSig,
+								func() {
+									menuPage.view(monitorEnabledSig)
+								},
+								func() {
+									controlCenterSectionsEditor(st.cfg.ControlCenter, a.setControlCenterConfig)
+								},
+							).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
 						})
 					},
 				).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
@@ -6832,242 +6320,3 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	}
 }
 
-func formatDisplayResLabel(w, h int, hiDPI bool) string {
-	if w <= 0 || h <= 0 {
-		return "未知"
-	}
-	if hiDPI {
-		return fmt.Sprintf("%d×%d (HiDPI)", w, h)
-	}
-	return fmt.Sprintf("%d×%d", w, h)
-}
-
-func formatDisplayHzLabel(hz float64) string {
-	if hz <= 0 {
-		return "默认"
-	}
-	return fmt.Sprintf("%.0f Hz", math.Round(hz))
-}
-
-func computeDisplayCanvasRects(list []gesturemod.DisplayInfo, dragOrigins map[uint32][2]int, bounds ui.Rect) (map[uint32]ui.Rect, float32) {
-	out := make(map[uint32]ui.Rect, len(list))
-	if len(list) == 0 || bounds.W <= 32 || bounds.H <= 32 {
-		return out, 1
-	}
-	type vRect struct {
-		id         uint32
-		x, y, w, h float64
-	}
-	var vRects []vRect
-	maxEnabledRight := 0.0
-	hasEnabled := false
-	for _, d := range list {
-		if d.Enabled && d.Width > 0 && d.Height > 0 {
-			hasEnabled = true
-			ox := d.OriginX
-			if pos, ok := dragOrigins[d.DisplayID]; ok {
-				ox = pos[0]
-			}
-			r := float64(ox + d.Width)
-			if r > maxEnabledRight {
-				maxEnabledRight = r
-			}
-		}
-	}
-	disabledOffsetX := 0.0
-	if hasEnabled {
-		disabledOffsetX = maxEnabledRight + 160
-	}
-	for _, d := range list {
-		if d.Enabled && d.Width > 0 && d.Height > 0 {
-			ox, oy := d.OriginX, d.OriginY
-			if pos, ok := dragOrigins[d.DisplayID]; ok {
-				ox, oy = pos[0], pos[1]
-			}
-			vRects = append(vRects, vRect{id: d.DisplayID, x: float64(ox), y: float64(oy), w: float64(d.Width), h: float64(d.Height)})
-		} else {
-			w, h := 1280.0, 800.0
-			vRects = append(vRects, vRect{id: d.DisplayID, x: disabledOffsetX, y: 0, w: w, h: h})
-			disabledOffsetX += w + 120
-		}
-	}
-
-	minX, minY := vRects[0].x, vRects[0].y
-	maxX, maxY := vRects[0].x+vRects[0].w, vRects[0].y+vRects[0].h
-	for _, vr := range vRects[1:] {
-		if vr.x < minX {
-			minX = vr.x
-		}
-		if vr.y < minY {
-			minY = vr.y
-		}
-		if vr.x+vr.w > maxX {
-			maxX = vr.x + vr.w
-		}
-		if vr.y+vr.h > maxY {
-			maxY = vr.y + vr.h
-		}
-	}
-
-	totalW := maxX - minX
-	totalH := maxY - minY
-	if totalW <= 0 {
-		totalW = 1
-	}
-	if totalH <= 0 {
-		totalH = 1
-	}
-	pad := 18.0
-	scaleX := (float64(bounds.W) - 2*pad) / totalW
-	scaleY := (float64(bounds.H) - 2*pad) / totalH
-	scale := scaleX
-	if scaleY < scale {
-		scale = scaleY
-	}
-	if scale <= 0 {
-		scale = 0.05
-	}
-	offsetX := float64(bounds.X) + (float64(bounds.W)-totalW*scale)/2 - minX*scale
-	offsetY := float64(bounds.Y) + (float64(bounds.H)-totalH*scale)/2 - minY*scale
-
-	for _, vr := range vRects {
-		out[vr.id] = ui.Rect{
-			X: float32(offsetX + vr.x*scale),
-			Y: float32(offsetY + vr.y*scale),
-			W: float32(math.Max(28, vr.w*scale)),
-			H: float32(math.Max(20, vr.h*scale)),
-		}
-	}
-	return out, float32(scale)
-}
-
-func snapDisplayOrigin(dragID uint32, ox, oy int, list []gesturemod.DisplayInfo) (int, int) {
-	var dragW, dragH int
-	for _, d := range list {
-		if d.DisplayID == dragID {
-			dragW, dragH = d.Width, d.Height
-			break
-		}
-	}
-	if dragW <= 0 || dragH <= 0 {
-		return ox, oy
-	}
-	const snapThresh = 60
-	bestX, bestY := ox, oy
-	bestDX, bestDY := snapThresh+1, snapThresh+1
-
-	for _, other := range list {
-		if !other.Enabled || other.DisplayID == dragID || other.Width <= 0 || other.Height <= 0 {
-			continue
-		}
-		xCandidates := []int{
-			other.OriginX,
-			other.OriginX + other.Width,
-			other.OriginX - dragW,
-			other.OriginX + other.Width - dragW,
-		}
-		for _, cx := range xCandidates {
-			if diff := absInt(ox - cx); diff < bestDX {
-				bestDX = diff
-				bestX = cx
-			}
-		}
-		yCandidates := []int{
-			other.OriginY,
-			other.OriginY + other.Height,
-			other.OriginY - dragH,
-			other.OriginY + other.Height - dragH,
-		}
-		for _, cy := range yCandidates {
-			if diff := absInt(oy - cy); diff < bestDY {
-				bestDY = diff
-				bestY = cy
-			}
-		}
-	}
-	return bestX, bestY
-}
-
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
-}
-
-var conflictingMouseProcessMap = map[string]string{
-	"logioptionsplus_agent": "Logi Options+",
-	"logioptionsplus":       "Logi Options+",
-	"logimgrdaemon":         "Logitech Options",
-	"logi options":          "Logitech Options",
-	"logitech options":      "Logitech Options",
-	"lghub_agent":           "Logitech G HUB",
-	"lghub":                 "Logitech G HUB",
-	"mac mouse fix helper":  "Mac Mouse Fix",
-	"mac mouse fix":         "Mac Mouse Fix",
-	"bettermouse":           "BetterMouse",
-	"linearmouse":           "LinearMouse",
-	"mos":                   "Mos",
-	"steermouse":            "SteerMouse",
-	"steermousemanager":     "SteerMouse",
-	"bettertouchtool":       "BetterTouchTool",
-	"karabiner_grabber":     "Karabiner-Elements",
-	"karabiner-elements":    "Karabiner-Elements",
-}
-
-func parseConflictingMouseApps(psOutput string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	for _, rawLine := range strings.Split(psOutput, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
-			continue
-		}
-		base := strings.ToLower(filepath.Base(line))
-		if name, ok := conflictingMouseProcessMap[base]; ok && !seen[name] {
-			seen[name] = true
-			out = append(out, name)
-		}
-	}
-	return out
-}
-
-func detectConflictingMouseApps() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-Axo", "comm=").Output()
-	if err != nil {
-		return nil
-	}
-	return parseConflictingMouseApps(string(out))
-}
-
-func magSafeLEDToIdx(mode string) int {
-	switch mode {
-	case battery.MagSafeLEDAuto:
-		return 1
-	case battery.MagSafeLEDGreen:
-		return 2
-	case battery.MagSafeLEDAmber:
-		return 3
-	case battery.MagSafeLEDOff:
-		return 4
-	default:
-		return 0
-	}
-}
-
-func idxToMagSafeLED(idx int) string {
-	switch idx {
-	case 1:
-		return battery.MagSafeLEDAuto
-	case 2:
-		return battery.MagSafeLEDGreen
-	case 3:
-		return battery.MagSafeLEDAmber
-	case 4:
-		return battery.MagSafeLEDOff
-	default:
-		return battery.MagSafeLEDSystem
-	}
-}

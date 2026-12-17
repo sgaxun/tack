@@ -17,7 +17,8 @@ final class SelectionSession {
     var singleRightAction = "none"
     var doubleRightAction = "cancel"
     private var pendingRightClick: DispatchWorkItem?
-    private var qrOnly = false
+    enum CaptureMode { case normal, qr, ocr }
+    private var captureMode: CaptureMode = .normal
     private var shadow = false
     private var windowSelected = false
     private var windowSource: SelectionDisplay?
@@ -48,11 +49,11 @@ final class SelectionSession {
     init() {}
 
     func start(cursor: Bool, crosshair: Bool, magnifier: Bool, hint: Bool,
-               shadow: Bool, qrOnly: Bool = false, restoring rect: CGRect? = nil, excluding shelfIDs: Set<CGWindowID> = []) {
+               shadow: Bool, mode: CaptureMode = .normal, restoring rect: CGRect? = nil, excluding shelfIDs: Set<CGWindowID> = []) {
         close()
         self.cursor = cursor
         self.shadow = shadow
-        self.qrOnly = qrOnly
+        self.captureMode = mode
         observeScreens()
         pending = Task { [weak self] in
             do {
@@ -159,7 +160,7 @@ final class SelectionSession {
         editing = false
         space = false
         saveOnSpaceUp = false
-        qrOnly = false
+        captureMode = .normal
         cancelPendingRightClick()
         drag = nil
         hover = nil
@@ -416,7 +417,8 @@ final class SelectionSession {
     }
 
     private func show(_ image: CGImage) {
-        if qrOnly { end("qr", image); return }
+        if captureMode == .qr { end("qr", image); return }
+        if captureMode == .ocr { end("ocr", image); return }
         func coverage(_ panel: SelectionPanel) -> CGFloat {
             let rect = panel.frame.intersection(selection)
             return rect.width * rect.height

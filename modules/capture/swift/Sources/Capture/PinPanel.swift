@@ -191,6 +191,7 @@ final class PinPanel: NSPanel {
         item("自动吸附", "snap", checked: state.snap == true)
         menu.addItem(.separator())
         item("识别二维码", "qr")
+        item("识别文字 (OCR)", "ocr")
         item("标注", "edit", "e")
         item("拷贝", "copy", "c")
         item("保存", "save", "s")

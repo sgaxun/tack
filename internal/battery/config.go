@@ -54,8 +54,9 @@ type Config struct {
 	SailingEnabled   bool   `json:"sailingEnabled"`
 	SailingDelta     int    `json:"sailingDelta"`
 	AutoDischarge    bool   `json:"autoDischarge"`
-	CalibrationMin   int    `json:"calibrationMin"`
-	LastCalibratedAt int64  `json:"lastCalibratedAt,omitempty"`
+	CalibrationMin        int    `json:"calibrationMin"`
+	CalibrationRemindDays int    `json:"calibrationRemindDays,omitempty"`
+	LastCalibratedAt      int64  `json:"lastCalibratedAt,omitempty"`
 	MenuBarStyle     string `json:"menuBarStyle,omitempty"`
 	MagSafeLED       string `json:"magSafeLED,omitempty"`
 }
@@ -112,6 +113,19 @@ func NormalizeConfig(cfg Config) Config {
 	case MagSafeLEDSystem, MagSafeLEDAuto, MagSafeLEDGreen, MagSafeLEDAmber, MagSafeLEDOff:
 	default:
 		cfg.MagSafeLED = MagSafeLEDSystem
+	}
+	switch cfg.CalibrationRemindDays {
+	case 0, 14, 30, 60:
+	default:
+		if cfg.CalibrationRemindDays < 14 {
+			cfg.CalibrationRemindDays = 0
+		} else if cfg.CalibrationRemindDays < 30 {
+			cfg.CalibrationRemindDays = 14
+		} else if cfg.CalibrationRemindDays < 60 {
+			cfg.CalibrationRemindDays = 30
+		} else {
+			cfg.CalibrationRemindDays = 60
+		}
 	}
 	return cfg
 }
@@ -337,6 +351,19 @@ func sailingDelta(cfg Config) int {
 	if !cfg.SailingEnabled {
 		return 0
 	}
+	switch cfg.CalibrationRemindDays {
+	case 0, 14, 30, 60:
+	default:
+		if cfg.CalibrationRemindDays < 14 {
+			cfg.CalibrationRemindDays = 0
+		} else if cfg.CalibrationRemindDays < 30 {
+			cfg.CalibrationRemindDays = 14
+		} else if cfg.CalibrationRemindDays < 60 {
+			cfg.CalibrationRemindDays = 30
+		} else {
+			cfg.CalibrationRemindDays = 60
+		}
+	}
 	return cfg.SailingDelta
 }
 
@@ -413,4 +440,24 @@ func ResolveMagSafeLEDCode(cfg Config, info LiveInfo, trayState string) byte {
 	default:
 		return MagSafeCodeSystem
 	}
+}
+
+// DaysSinceCalibration returns whole days elapsed since LastCalibratedAt, or -1 if never calibrated.
+func DaysSinceCalibration(cfg Config, now int64) int {
+	if cfg.LastCalibratedAt <= 0 || now <= cfg.LastCalibratedAt {
+		if cfg.LastCalibratedAt <= 0 {
+			return -1
+		}
+		return 0
+	}
+	return int((now - cfg.LastCalibratedAt) / 86400)
+}
+
+// NeedsCalibrationReminder reports whether a periodic battery calibration reminder is due.
+func NeedsCalibrationReminder(cfg Config, now int64) bool {
+	cfg = NormalizeConfig(cfg)
+	if !cfg.Enabled || cfg.CalibrationRemindDays <= 0 || cfg.LastCalibratedAt <= 0 {
+		return false
+	}
+	return now-cfg.LastCalibratedAt >= int64(cfg.CalibrationRemindDays)*86400
 }

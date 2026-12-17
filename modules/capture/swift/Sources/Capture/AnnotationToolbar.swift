@@ -191,6 +191,7 @@ final class AnnotationToolbar: NSView {
         }
         for (key, title, symbol, shortcut) in [
             ("scroll", "滚动截图", "arrow.down.square", nil), ("qr", "识别二维码", "qrcode", nil),
+            ("ocr", "识别文字", "text.viewfinder", nil),
             ("more", "更多", "ellipsis", nil), ("pin", "钉至桌面", "pin", "P"),
             ("cancel", "取消", "xmark", "Esc"), ("finish", "完成", "checkmark", "↩")
         ] {
@@ -199,7 +200,7 @@ final class AnnotationToolbar: NSView {
             button.identifier = NSUserInterfaceItemIdentifier(key)
             button.action = #selector(performButton(_:))
             if key == "cancel" { button.contentTintColor = .systemRed }
-            if key == "scroll" || key == "qr" { tools.append(button) }
+            if key == "scroll" || key == "qr" || key == "ocr" { tools.append(button) }
             else { actions.append(button) }
         }
         grip.setAccessibilityLabel("拖动工具条")

@@ -50,6 +50,7 @@ final class ShelfView: NSView, NSDraggingSource {
     private static let actions = [
         ("copy", "复制", "doc.on.doc"), ("save", "保存", "square.and.arrow.down"),
         ("pin", "置顶", "pin"), ("edit", "编辑", "pencil"), ("qr", "识别二维码", "qrcode"),
+        ("ocr", "识别文字", "text.viewfinder"),
         ("all", "全选", "checkmark.circle"), ("remove", "移除所选", "trash"),
         ("hide", "隐藏拖放架", "xmark")
     ]

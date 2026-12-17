@@ -50,7 +50,7 @@ final class CaptureService: Service {
     func run(action: String) {
         guard let o = options, !stopped, !active else { return }
         switch action {
-        case "capture", "qr", "captureHotkey", "qrHotkey":
+        case "capture", "qr", "ocr", "captureHotkey", "qrHotkey", "ocrHotkey":
             guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
                 let alert = NSAlert()
                 alert.messageText = "截图需要屏幕录制权限"
@@ -70,15 +70,17 @@ final class CaptureService: Service {
             results.hide()
             shelf.suspend(true, untilCovered: !shelfIDs.isEmpty)
             active = true
+            let mode: SelectionSession.CaptureMode = action.hasPrefix("qr") ? .qr : (action.hasPrefix("ocr") ? .ocr : .normal)
             // A plain shortcut has no menu to dismiss. Freeze before the desktop moves.
             DispatchQueue.main.asyncAfter(deadline: .now() + (needsDismissal ? 0.12 : 0)) { [weak self] in
                 guard let self, !self.stopped, self.active else { return }
                 self.selection.start(cursor: o.cursor, crosshair: o.crosshair, magnifier: o.magnifier,
-                                     hint: o.hint, shadow: o.shadow, qrOnly: action.hasPrefix("qr"), excluding: shelfIDs)
+                                     hint: o.hint, shadow: o.shadow, mode: mode, excluding: shelfIDs)
             }
-        case "pin", "clipboardQR":
+        case "pin", "clipboardQR", "clipboardOCR":
             guard let image = ImageExporter.clipboardImage() else { report("剪贴板中没有图片"); return }
-            perform(action == "pin" ? "pin" : "qr", image)
+            let target = action == "pin" ? "pin" : (action == "clipboardOCR" ? "ocr" : "qr")
+            perform(target, image)
         case "toggle": pins.toggle()
         case "unlock": pins.unlockAll()
         case "shelf": shelf.toggle()
@@ -118,7 +120,7 @@ final class CaptureService: Service {
             if action == "error" { report("无法获取截图，请检查屏幕录制权限和显示器连接") }
             return
         }
-        if action == "qr" { active = false; perform("qr", output); return }
+        if action == "qr" || action == "ocr" { active = false; perform(action, output); return }
         let resolved: String
         if action == "finish" {
             switch o.doubleLeftAction {
@@ -183,12 +185,28 @@ final class CaptureService: Service {
                     guard let self, !Task.isCancelled else { return }
                     if values.isEmpty { self.report("未识别到二维码，请保留二维码周围的白边") }
                     else {
-                        self.results.show(values, image: image) { [weak self] source in
+                        self.results.show(values, mode: .qr, image: image) { [weak self] source in
                             self?.perform("qr", source)
                         }
                     }
                 } catch {
                     if !Task.isCancelled { self?.report("二维码识别失败", detail: error.localizedDescription) }
+                }
+            }
+        case "ocr":
+            scanning?.cancel()
+            scanning = Task { [weak self] in
+                do {
+                    let values = try await Task.detached { try OCR.recognize(image) }.value
+                    guard let self, !Task.isCancelled else { return }
+                    if values.isEmpty { self.report("未识别到文字") }
+                    else {
+                        self.results.show(values, mode: .ocr, image: image) { [weak self] source in
+                            self?.perform("ocr", source)
+                        }
+                    }
+                } catch {
+                    if !Task.isCancelled { self?.report("文字识别失败", detail: error.localizedDescription) }
                 }
             }
         default: break

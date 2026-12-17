@@ -364,10 +364,10 @@ func TestSystemActionDefaultsAndMigration(t *testing.T) {
 	}
 	opts := SystemActionOptions()
 	labels := SystemActionLabels()
-	if len(opts) != 38 || len(labels) != len(opts) {
-		t.Fatalf("expected 38 system actions, got %d opts / %d labels", len(opts), len(labels))
+	if len(opts) != 39 || len(labels) != len(opts) {
+		t.Fatalf("expected 39 system actions, got %d opts / %d labels", len(opts), len(labels))
 	}
-	for _, id := range []string{"capture_capture", "capture_pin", "capture_toggle", "capture_shelf", "capture_qr"} {
+	for _, id := range []string{"capture_capture", "capture_pin", "capture_toggle", "capture_shelf", "capture_qr", "capture_ocr"} {
 		if label := FormatSystemAction(id); label == "" || label == id {
 			t.Errorf("missing action label for %s", id)
 		}

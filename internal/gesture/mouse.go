@@ -16,6 +16,7 @@ type MouseProfile struct {
 	IsLogitech     bool         `json:"isLogitech,omitempty"`
 	ReverseScroll  bool         `json:"reverseScroll,omitempty"`
 	ScrollSpeed    float64      `json:"scrollSpeed,omitempty"`
+	SmoothScroll   bool         `json:"smoothScroll,omitempty"`
 	ButtonsEnabled bool         `json:"buttonsEnabled"`
 	Buttons        []ButtonRule `json:"buttons,omitempty"`
 }

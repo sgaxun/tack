@@ -13,6 +13,7 @@ type Config struct {
 	ToggleShortcut    string `json:"toggleShortcut"`
 	ShelfShortcut     string `json:"shelfShortcut"`
 	QRShortcut        string `json:"qrShortcut"`
+	OCRShortcut       string `json:"ocrShortcut"`
 	Directory         string `json:"directory"`
 	Format            string `json:"format"`
 	Prefix            string `json:"prefix"`

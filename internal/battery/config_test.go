@@ -263,3 +263,25 @@ func TestDaemonStatusSailingSupported(t *testing.T) {
 		}
 	}
 }
+
+func TestCalibrationReminder(t *testing.T) {
+	now := int64(1_700_000_000)
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.CalibrationRemindDays = 30
+	cfg.LastCalibratedAt = now - 29*86400
+	if NeedsCalibrationReminder(cfg, now) {
+		t.Fatal("should not trigger before 30 days")
+	}
+	cfg.LastCalibratedAt = now - 30*86400
+	if !NeedsCalibrationReminder(cfg, now) {
+		t.Fatal("should trigger at 30 days")
+	}
+	if d := DaysSinceCalibration(cfg, now); d != 30 {
+		t.Fatalf("DaysSinceCalibration = %d, want 30", d)
+	}
+	cfg.CalibrationRemindDays = 0
+	if NeedsCalibrationReminder(cfg, now) {
+		t.Fatal("should not trigger when disabled")
+	}
+}

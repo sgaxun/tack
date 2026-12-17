@@ -7,7 +7,9 @@
     "minimumSystemVersion": "14.0",
     "infoPlist": {
       "LSUIElement": true,
-      "NSBluetoothAlwaysUsageDescription": "Tack 需要蓝牙权限以监测附近设备距离，实现离开自动锁屏与靠近自动解锁。"
+      "NSBluetoothAlwaysUsageDescription": "Tack 需要蓝牙权限以监测附近设备距离，实现离开自动锁屏与靠近自动解锁。",
+      "NSLocationUsageDescription": "Tack 需要定位服务权限以读取当前连接的 Wi-Fi 名称（SSID），用于判断是否处于 Wi-Fi 安全区，不会收集或上传您的位置信息。",
+      "NSLocationWhenInUseUsageDescription": "Tack 需要定位服务权限以读取当前连接的 Wi-Fi 名称（SSID），用于判断是否处于 Wi-Fi 安全区，不会收集或上传您的位置信息。"
     }
   }
 }

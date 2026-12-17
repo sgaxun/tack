@@ -1,19 +1,143 @@
 import AppKit
 import Carbon
 import CoreBluetooth
+import CoreLocation
+import CoreWLAN
 import Foundation
 import IOKit.pwr_mgt
 import Security
 
-final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @unchecked Sendable {
+internal struct BLEMultiDeviceTracker {
+    private(set) var seenNearInSession: Set<String> = []
+    private(set) var stationaryAtLock: Set<String> = []
+
+    mutating func resetSession() {
+        seenNearInSession.removeAll()
+        stationaryAtLock.removeAll()
+    }
+
+    mutating func clearStationary(id: String) {
+        let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !key.isEmpty {
+            stationaryAtLock.remove(key)
+        }
+    }
+
+    mutating func pruneTimedOutStationary(
+        signals: [String: (rssi: Int, at: Date, mode: String)],
+        now: Date,
+        timeoutSec: Int
+    ) {
+        let window = TimeInterval(max(1, timeoutSec))
+        stationaryAtLock = stationaryAtLock.filter { key in
+            guard let sig = signals[key] else { return false }
+            return now.timeIntervalSince(sig.at) < window
+        }
+    }
+
+    mutating func recordSample(id: String, rssi: Int, lockRSSI: Int, unlockRSSI: Int, isLocked: Bool) {
+        let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        if !isLocked {
+            if rssi > lockRSSI {
+                seenNearInSession.insert(key)
+            }
+        } else {
+            if rssi <= lockRSSI || rssi < unlockRSSI - 8 {
+                stationaryAtLock.remove(key)
+            }
+        }
+    }
+
+    func canUnlock(deviceID: String, rssi: Int, unlockRSSI: Int) -> Bool {
+        let key = deviceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty, rssi >= unlockRSSI else { return false }
+        return !stationaryAtLock.contains(key)
+    }
+
+    func isAwayOrFar(
+        id: String,
+        signals: [String: (rssi: Int, at: Date, mode: String)],
+        now: Date,
+        lockRSSI: Int,
+        timeoutSec: Int
+    ) -> Bool {
+        let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let sig = signals[key] else { return true }
+        let window = TimeInterval(max(1, timeoutSec))
+        if now.timeIntervalSince(sig.at) >= window {
+            return true
+        }
+        return sig.rssi <= lockRSSI
+    }
+
+    func shouldLock(
+        mode: String,
+        primaryID: String,
+        targetIDs: [String],
+        signals: [String: (rssi: Int, at: Date, mode: String)],
+        now: Date,
+        lockRSSI: Int,
+        timeoutSec: Int
+    ) -> Bool {
+        let targets = targetIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        guard !targets.isEmpty else { return false }
+
+        switch mode {
+        case "primary_only":
+            let pKey = primaryID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !pKey.isEmpty {
+                return isAwayOrFar(id: pKey, signals: signals, now: now, lockRSSI: lockRSSI, timeoutSec: timeoutSec)
+            }
+            return targets.allSatisfy { isAwayOrFar(id: $0, signals: signals, now: now, lockRSSI: lockRSSI, timeoutSec: timeoutSec) }
+        case "all_away":
+            return targets.allSatisfy { isAwayOrFar(id: $0, signals: signals, now: now, lockRSSI: lockRSSI, timeoutSec: timeoutSec) }
+        default: // "any_present"
+            let monitored = targets.filter { seenNearInSession.contains($0) }
+            let activeSet = monitored.isEmpty ? targets : monitored
+            return activeSet.contains { isAwayOrFar(id: $0, signals: signals, now: now, lockRSSI: lockRSSI, timeoutSec: timeoutSec) }
+        }
+    }
+
+    mutating func markLocked(
+        targetIDs: [String],
+        signals: [String: (rssi: Int, at: Date, mode: String)],
+        now: Date,
+        lockRSSI: Int,
+        unlockRSSI: Int,
+        timeoutSec: Int
+    ) {
+        stationaryAtLock.removeAll()
+        let targets = targetIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        guard targets.count > 1 else { return }
+        let window = TimeInterval(max(1, timeoutSec))
+        for key in targets {
+            guard let sig = signals[key], now.timeIntervalSince(sig.at) < window else { continue }
+            // Only mark devices genuinely sitting near/on the desk (>= unlockRSSI) as stationary.
+            if sig.rssi >= unlockRSSI {
+                stationaryAtLock.insert(key)
+            }
+        }
+        if stationaryAtLock.count >= targets.count {
+            stationaryAtLock.removeAll()
+        }
+    }
+}
+
+final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, CLLocationManagerDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let bleQueue = DispatchQueue(label: "dev.sgaxun.tack.ble", qos: .utility)
 
     private var centralManager: CBCentralManager?
+    private var locationManager: CLLocationManager?
     private var config = BLEConfig(
         enabled: false,
         deviceID: "",
         deviceName: "",
+        extraDeviceIDs: [],
+        extraDeviceNames: [],
+        multiDeviceLockMode: "any_present",
+        safeWiFiSSIDs: [],
         lockRSSI: -80,
         unlockRSSI: -60,
         minRSSI: -90,
@@ -32,6 +156,11 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
     private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
     private var scannedDevices: [UUID: BLEDeviceInfo] = [:]
     private var activePeripheral: CBPeripheral?
+    private var activePeripherals: [UUID: CBPeripheral] = [:]
+    private var deviceSignals: [String: (rssi: Int, at: Date, mode: String)] = [:]
+    private var multiTracker = BLEMultiDeviceTracker()
+    private var cachedWiFiSSID: String = ""
+    private var cachedWiFiAt: Date = .distantPast
     private var rssiTimer: DispatchSourceTimer?
     private var watchdogTimer: DispatchSourceTimer?
     private var lockDelayWorkItem: DispatchWorkItem?
@@ -108,7 +237,10 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         lock.lock()
         let prev = config
         config = cfg
-        deviceChanged = prev.deviceID != cfg.deviceID || prev.passiveMode != cfg.passiveMode
+        deviceChanged = prev.deviceID != cfg.deviceID ||
+            prev.extraDeviceIDs != cfg.extraDeviceIDs ||
+            prev.multiDeviceLockMode != cfg.multiDeviceLockMode ||
+            prev.passiveMode != cfg.passiveMode
         if cfg.enabled {
             shouldStartBLE = true
         } else if prev.enabled && !scanning {
@@ -119,9 +251,13 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
             lastSignalMode = "Idle"
             armedForAutoLock = false
             lastSignalAt = nil
+            deviceSignals.removeAll()
+            multiTracker.resetSession()
         } else if !prev.enabled || deviceChanged {
             armedForAutoLock = false
             lastSignalAt = nil
+            deviceSignals.removeAll()
+            multiTracker.resetSession()
             lastScreenUnlockAt = Date()
         }
         lock.unlock()
@@ -286,7 +422,123 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         lock.lock()
         let cfg = config
         lock.unlock()
-        performLock(cfg: cfg)
+        performLock(cfg: cfg, manual: true)
+    }
+
+    func locationAuthStatus() -> String {
+        let status: CLAuthorizationStatus
+        if let mgr = locationManager {
+            status = mgr.authorizationStatus
+        } else {
+            status = CLLocationManager().authorizationStatus
+        }
+        switch status {
+        case .authorizedAlways, .authorizedWhenInUse:
+            return "authorized"
+        case .denied:
+            return "denied"
+        case .restricted:
+            return "restricted"
+        default:
+            return "not_determined"
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        lock.lock()
+        cachedWiFiAt = .distantPast
+        lock.unlock()
+        notifyStatusChanged()
+    }
+
+    func currentWiFiSSID(forceRefresh: Bool = false) -> String {
+        lock.lock()
+        if !forceRefresh && Date().timeIntervalSince(cachedWiFiAt) < 15 {
+            let ssid = cachedWiFiSSID
+            lock.unlock()
+            return ssid
+        }
+        lock.unlock()
+
+        var resolved = ""
+        if let iface = CWWiFiClient.shared().interface(), let ssid = iface.ssid(), !ssid.isEmpty, ssid != "<redacted>" {
+            resolved = ssid
+        }
+        if resolved.isEmpty {
+            resolved = Self.readSSIDViaNetworksetup()
+        }
+
+        lock.lock()
+        cachedWiFiSSID = resolved
+        cachedWiFiAt = Date()
+        lock.unlock()
+        return resolved
+    }
+
+    private func isInSafeWiFiZone(cfg: BLEConfig) -> Bool {
+        guard !cfg.safeWiFiSSIDs.isEmpty else { return false }
+        let current = currentWiFiSSID().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !current.isEmpty else { return false }
+        return cfg.safeWiFiSSIDs.contains { $0.caseInsensitiveCompare(current) == .orderedSame }
+    }
+
+    private static func readSSIDViaNetworksetup() -> String {
+        let portsTask = Process()
+        portsTask.launchPath = "/usr/sbin/networksetup"
+        portsTask.arguments = ["-listallhardwareports"]
+        let portsPipe = Pipe()
+        portsTask.standardOutput = portsPipe
+        portsTask.standardError = FileHandle.nullDevice
+        guard (try? portsTask.run()) != nil else { return "" }
+        let portsData = portsPipe.fileHandleForReading.readDataToEndOfFile()
+        portsTask.waitUntilExit()
+        guard let portsOut = String(data: portsData, encoding: .utf8) else { return "" }
+
+        var wifiDev = ""
+        let lines = portsOut.components(separatedBy: .newlines)
+        var inWiFi = false
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("Hardware Port:") {
+                inWiFi = trimmed.localizedCaseInsensitiveContains("Wi-Fi") || trimmed.localizedCaseInsensitiveContains("AirPort")
+            } else if inWiFi && trimmed.hasPrefix("Device:") {
+                wifiDev = trimmed.replacingOccurrences(of: "Device:", with: "").trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        guard !wifiDev.isEmpty else { return "" }
+
+        let ssidTask = Process()
+        ssidTask.launchPath = "/usr/sbin/networksetup"
+        ssidTask.arguments = ["-getairportnetwork", wifiDev]
+        let ssidPipe = Pipe()
+        ssidTask.standardOutput = ssidPipe
+        ssidTask.standardError = FileHandle.nullDevice
+        guard (try? ssidTask.run()) != nil else { return "" }
+        let ssidData = ssidPipe.fileHandleForReading.readDataToEndOfFile()
+        ssidTask.waitUntilExit()
+        guard let ssidOut = String(data: ssidData, encoding: .utf8) else { return "" }
+        if let range = ssidOut.range(of: "Current Wi-Fi Network: ") {
+            let name = String(ssidOut[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if name != "<redacted>" {
+                return name
+            }
+        }
+        return ""
+    }
+
+    private func targetDeviceIDs(cfg: BLEConfig) -> [String] {
+        var ids: [String] = []
+        var seen = Set<String>()
+        for raw in [cfg.deviceID] + cfg.extraDeviceIDs {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmed.lowercased()
+            if !trimmed.isEmpty && !seen.contains(key) {
+                seen.insert(key)
+                ids.append(trimmed)
+            }
+        }
+        return ids
     }
 
     // MARK: - CoreBluetooth lifecycle
@@ -334,7 +586,9 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
             beginScanningIfPoweredOn()
         }
 
-        guard cfg.enabled, !cfg.deviceID.isEmpty, let targetUUID = UUID(uuidString: cfg.deviceID) else {
+        let targetIDs = targetDeviceIDs(cfg: cfg)
+        let targetUUIDs = targetIDs.compactMap { UUID(uuidString: $0) }
+        guard cfg.enabled, !targetUUIDs.isEmpty else {
             stopAllTimers()
             disconnectActivePeripheral()
             return
@@ -348,21 +602,26 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
             return
         }
 
-        if let active = activePeripheral, active.identifier == targetUUID {
-            if active.state == .connected {
-                startRSSITimer()
-                return
+        var missingUUIDs: [UUID] = []
+        for uuid in targetUUIDs {
+            if let existing = activePeripherals[uuid] {
+                if existing.state == .connected {
+                    startRSSITimer()
+                    continue
+                }
+                if existing.state == .connecting {
+                    continue
+                }
             }
-            if active.state == .connecting {
-                return
+            let known = central.retrievePeripherals(withIdentifiers: [uuid])
+            if let peripheral = known.first ?? discoveredPeripherals[uuid] {
+                connectPeripheral(peripheral)
+            } else {
+                missingUUIDs.append(uuid)
             }
         }
-
-        let known = central.retrievePeripherals(withIdentifiers: [targetUUID])
-        if let peripheral = known.first ?? discoveredPeripherals[targetUUID] {
-            connectPeripheral(peripheral)
-        } else {
-            // Passive scan until we discover the target UUID so we can connect.
+        if !missingUUIDs.isEmpty {
+            // Passive scan until we discover remaining target UUIDs so we can connect.
             beginScanningIfPoweredOn()
         }
     }
@@ -379,6 +638,7 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         guard let central = centralManager, central.state == .poweredOn else { return }
         peripheral.delegate = self
         activePeripheral = peripheral
+        activePeripherals[peripheral.identifier] = peripheral
         central.connect(peripheral, options: nil)
     }
 
@@ -387,10 +647,16 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
             guard let self else { return }
             self.rssiTimer?.cancel()
             self.rssiTimer = nil
+            var seen = Set<UUID>()
             if let p = self.activePeripheral {
+                seen.insert(p.identifier)
+                self.centralManager?.cancelPeripheralConnection(p)
+            }
+            for (id, p) in self.activePeripherals where !seen.contains(id) {
                 self.centralManager?.cancelPeripheralConnection(p)
             }
             self.activePeripheral = nil
+            self.activePeripherals.removeAll()
         }
     }
 
@@ -423,12 +689,18 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         )
         lock.unlock()
 
-        if cfg.enabled && peripheral.identifier.uuidString == cfg.deviceID {
+        let isTarget = targetDeviceIDs(cfg: cfg).contains {
+            $0.caseInsensitiveCompare(peripheral.identifier.uuidString) == .orderedSame
+        }
+        if cfg.enabled && isTarget {
             if cfg.passiveMode {
-                handleRSSISample(rssiVal, mode: "Passive")
-            } else if activePeripheral?.state != .connected && activePeripheral?.state != .connecting {
-                connectPeripheral(peripheral)
-                handleRSSISample(rssiVal, mode: "Passive")
+                handleRSSISample(rssiVal, deviceID: peripheral.identifier.uuidString, mode: "Passive")
+            } else {
+                let state = activePeripherals[peripheral.identifier]?.state
+                if state != .connected && state != .connecting {
+                    connectPeripheral(peripheral)
+                }
+                handleRSSISample(rssiVal, deviceID: peripheral.identifier.uuidString, mode: "Passive")
             }
         }
 
@@ -443,7 +715,9 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         startRSSITimer()
         peripheral.readRSSI()
         lock.lock()
-        if !scanning && !config.passiveMode {
+        let targets = targetDeviceIDs(cfg: config).compactMap { UUID(uuidString: $0) }
+        let allConnected = !targets.isEmpty && targets.allSatisfy { activePeripherals[$0]?.state == .connected }
+        if !scanning && !config.passiveMode && allConnected {
             central.stopScan()
         }
         lock.unlock()
@@ -452,7 +726,10 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         // Fallback to passive scan when active connection fails.
         lock.lock()
-        let shouldPassive = config.enabled && peripheral.identifier.uuidString == config.deviceID
+        let isTarget = targetDeviceIDs(cfg: config).contains {
+            $0.caseInsensitiveCompare(peripheral.identifier.uuidString) == .orderedSame
+        }
+        let shouldPassive = config.enabled && isTarget
         lock.unlock()
         if shouldPassive {
             beginScanningIfPoweredOn()
@@ -460,15 +737,24 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        rssiTimer?.cancel()
-        rssiTimer = nil
         lock.lock()
+        multiTracker.clearStationary(id: peripheral.identifier.uuidString)
+        let anyConnected = activePeripherals.values.contains { $0.identifier != peripheral.identifier && $0.state == .connected }
         let enabled = config.enabled
-        let isTarget = peripheral.identifier.uuidString == config.deviceID
+        let isTarget = targetDeviceIDs(cfg: config).contains {
+            $0.caseInsensitiveCompare(peripheral.identifier.uuidString) == .orderedSame
+        }
         let passive = config.passiveMode
         lock.unlock()
-        if enabled && isTarget && !passive {
-            central.connect(peripheral, options: nil)
+        if !anyConnected {
+            rssiTimer?.cancel()
+            rssiTimer = nil
+        }
+        if enabled && isTarget {
+            if !passive {
+                central.connect(peripheral, options: nil)
+            }
+            beginScanningIfPoweredOn()
         }
     }
 
@@ -515,18 +801,20 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         if rssiVal == 127 || rssiVal > 0 {
             return
         }
-        handleRSSISample(rssiVal, mode: "Active")
+        handleRSSISample(rssiVal, deviceID: peripheral.identifier.uuidString, mode: "Active")
     }
 
     // MARK: - Proximity state machine
 
     private func startRSSITimer() {
-        rssiTimer?.cancel()
+        if rssiTimer != nil { return }
         let timer = DispatchSource.makeTimerSource(queue: bleQueue)
         timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
         timer.setEventHandler { [weak self] in
-            guard let self, let p = self.activePeripheral, p.state == .connected else { return }
-            p.readRSSI()
+            guard let self else { return }
+            for p in self.activePeripherals.values where p.state == .connected {
+                p.readRSSI()
+            }
         }
         timer.resume()
         rssiTimer = timer
@@ -550,26 +838,45 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         watchdogTimer = nil
     }
 
-    private func handleRSSISample(_ rssi: Int, mode: String) {
+    private func handleRSSISample(_ rawRSSI: Int, deviceID: String, mode: String) {
         lock.lock()
         let cfg = config
-        if rssi < cfg.minRSSI {
+        if rawRSSI < cfg.minRSSI {
             lock.unlock()
             return
         }
-        lastRSSI = rssi
-        lastSignalAt = Date()
-        lastSignalMode = mode
-        if let existing = scannedDevices[UUID(uuidString: cfg.deviceID) ?? UUID()] {
-            scannedDevices[UUID(uuidString: cfg.deviceID) ?? UUID()] = BLEDeviceInfo(
+        let now = Date()
+        let key = deviceID.lowercased()
+        deviceSignals[key] = (rssi: rawRSSI, at: now, mode: mode)
+
+        if let uuid = UUID(uuidString: deviceID), let existing = scannedDevices[uuid] {
+            scannedDevices[uuid] = BLEDeviceInfo(
                 id: existing.id,
                 name: existing.name,
-                rssi: rssi,
+                rssi: rawRSSI,
                 manufacturer: existing.manufacturer,
                 model: existing.model,
-                isSelected: true
+                isSelected: existing.isSelected
             )
         }
+
+        // Compute best RSSI across all configured beacons within the signal timeout window.
+        let targets = Set(targetDeviceIDs(cfg: cfg).map { $0.lowercased() })
+        let window = TimeInterval(max(1, cfg.noSignalTimeoutSeconds))
+        var bestRSSI = rawRSSI
+        var bestMode = mode
+        var hasBest = false
+        for (id, sig) in deviceSignals where targets.contains(id) && now.timeIntervalSince(sig.at) <= window {
+            if !hasBest || sig.rssi > bestRSSI {
+                bestRSSI = sig.rssi
+                bestMode = sig.mode
+                hasBest = true
+            }
+        }
+        let rssi = bestRSSI
+        lastRSSI = rssi
+        lastSignalAt = now
+        lastSignalMode = bestMode
         lock.unlock()
 
         guard cfg.enabled else {
@@ -578,9 +885,24 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         }
 
         let locked = Self.isScreenLocked()
+        lock.lock()
+        multiTracker.recordSample(id: key, rssi: rawRSSI, lockRSSI: cfg.lockRSSI, unlockRSSI: cfg.unlockRSSI, isLocked: locked)
+        let shouldUnlockFromDevice = locked && multiTracker.canUnlock(deviceID: key, rssi: rawRSSI, unlockRSSI: cfg.unlockRSSI)
+        let targetsList = targetDeviceIDs(cfg: cfg)
+        let shouldTriggerLock = !locked && multiTracker.shouldLock(
+            mode: cfg.multiDeviceLockMode,
+            primaryID: cfg.deviceID,
+            targetIDs: targetsList,
+            signals: deviceSignals,
+            now: now,
+            lockRSSI: cfg.lockRSSI,
+            timeoutSec: cfg.noSignalTimeoutSeconds
+        )
+        lock.unlock()
+
         if locked {
             cancelLockDelay()
-            if rssi >= cfg.unlockRSSI {
+            if shouldUnlockFromDevice {
                 lock.lock()
                 proximityState = "near"
                 let elapsed = Date().timeIntervalSince(lastUnlockAttemptAt)
@@ -597,14 +919,21 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
                 lock.unlock()
             }
         } else {
-            if rssi <= cfg.lockRSSI {
-                lock.lock()
-                proximityState = "far"
-                let armed = armedForAutoLock
-                let unlockedAt = lastScreenUnlockAt
-                lock.unlock()
-                if armed && Date().timeIntervalSince(unlockedAt) >= Self.postUnlockGraceSeconds {
-                    scheduleLockDelay(seconds: cfg.lockDelaySeconds, cfg: cfg)
+            if shouldTriggerLock {
+                if isInSafeWiFiZone(cfg: cfg) {
+                    lock.lock()
+                    proximityState = "safe_wifi"
+                    lock.unlock()
+                    cancelLockDelay()
+                } else {
+                    lock.lock()
+                    proximityState = "far"
+                    let armed = armedForAutoLock
+                    let unlockedAt = lastScreenUnlockAt
+                    lock.unlock()
+                    if armed && Date().timeIntervalSince(unlockedAt) >= Self.postUnlockGraceSeconds {
+                        scheduleLockDelay(seconds: cfg.lockDelaySeconds, cfg: cfg)
+                    }
                 }
             } else {
                 lock.lock()
@@ -623,15 +952,38 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         let lastAt = lastSignalAt
         let armed = armedForAutoLock
         let unlockedAt = lastScreenUnlockAt
+        let targetsList = targetDeviceIDs(cfg: cfg)
+        let now = Date()
+        let shouldLockNow = multiTracker.shouldLock(
+            mode: cfg.multiDeviceLockMode,
+            primaryID: cfg.deviceID,
+            targetIDs: targetsList,
+            signals: deviceSignals,
+            now: now,
+            lockRSSI: cfg.lockRSSI,
+            timeoutSec: cfg.noSignalTimeoutSeconds
+        )
         lock.unlock()
 
-        guard cfg.enabled, !cfg.deviceID.isEmpty else { return }
+        guard cfg.enabled, !targetsList.isEmpty else { return }
+        if Self.isScreenLocked() {
+            lock.lock()
+            multiTracker.pruneTimedOutStationary(signals: deviceSignals, now: now, timeoutSec: cfg.noSignalTimeoutSeconds)
+            lock.unlock()
+            return
+        }
         guard armed else { return }
         guard Date().timeIntervalSince(unlockedAt) >= Self.postUnlockGraceSeconds else { return }
-        guard !Self.isScreenLocked() else { return }
-        guard let lastAt else { return }
+        guard lastAt != nil else { return }
 
-        if Date().timeIntervalSince(lastAt) >= TimeInterval(cfg.noSignalTimeoutSeconds) {
+        if shouldLockNow {
+            if isInSafeWiFiZone(cfg: cfg) {
+                lock.lock()
+                proximityState = "safe_wifi"
+                lock.unlock()
+                notifyStatusChanged()
+                return
+            }
             lock.lock()
             proximityState = "away"
             lastSignalMode = "Timeout"
@@ -654,14 +1006,23 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
             self.lock.lock()
             self.lockDelayWorkItem = nil
             let currentCfg = self.config
-            let currentRSSI = self.lastRSSI
             let armed = self.armedForAutoLock
             let unlockedAt = self.lastScreenUnlockAt
+            let targetsList = self.targetDeviceIDs(cfg: currentCfg)
+            let shouldLockNow = self.multiTracker.shouldLock(
+                mode: currentCfg.multiDeviceLockMode,
+                primaryID: currentCfg.deviceID,
+                targetIDs: targetsList,
+                signals: self.deviceSignals,
+                now: Date(),
+                lockRSSI: currentCfg.lockRSSI,
+                timeoutSec: currentCfg.noSignalTimeoutSeconds
+            )
             self.lock.unlock()
             guard currentCfg.enabled, armed,
                   Date().timeIntervalSince(unlockedAt) >= Self.postUnlockGraceSeconds,
                   !Self.isScreenLocked() else { return }
-            if currentRSSI <= currentCfg.lockRSSI {
+            if shouldLockNow {
                 self.performLock(cfg: currentCfg)
             }
         }
@@ -689,6 +1050,7 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         lastScreenUnlockAt = Date()
         armedForAutoLock = false
         lastSignalAt = nil
+        multiTracker.resetSession()
         let cfg = config
         lock.unlock()
 
@@ -750,10 +1112,29 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
 
     // MARK: - Lock / Unlock / Media / Wake
 
-    private func performLock(cfg: BLEConfig) {
+    private func performLock(cfg: BLEConfig, manual: Bool = false) {
         if Self.isScreenLocked() { return }
+        if !manual && isInSafeWiFiZone(cfg: cfg) {
+            lock.lock()
+            proximityState = "safe_wifi"
+            lock.unlock()
+            cancelLockDelay()
+            notifyStatusChanged()
+            return
+        }
         cancelLockDelay()
         lock.lock()
+        if !manual {
+            let targetsList = targetDeviceIDs(cfg: cfg)
+            multiTracker.markLocked(
+                targetIDs: targetsList,
+                signals: deviceSignals,
+                now: Date(),
+                lockRSSI: cfg.lockRSSI,
+                unlockRSSI: cfg.unlockRSSI,
+                timeoutSec: cfg.noSignalTimeoutSeconds
+            )
+        }
         armedForAutoLock = false
         lastSignalAt = nil
         lock.unlock()

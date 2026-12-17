@@ -79,6 +79,7 @@ var systemActionOptions = []SystemActionOption{
 	{ID: "capture_toggle", Label: "显示或隐藏全部贴图"},
 	{ID: "capture_shelf", Label: "显示或隐藏拖放架"},
 	{ID: "capture_qr", Label: "框选识别二维码"},
+	{ID: "capture_ocr", Label: "框选识别文字 (OCR)"},
 	{ID: SystemLockKeyboard, Label: "锁定键盘"},
 	{ID: "layout_left", Label: "窗口布局 · 左半屏"},
 	{ID: "layout_right", Label: "窗口布局 · 右半屏"},
@@ -163,14 +164,52 @@ const LayoutGap = 8
 
 // LayoutConfig is independent of right-button gestures and their exclusions.
 type LayoutConfig struct {
-	Island            bool          `json:"island"`
-	Edges             bool          `json:"edges"`
-	DockMinimize      bool          `json:"dockMinimize"`
-	Shake             bool          `json:"shake"`
-	DockPreview       bool          `json:"dockPreview"`
-	MissionControlPro bool          `json:"missionControlPro"`
-	Gap               int           `json:"gap"`
-	Excluded          []ExcludedApp `json:"excluded,omitempty"`
+	Island            bool              `json:"island"`
+	Edges             bool              `json:"edges"`
+	DockMinimize      bool              `json:"dockMinimize"`
+	Shake             bool              `json:"shake"`
+	DockPreview       bool              `json:"dockPreview"`
+	MissionControlPro bool              `json:"missionControlPro"`
+	Gap               int               `json:"gap"`
+	Excluded          []ExcludedApp     `json:"excluded,omitempty"`
+	Shortcuts         map[string]string `json:"shortcuts,omitempty"`
+}
+
+var layoutShortcutActions = []SystemActionOption{
+	{ID: "layout_left", Label: "左半屏"},
+	{ID: "layout_right", Label: "右半屏"},
+	{ID: "layout_top", Label: "上半屏"},
+	{ID: "layout_bottom", Label: "下半屏"},
+	{ID: SystemMaximizeWindow, Label: "最大化（铺满屏幕）"},
+	{ID: "layout_center", Label: "窗口居中"},
+	{ID: "layout_restore", Label: "恢复布局前尺寸"},
+	{ID: "layout_previous", Label: "移到上一个显示器"},
+	{ID: "layout_next", Label: "移到下一个显示器"},
+	{ID: "layout_third_left", Label: "左三分之一"},
+	{ID: "layout_third_center", Label: "中三分之一"},
+	{ID: "layout_third_right", Label: "右三分之一"},
+	{ID: "layout_two_left", Label: "左三分之二"},
+	{ID: "layout_two_right", Label: "右三分之二"},
+	{ID: "layout_top_left", Label: "左上四分之一"},
+	{ID: "layout_top_right", Label: "右上四分之一"},
+	{ID: "layout_bottom_left", Label: "左下四分之一"},
+	{ID: "layout_bottom_right", Label: "右下四分之一"},
+}
+
+// LayoutShortcutActions returns all window layout actions that support standalone global shortcuts.
+func LayoutShortcutActions() []SystemActionOption {
+	out := make([]SystemActionOption, len(layoutShortcutActions))
+	copy(out, layoutShortcutActions)
+	return out
+}
+
+func isValidLayoutShortcutAction(id string) bool {
+	for _, opt := range layoutShortcutActions {
+		if opt.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // NeedsEventTap covers the features driven by the shared mouse and keyboard tap.
@@ -186,6 +225,20 @@ func (cfg LayoutConfig) Normalized() LayoutConfig {
 		cfg.Gap = 0
 	}
 	cfg.Excluded = UniqueLayoutApps(cfg.Excluded)
+	if len(cfg.Shortcuts) > 0 {
+		clean := make(map[string]string, len(cfg.Shortcuts))
+		for id, acc := range cfg.Shortcuts {
+			acc = strings.TrimSpace(acc)
+			if acc != "" && isValidLayoutShortcutAction(id) {
+				clean[id] = acc
+			}
+		}
+		if len(clean) == 0 {
+			cfg.Shortcuts = nil
+		} else {
+			cfg.Shortcuts = clean
+		}
+	}
 	return cfg
 }
 
@@ -220,6 +273,7 @@ type Config struct {
 	Buttons              []ButtonRule   `json:"buttons,omitempty"`
 	ReverseScroll        bool           `json:"reverseScroll,omitempty"`
 	ScrollSpeed          float64        `json:"scrollSpeed,omitempty"`
+	SmoothScroll         bool           `json:"smoothScroll,omitempty"`
 	MouseProfiles        []MouseProfile `json:"mouseProfiles,omitempty"`
 	SwitcherShortcut     string        `json:"switcherShortcut,omitempty"`
 	SwitcherShortcutMode string        `json:"switcherShortcutMode,omitempty"`

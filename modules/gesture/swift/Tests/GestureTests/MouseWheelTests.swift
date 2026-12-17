@@ -39,4 +39,42 @@ final class MouseWheelTests: XCTestCase {
             XCTAssertEqual(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), 20)
         }
     }
+
+    func testSmoothScrollStateAccumulatesDecaysAndResetsOnReverse() {
+        var state = SmoothScrollState()
+        state.enqueue(dx: 0, dy: 40)
+        var totalY: Int32 = 0
+        var active = true
+        var ticks = 0
+        while active && ticks < 200 {
+            let res = state.step()
+            totalY += res.dy
+            active = res.active
+            ticks += 1
+        }
+        XCTAssertFalse(active)
+        XCTAssertEqual(totalY, 40)
+
+        state.enqueue(dx: 0, dy: 100)
+        _ = state.step()
+        XCTAssertGreaterThan(state.remainingY, 0)
+        state.enqueue(dx: 0, dy: -20)
+        XCTAssertEqual(state.remainingY, -20)
+    }
+
+    func testComputeSmoothWheelPixelsWithReverseAndShift() {
+        let normal = computeSmoothWheelPixels(
+            deltaAxis1: 3, pointDeltaAxis1: 30, deltaAxis2: 0, pointDeltaAxis2: 0,
+            reverse: true, speed: 1.5, shiftPressed: false
+        )
+        XCTAssertEqual(normal.dx, 0)
+        XCTAssertEqual(normal.dy, -45)
+
+        let shifted = computeSmoothWheelPixels(
+            deltaAxis1: 2, pointDeltaAxis1: 20, deltaAxis2: 0, pointDeltaAxis2: 0,
+            reverse: false, speed: 1.0, shiftPressed: true
+        )
+        XCTAssertEqual(shifted.dx, 20)
+        XCTAssertEqual(shifted.dy, 0)
+    }
 }

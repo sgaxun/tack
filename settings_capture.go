@@ -52,6 +52,7 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 		keys := []captureShortcut{
 			{"开始截图", ui.NewSignal(c.Shortcut)},
 			{"框选识别二维码", ui.NewSignal(c.QRShortcut)},
+			{"框选识别文字 (OCR)", ui.NewSignal(c.OCRShortcut)},
 			{"剪贴板贴图", ui.NewSignal(c.PinShortcut)},
 			{"显示或隐藏全部贴图", ui.NewSignal(c.ToggleShortcut)},
 			{"显示或隐藏拖放架", ui.NewSignal(c.ShelfShortcut)},
@@ -129,7 +130,12 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 					settingsHairline()
 					action(1, "qr", &c.QRShortcut)
 					settingsHairline()
-					ui.Button("识别剪贴板图片二维码").Style(s.Width(s.Fill)).OnClick(func() { p.run("clipboardQR") })
+					action(2, "ocr", &c.OCRShortcut)
+					settingsHairline()
+					ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+						ui.Button("识别剪贴板图片二维码").Style(s.Width(0), s.Grow(1)).OnClick(func() { p.run("clipboardQR") })
+						ui.Button("识别剪贴板图片文字 (OCR)").Style(s.Width(0), s.Grow(1)).OnClick(func() { p.run("clipboardOCR") })
+					})
 				})
 				settingsCard("保存图片", func() {
 					dir := ui.NewSignal(c.Directory)
@@ -283,9 +289,9 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 		}, func() {
 			captureScroll(func() {
 				settingsCard("快捷键", func() {
-					action(2, "pin", &c.PinShortcut)
+					action(3, "pin", &c.PinShortcut)
 					settingsHairline()
-					action(3, "toggle", &c.ToggleShortcut)
+					action(4, "toggle", &c.ToggleShortcut)
 				})
 				settingsCard("贴图外观", func() {
 					number("初始缩放（%）", &c.Scale, 10, 400)
@@ -375,7 +381,7 @@ func (p *captureSettings) view(win *mygo.Window, section *ui.Signal[int], truste
 						})
 						ui.Show(func() bool { return mode.Get() == "hanging" }, func() {
 							settingsHairline()
-							action(4, "shelf", &c.ShelfShortcut)
+							action(5, "shelf", &c.ShelfShortcut)
 							settingsHairline()
 							settingsRow("鼠标悬停屏幕顶边时显示", "离开后自动收起，保留暂存内容", func() {
 								value := ui.NewSignal(c.Hover)

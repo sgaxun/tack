@@ -2,11 +2,26 @@ package ble
 
 import "strings"
 
+const (
+	MultiDeviceLockAnyPresent  = "any_present"
+	MultiDeviceLockPrimaryOnly = "primary_only"
+	MultiDeviceLockAllAway     = "all_away"
+)
+
+// BeaconDevice identifies a secondary BLE proximity beacon.
+type BeaconDevice struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // Config configures Bluetooth proximity auto-lock/unlock and Bluetooth device battery/HUD.
 type Config struct {
-	Enabled                    bool     `json:"enabled"`
-	DeviceID                   string   `json:"deviceId"`
-	DeviceName                 string   `json:"deviceName"`
+	Enabled                    bool           `json:"enabled"`
+	DeviceID                   string         `json:"deviceId"`
+	DeviceName                 string         `json:"deviceName"`
+	ExtraDevices               []BeaconDevice `json:"extraDevices,omitempty"`
+	MultiDeviceLockMode        string         `json:"multiDeviceLockMode,omitempty"`
+	SafeWiFiSSIDs              []string       `json:"safeWifiSsids,omitempty"`
 	LockRSSI                   int      `json:"lockRssi"`
 	UnlockRSSI                 int      `json:"unlockRssi"`
 	MinRSSI                    int      `json:"minRssi"`
@@ -30,6 +45,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		Enabled:                    false,
+		MultiDeviceLockMode:        MultiDeviceLockAnyPresent,
 		LockRSSI:                   -80,
 		UnlockRSSI:                 -60,
 		MinRSSI:                    -90,
@@ -115,6 +131,50 @@ func NormalizeConfig(cfg Config) Config {
 			cleaned = append(cleaned, id)
 		}
 		cfg.HiddenDeviceIDs = cleaned
+	}
+	if len(cfg.ExtraDevices) > 0 {
+		primary := strings.TrimSpace(cfg.DeviceID)
+		seen := make(map[string]struct{}, len(cfg.ExtraDevices))
+		cleaned := make([]BeaconDevice, 0, len(cfg.ExtraDevices))
+		for _, dev := range cfg.ExtraDevices {
+			dev.ID = strings.TrimSpace(dev.ID)
+			dev.Name = strings.TrimSpace(dev.Name)
+			if dev.ID == "" || strings.EqualFold(dev.ID, primary) {
+				continue
+			}
+			key := strings.ToLower(dev.ID)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			if dev.Name == "" {
+				dev.Name = dev.ID
+			}
+			cleaned = append(cleaned, dev)
+		}
+		cfg.ExtraDevices = cleaned
+	}
+	switch cfg.MultiDeviceLockMode {
+	case MultiDeviceLockAnyPresent, MultiDeviceLockPrimaryOnly, MultiDeviceLockAllAway:
+	default:
+		cfg.MultiDeviceLockMode = MultiDeviceLockAnyPresent
+	}
+	if len(cfg.SafeWiFiSSIDs) > 0 {
+		seen := make(map[string]struct{}, len(cfg.SafeWiFiSSIDs))
+		cleaned := make([]string, 0, len(cfg.SafeWiFiSSIDs))
+		for _, raw := range cfg.SafeWiFiSSIDs {
+			ssid := strings.TrimSpace(raw)
+			if ssid == "" {
+				continue
+			}
+			key := strings.ToLower(ssid)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			cleaned = append(cleaned, ssid)
+		}
+		cfg.SafeWiFiSSIDs = cleaned
 	}
 	return cfg
 }

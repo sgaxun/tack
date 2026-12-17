@@ -8,9 +8,13 @@ enum AnnotationTool: CaseIterable {
         case .rectangle: return "r"
         case .ellipse: return "o"
         case .line: return "l"
+        case .arrow: return "a"
+        case .pen: return "b"
+        case .marker: return "h"
         case .text: return "t"
         case .number: return "1"
-        default: return nil
+        case .mosaic: return "m"
+        case .eraser: return "e"
         }
     }
 

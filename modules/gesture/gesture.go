@@ -25,6 +25,7 @@ type MouseProfileNative struct {
 	Product          string
 	ReverseScroll    bool
 	ScrollSpeed      float64
+	SmoothScroll     bool
 	ButtonsEnabled   bool
 	InterceptButtons []int
 	DivertLogiCIDs   []int
@@ -55,6 +56,7 @@ type NativeConfig struct {
 	DivertLogiModeShift bool
 	ReverseScroll           bool
 	ScrollSpeed             float64
+	SmoothScroll            bool
 	DefaultInterceptButtons []int
 	DefaultDivertLogiCIDs   []int
 	MouseProfiles           []MouseProfileNative
@@ -134,6 +136,9 @@ type Service interface {
 	ClearBLEPassword() error
 	HasBLEPassword() (bool, error)
 	LockScreenNow() error
+	CurrentWiFiSSID() string
+	LocationAuthStatus() string
+	OpenLocationSettings() error
 
 	SetAuxEventHandler(onEvent func(Event))
 	SetMonitorReader(read func() MonitorSensors)
@@ -295,6 +300,10 @@ type BLEConfig struct {
 	Enabled                bool
 	DeviceID               string
 	DeviceName             string
+	ExtraDeviceIDs         []string
+	ExtraDeviceNames       []string
+	MultiDeviceLockMode    string
+	SafeWiFiSSIDs          []string
 	LockRSSI               int
 	UnlockRSSI             int
 	MinRSSI                int
@@ -399,7 +408,11 @@ type ControlCenterState struct {
 	BatteryCalibrationPhase string
 	BatteryWatts           float64
 	BatterySystemWatts     float64
-	BatteryHealthPercent   int
-	BatteryCycleCount      int
-	BatteryTemperatureC    float64
+	BatteryHealthPercent         int
+	BatteryCycleCount            int
+	BatteryTemperatureC          float64
+	BatteryCalibrationDue        bool
+	BatteryDaysSinceCalibration  int
+	SectionOrder                 []string
+	HiddenSections               []string
 }

@@ -234,3 +234,82 @@ func (p *menuBarSettings) view(monitor *ui.Signal[bool]) {
 		})
 	})
 }
+
+func controlCenterSectionsEditor(cfg controlCenterConfig, save func(controlCenterConfig)) {
+	stateSig := ui.NewSignalFunc(cfg.normalized(), deepEqual)
+	sectionTitle := func(key string) string {
+		for _, sec := range controlCenterSections {
+			if sec.key == key {
+				return sec.label
+			}
+		}
+		return key
+	}
+	settingsScrollPage(nil, func() {
+		settingsCard("控制中心模块编排", func() {
+			ui.Text("开关要显示的模块，或使用上下箭头调整浮窗中的排列顺序。").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+			ui.Dynamic(func() {
+				cur := stateSig.Get()
+				hiddenSet := map[string]bool{}
+				for _, h := range cur.Hidden {
+					hiddenSet[h] = true
+				}
+				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					for i, key := range cur.Order {
+						idx := i
+						k := key
+						visSig := ui.NewSignal(!hiddenSet[k])
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Padding(6, 10),
+							s.Radius(8),
+							s.Background(settingsFlatRowBg),
+							s.Gap(8),
+						).Children(func() {
+							ui.Text(sectionTitle(k)).Style(s.Width(0), s.Grow(1), s.FontSize(12.5), s.FontWeight(s.Medium))
+							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+								ui.Button("↑").Disabled(func() bool { return idx == 0 }).OnClick(func() {
+									next := stateSig.Peek()
+									order := append([]string(nil), next.Order...)
+									order[idx-1], order[idx] = order[idx], order[idx-1]
+									next.Order = order
+									next = next.normalized()
+									stateSig.Set(next)
+									save(next)
+								})
+								ui.Button("↓").Disabled(func() bool { return idx == len(cur.Order)-1 }).OnClick(func() {
+									next := stateSig.Peek()
+									order := append([]string(nil), next.Order...)
+									order[idx+1], order[idx] = order[idx], order[idx+1]
+									next.Order = order
+									next = next.normalized()
+									stateSig.Set(next)
+									save(next)
+								})
+								ui.Switch(visSig, "").Label(sectionTitle(k)).OnChange(func() {
+									wantShow := visSig.Peek()
+									next := stateSig.Peek()
+									var newHidden []string
+									for _, h := range next.Hidden {
+										if h != k {
+											newHidden = append(newHidden, h)
+										}
+									}
+									if !wantShow {
+										newHidden = append(newHidden, k)
+									}
+									next.Hidden = newHidden
+									next = next.normalized()
+									stateSig.Set(next)
+									save(next)
+								})
+							})
+						})
+					}
+				})
+			})
+		})
+	})
+}

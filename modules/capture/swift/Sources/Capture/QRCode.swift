@@ -54,8 +54,10 @@ private final class QRPanel: NSPanel {
 
 @MainActor
 final class QRResults: NSObject, NSTextViewDelegate {
+    enum Mode { case qr, ocr }
     private let panel = QRPanel(contentRect: NSRect(x: 0, y: 0, width: 390, height: 301),
                                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    private let heading = NSTextField(labelWithString: "二维码识别")
     private let picker = NSPopUpButton()
     private let preview = NSImageView()
     private let text = NSTextView()
@@ -64,12 +66,13 @@ final class QRResults: NSObject, NSTextViewDelegate {
     private let status = NSTextField(labelWithString: "")
     private let board: NSPasteboard
     private let defaults: UserDefaults
+    private var mode: Mode = .qr
     private var values: [String] = []
     private var image: CGImage?
     private var retry: ((CGImage) -> Void)?
     private var clearStatus: Task<Void, Never>?
-    private let autoKey = "capture.qr.autoCopy"
-    private let formatKey = "capture.qr.copyFormat"
+    private var autoKey: String { mode == .ocr ? "capture.ocr.autoCopy" : "capture.qr.autoCopy" }
+    private var formatKey: String { mode == .ocr ? "capture.ocr.copyFormat" : "capture.qr.copyFormat" }
 
     init(board: NSPasteboard = .general, defaults: UserDefaults = .standard) {
         self.board = board
@@ -92,9 +95,8 @@ final class QRResults: NSObject, NSTextViewDelegate {
         content.layer?.cornerRadius = 16
         content.layer?.masksToBounds = true
         panel.contentView = content
-        let heading = NSTextField(labelWithString: "二维码识别")
         heading.font = .systemFont(ofSize: 16, weight: .medium)
-        heading.frame = NSRect(x: 16, y: 270, width: 108, height: 22)
+        heading.frame = NSRect(x: 16, y: 270, width: 120, height: 22)
         heading.autoresizingMask = .minYMargin
         content.addSubview(heading)
         picker.frame = NSRect(x: 126, y: 268, width: 174, height: 26)
@@ -164,22 +166,27 @@ final class QRResults: NSObject, NSTextViewDelegate {
         [background, copy, arrow].forEach { content.addSubview($0) }
     }
 
-    func show(_ results: [String], image: CGImage, retry: @escaping (CGImage) -> Void) {
+    func show(_ results: [String], mode: Mode = .qr, image: CGImage, retry: @escaping (CGImage) -> Void) {
         guard !results.isEmpty else { hide(); return }
+        self.mode = mode
+        let titleText = mode == .ocr ? "文字识别 (OCR)" : "二维码识别"
+        panel.title = titleText
+        heading.stringValue = titleText
         self.image = image
         self.retry = retry
         values = results
         status.stringValue = ""
         preview.image = NSImage(cgImage: image, size: .zero)
         picker.removeAllItems()
-        for i in results.indices { picker.addItem(withTitle: "二维码 \(i + 1) / \(results.count)") }
+        for i in results.indices { picker.addItem(withTitle: "\(mode == .ocr ? "文本" : "二维码") \(i + 1) / \(results.count)") }
         picker.selectItem(at: 0)
         picker.isHidden = results.count < 2
         let height = min(214, max(48, ceil(358 * CGFloat(image.height) / CGFloat(image.width))))
+        let scrollHeight: CGFloat = mode == .ocr ? 92 : 30
         let top = panel.frame.maxY
-        panel.setContentSize(NSSize(width: 390, height: height + 129))
-        preview.frame = NSRect(x: 16, y: 89, width: 358, height: height)
-        scroll.frame = NSRect(x: 15, y: 48, width: 360, height: 30)
+        panel.setContentSize(NSSize(width: 390, height: height + scrollHeight + 99))
+        preview.frame = NSRect(x: 16, y: scrollHeight + 59, width: 358, height: height)
+        scroll.frame = NSRect(x: 15, y: 48, width: 360, height: scrollHeight)
         text.frame = NSRect(origin: .zero, size: scroll.contentSize)
         selectResult()
         if panel.isVisible {

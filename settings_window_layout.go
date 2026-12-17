@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -16,6 +17,7 @@ type windowLayoutSettings struct {
 	island, edges, dock, gap              *ui.Signal[bool]
 	shake, dockPreview, missionControlPro *ui.Signal[bool]
 	excluded                              *ui.Signal[[]gesture.ExcludedApp]
+	shortcuts                             *ui.Signal[map[string]string]
 }
 
 func newWindowLayoutSettings(cfg gesture.LayoutConfig) *windowLayoutSettings {
@@ -28,6 +30,7 @@ func newWindowLayoutSettings(cfg gesture.LayoutConfig) *windowLayoutSettings {
 		dockPreview:       ui.NewSignal(false),
 		missionControlPro: ui.NewSignal(false),
 		excluded:          ui.NewSignalFunc([]gesture.ExcludedApp(nil), deepEqual),
+		shortcuts:         ui.NewSignalFunc(map[string]string(nil), deepEqual),
 	}
 	l.load(cfg)
 	return l
@@ -43,6 +46,7 @@ func (l *windowLayoutSettings) load(cfg gesture.LayoutConfig) {
 	l.dockPreview.Set(cfg.DockPreview)
 	l.missionControlPro.Set(cfg.MissionControlPro)
 	l.excluded.Set(cfg.Excluded)
+	l.shortcuts.Set(maps.Clone(cfg.Shortcuts))
 }
 
 func (l *windowLayoutSettings) snapshot() gesture.LayoutConfig {
@@ -59,6 +63,7 @@ func (l *windowLayoutSettings) snapshot() gesture.LayoutConfig {
 		DockPreview:       l.dockPreview.Peek(),
 		MissionControlPro: l.missionControlPro.Peek(),
 		Excluded:          slices.Clone(l.excluded.Peek()),
+		Shortcuts:         maps.Clone(l.shortcuts.Peek()),
 	}
 }
 
@@ -121,6 +126,71 @@ func (l *windowLayoutSettings) view(save, divider func(), badge func(string, str
 					ui.Button("右键手势").OnClick(func() { navigate(2) })
 					ui.Button("鼠标与滚轮").OnClick(func() { navigate(3) })
 					ui.Button("键盘 · 长按组合键").OnClick(func() { navigate(1) })
+				})
+			})
+			settingsCardRaw(func() {
+				showAllShortcuts := ui.NewSignal(false)
+				actions := gesture.LayoutShortcutActions()
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+					ui.Column().Style(s.Width(0), s.Grow(1), s.Gap(3)).Children(func() {
+						title("布局全局快捷键")
+						hint("直接按全局快捷键触发窗口分屏、居中、恢复或跨屏移动（需辅助功能权限）。")
+					})
+					ui.Button(func() string {
+						if showAllShortcuts.Get() {
+							return "收起"
+						}
+						return "配置快捷键"
+					}).OnClick(func() {
+						showAllShortcuts.Set(!showAllShortcuts.Peek())
+					})
+				})
+				ui.Dynamic(func() {
+					expanded := showAllShortcuts.Get()
+					curMap := l.shortcuts.Get()
+					var visible []gesture.SystemActionOption
+					for _, opt := range actions {
+						if expanded || strings.TrimSpace(curMap[opt.ID]) != "" {
+							visible = append(visible, opt)
+						}
+					}
+					if len(visible) == 0 {
+						return
+					}
+					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+						for _, opt := range visible {
+							optItem := opt
+							curVal := strings.TrimSpace(curMap[optItem.ID])
+							keySig := ui.NewSignal(curVal)
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+								ui.Text(optItem.Label).Style(s.Width(130), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
+								ui.Row().Style(s.Width(0), s.Grow(1)).Children(func() {
+									shortcutRecorderField(keySig).Label(optItem.Label + "快捷键")
+								})
+							})
+							ui.Watch(keySig.Get, func(v, _ string) {
+								v = strings.TrimSpace(v)
+								existing := ""
+								if m := l.shortcuts.Peek(); m != nil {
+									existing = strings.TrimSpace(m[optItem.ID])
+								}
+								if v == existing {
+									return
+								}
+								next := maps.Clone(l.shortcuts.Peek())
+								if next == nil {
+									next = map[string]string{}
+								}
+								if v == "" {
+									delete(next, optItem.ID)
+								} else {
+									next[optItem.ID] = v
+								}
+								l.shortcuts.Set(next)
+								save()
+							})
+						}
+					})
 				})
 			})
 			settingsCardRaw(func() {

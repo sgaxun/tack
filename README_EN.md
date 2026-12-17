@@ -85,13 +85,15 @@ Monitor device batteries, view connection HUDs, and bind nearby BLE devices for 
 
 ### 3. Battery Charge Limit, Calibration & Menu Bar Battery Icon
 - **Native charge limit (off by default)**: On macOS 26.4+/27+, enforces `80% / 85% / 90% / 95% / 100%` charge limits via `PowerUI`, with one-click **Top Up to 100%**, **Sailing Mode** (e.g., resume below 75%), and **Auto Discharge**.
-- **4-step battery calibration**: Automates `Charge to 100% -> Discharge to 10%/15%/20% -> Charge to 100% & hold 30 min -> Discharge to limit`, automatically engaging Keep Awake and recording the last calibration date.
+- **4-step battery calibration & reminders**: Automates `Charge to 100% -> Discharge to 10%/15%/20% -> Charge to 100% & hold 30 min -> Discharge to limit`, automatically engaging Keep Awake and recording the last calibration date, with optional periodic reminders (14 / 30 / 60 days).
+- **MagSafe LED control**: Set the MagSafe charger LED to system default, auto status-linked, solid green/amber, or off.
 - **Native background helper (Touch ID approval)**: Registers an `SMAppService.daemon` (`CHIE`) helper through macOS Login Items & Extensions (Touch ID / Apple Watch supported, no AppleScript warning, auto-cleaned on app removal).
 - **Compact inside-pill menu bar icon**: Choose between `App Icon Only`, `Battery Icon + Percentage`, or `App Icon + Percentage`; renders `80⚡` (charging), `80🔌` (paused at limit), `80↓` (discharging), and `80` (on battery) inside a compact template pill.
+- **Control Center customization**: Toggle visibility and reorder cards in Control Center from Settings → 菜单栏.
 
 ### 4. Bluetooth Device Batteries & Proximity Auto-Unlock (BLE Unlock)
 - **Device battery monitor & audio switch**: View connected device batteries (including AirPods L/R/Case), connect/disconnect or switch audio output in one click, with animated connect HUDs and low-battery alerts.
-- **CoreBluetooth proximity lock/unlock**: Bind a nearby iPhone or Apple Watch as a proximity beacon (permissions requested lazily only when enabled or scanning).
+- **CoreBluetooth proximity lock/unlock (multi-beacon & Wi-Fi safe zones)**: Bind multiple nearby devices (e.g., iPhone + Apple Watch) with selectable lock policies (**Any Present Leaves** with stationary-device unlock guard, **Primary Device Only**, or **All Devices Away**), and define safe Wi-Fi SSIDs where auto-lock on departure is paused.
 - **Active + Passive modes & fast unlock**: Polls `readRSSI()` with passive fallback, configurable RSSI thresholds/timeouts, optional media pause/screensaver/display-off on lock, and 20-char batched `CGEvent` Keychain unlock.
 
 ### 5. Input Method Pinning
@@ -110,7 +112,8 @@ Monitor device batteries, view connection HUDs, and bind nearby BLE devices for 
 ### 7. Mouse Button Mapping & Logitech HID++ 2.0
 - **Standard mouse buttons**: Customize Middle Click, Back, and Forward buttons to trigger shortcuts, system actions, or apps/commands.
 - **Logitech HID++ 2.0 takeover**: Automatically detects supported Logitech mice (e.g., MX Anywhere 3S) and diverts the top **Mode Shift** button for custom actions—no bulky vendor suite required.
-- **Independent mouse scroll direction & speed**: Reverses scroll direction and adjusts speed (`0.5×`, `1.0×`, `1.5×`, `2.0×`, `3.0×`) **for external mice only**, leaving trackpad Natural Scrolling untouched.
+- **Independent mouse scroll direction, speed & smooth scrolling**: Reverses scroll direction, adjusts speed (`0.5×`–`3.0×`), and interpolates discrete wheel steps into smooth pixel-level scrolling **for external mice only**, leaving trackpad Natural Scrolling untouched.
+- **Per-keyboard native remapping & Hold-Key Combos**: Configure zero-permission `IOHIDUserDevice` key remaps (with HHKB / CapsLock / Win-Mac presets) and hold-key combos (e.g., `Space + H/J/K/L`) per physical keyboard, with app exclusions and overlap threshold.
 
 ### 8. App & Window Switcher
 - **Flexible triggers & styles**: Open or dismiss via mouse button, gesture, or global keyboard shortcut, with both a **Fixed Grid Panel** and a **Compact Horizontal MRU Bar**.
@@ -124,7 +127,7 @@ Monitor device batteries, view connection HUDs, and bind nearby BLE devices for 
 - **Quick close in Mission Control** lets you hover over a window and click × or press ⌘W to close it, or ⌘Q to quit its app normally. It relies on macOS exposing the overview through Accessibility and requires a unique window match.
 - Drag a window onto the palette to preview halves, quarters, thirds, two-thirds, maximize, center or restore. Release to apply or press Esc to cancel snapping. Turn on window spacing to leave a gap between tiles.
 - Drag to a side for half the screen, the top to maximize, the bottom for the lower half, or a corner for a quarter. Clicking the active app’s Dock icon again minimizes its focused window. The layout exclusion list also applies to Dock clicks.
-- Bind layouts, display transfers and restore through system actions in mouse gestures, mouse buttons or hold-key combinations. Displays cycle from left to right and then top to bottom within a column. Restore returns a window to its original frame before the first layout in a sequence. History lasts for the current session.
+- Bind standalone global shortcuts directly in Settings → Window Layout, or assign layout/display/restore actions to mouse gestures, mouse buttons, or hold-key combos. Displays cycle from left to right and then top to bottom within a column. Restore returns a window to its original frame before the first layout in a sequence. History lasts for the current session.
 
 ### 10. Screen Clean, Keyboard Lock & Keep Awake
 - **Screen Clean mode**: Covers all displays with a pure-black overlay, hides the cursor, and blocks all keyboard and mouse input for safe wiping; exit via custom shortcut, **long-press `Esc` (1.5s)**, or **`Control + Option + Esc`**.
@@ -132,16 +135,18 @@ Monitor device batteries, view connection HUDs, and bind nearby BLE devices for 
 - **Keep Awake**: One-click prevent system/display sleep from Control Center with preset durations (`Indefinite / 1h / 2h / 4h`).
 
 ### 11. Unified Settings & Online Auto-Update
-- The sidebar includes Input Method, Keyboard, Gestures, Mouse & Scroll, Window Switcher, Window Layout, Bluetooth, Displays, Battery, and General (with full-config JSON export/import).
+- The sidebar includes Input Method, Keyboard, Gestures, Mouse & Scroll, Window Switcher, Window Layout, Capture & Pins, Bluetooth, Displays, Battery, and General (featuring a **Global Shortcuts Overview & Conflict Detector** plus full-config JSON export/import).
 - **Online updates**: Built-in **GitHub Releases** updater with Developer ID signature and Apple notarization verification.
 
 ### 12. Screenshots and pins
 - Start from Control Center or the tray menu. Assign shortcuts in Settings → 截图与贴图. Drag a region, click a window or press F for the current display. Return before selection saves and copies the current display.
-- Press R, O, L, T or 1 for rectangle, ellipse, line, text or counter. Copy and close with ⌘C, save with Space or ⌘S, or pin with P or ⌘P. The More menu lets you copy and keep editing or choose a name and location with Save As. Double-click or Return on a selection copies by default. The default save folder is `~/Pictures/Tack`.
+- Press `R`, `O`, `L`, `A`, `B`, `H`, `T`, `1`, `M`, or `E` for rectangle, ellipse, line, arrow, pen, highlighter, text, counter, mosaic, or eraser. Copy and close with ⌘C, save with Space or ⌘S, or pin with P or ⌘P. The More menu lets you copy and keep editing or choose a name and location with Save As. Double-click or Return on a selection copies by default. The default save folder is `~/Pictures/Tack`.
 - For long pages, select a region on one display and scroll vertically or horizontally. Choose Annotate to edit or Finish to run the configured actions. Automatic scrolling under More falls back to manual without Accessibility permission. Images are limited to 64 million pixels and 65,535 pixels along the scrolling axis.
 - Drag pins to move, scroll to zoom, or hold Command while scrolling to adjust opacity. Swap the two gestures in Settings. Press S to toggle thumbnail size or Z for original size. Right-click to rotate or flip. Option-click to restore mouse input on a click-through pin.
 - The temporary shelf is off by default on new installations. Choose hanging, compact or preview mode to enable it. Compact and preview shelves can dock in any corner, with the top right as the default. Drag a single preview directly or hover to reveal its controls. Command-click or Shift-click to drag several images together. Older images can be evicted to limit memory. Disabling the shelf or quitting clears its contents.
-- Scan QR codes locally from a selection, clipboard image, pin or shelf. Compare the result with the image, edit the text, rescan or choose a copy format. The gear menu enables optional automatic copying for single codes. Links open only on request.
+- Scan QR codes and recognize text (OCR via macOS Vision) locally from a selection, clipboard image, pin, or shelf. Compare the result with the image, edit the text, rescan, or choose a copy format / auto-copy option.
+
+> See [ROADMAP.md](ROADMAP.md) for upcoming planned features.
 
 ---
 

@@ -52,7 +52,11 @@ final class ControlCenterController: NSObject {
         batterySystemWatts: 0,
         batteryHealthPercent: 0,
         batteryCycleCount: 0,
-        batteryTemperatureC: 0
+        batteryTemperatureC: 0,
+        batteryCalibrationDue: false,
+        batteryDaysSinceCalibration: -1,
+        sectionOrder: [],
+        hiddenSections: []
     )
 
     var onAction: ((String, String) -> Void)?
@@ -82,6 +86,10 @@ final class ControlCenterController: NSObject {
         pageSelector?.isHidden = !enabled
         resizePanelToFit()
     }
+    private var sectionViews: [String: NSView] = [:]
+    private var footerCardView: NSView?
+    private var lastSectionLayoutKey: String = ""
+
     private var effectView: NSVisualEffectView?
     private var displaysStack: NSStackView?
     private var lastDisplaysStructureKey: String = ""
@@ -602,6 +610,17 @@ final class ControlCenterController: NSObject {
         root.addArrangedSubview(cleanLockRow)
         root.addArrangedSubview(footerCard)
 
+        sectionViews = [
+            "displays": displaysCard,
+            "bluetooth": btCard,
+            "battery": batCard,
+            "ble": bleCard,
+            "tiles": tilesRow,
+            "keepAwake": keepAwakeTileView,
+            "cleanLock": cleanLockRow,
+        ]
+        footerCardView = footerCard
+
         p.contentView = effect
         effect.layoutSubtreeIfNeeded()
         let fittingHeight = ceil(container.fittingSize.height) + 24
@@ -642,6 +661,7 @@ final class ControlCenterController: NSObject {
         refreshDisplaysCard(state: s)
         refreshBluetoothDevicesCard(state: s)
         refreshBatteryCard(state: s)
+        applySectionLayout(state: s)
         bleSwitch?.state = s.bleEnabled ? .on : .off
 
         if s.bleEnabled {
@@ -670,6 +690,7 @@ final class ControlCenterController: NSObject {
             case "near": stateText = "在附近"
             case "far": stateText = "距离较远"
             case "away": stateText = "信号丢失"
+            case "safe_wifi": stateText = "安全 Wi-Fi"
             default: stateText = "监测中"
             }
             bleSubtitleLabel?.stringValue = "\(s.bleDeviceName) · \(stateText)"
@@ -717,9 +738,43 @@ final class ControlCenterController: NSObject {
         }
     }
 
+    private func applySectionLayout(state s: ControlCenterState) {
+        guard let root = controls else { return }
+        let order = s.sectionOrder.isEmpty ? ["displays", "bluetooth", "battery", "ble", "tiles", "keepAwake", "cleanLock"] : s.sectionOrder
+        let hidden = Set(s.hiddenSections)
+        let key = order.joined(separator: ",") + "|" + hidden.sorted().joined(separator: ",")
+        guard key != lastSectionLayoutKey else { return }
+        lastSectionLayoutKey = key
+
+        var targetViews: [NSView] = []
+        for id in order {
+            if let v = sectionViews[id] {
+                targetViews.append(v)
+            }
+        }
+        for (id, v) in sectionViews where !order.contains(id) {
+            targetViews.append(v)
+        }
+        if let footer = footerCardView {
+            targetViews.append(footer)
+        }
+
+        for v in root.arrangedSubviews {
+            root.removeArrangedSubview(v)
+        }
+        for v in targetViews {
+            root.addArrangedSubview(v)
+        }
+
+        for id in ["ble", "tiles", "keepAwake", "cleanLock"] {
+            sectionViews[id]?.isHidden = hidden.contains(id)
+        }
+        resizePanelToFit()
+    }
+
     private func refreshBatteryCard(state s: ControlCenterState) {
         guard let card = batteryCard else { return }
-        let shouldShow = s.batteryPresent && (s.batteryControlEnabled || s.batteryHelperInstalled)
+        let shouldShow = s.batteryPresent && (s.batteryControlEnabled || s.batteryHelperInstalled) && !s.hiddenSections.contains("battery")
         if card.isHidden != !shouldShow {
             card.isHidden = !shouldShow
             resizePanelToFit()
@@ -795,6 +850,9 @@ final class ControlCenterController: NSObject {
             if s.batteryTemperatureC > 0 {
                 parts.append(String(format: "%.1f°C", s.batteryTemperatureC))
             }
+            if s.batteryCalibrationDue {
+                parts.append("建议校准")
+            }
             batterySubtitleLabel?.stringValue = parts.isEmpty ? "已就绪" : parts.joined(separator: " · ")
         }
     }
@@ -806,7 +864,7 @@ final class ControlCenterController: NSObject {
 
     private func refreshBluetoothDevicesCard(state s: ControlCenterState) {
         guard let card = btDevicesCard, let stack = btDevicesStack else { return }
-        let shouldShow = s.showBluetoothDevices && !s.bluetoothDevices.isEmpty
+        let shouldShow = s.showBluetoothDevices && !s.bluetoothDevices.isEmpty && !s.hiddenSections.contains("bluetooth")
         if card.isHidden != !shouldShow {
             card.isHidden = !shouldShow
             resizePanelToFit()
@@ -913,6 +971,12 @@ final class ControlCenterController: NSObject {
     }
 
     private func refreshDisplaysCard(state s: ControlCenterState) {
+        let shouldShow = !s.hiddenSections.contains("displays")
+        if let dCard = sectionViews["displays"], dCard.isHidden != !shouldShow {
+            dCard.isHidden = !shouldShow
+            resizePanelToFit()
+        }
+        guard shouldShow else { return }
         guard let stack = displaysStack else { return }
         let enabledDisplays = s.displays.filter { $0.enabled }
         let disabledDisplays = s.displays.filter { !$0.enabled }

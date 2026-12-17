@@ -16,6 +16,7 @@ func (a *app) captureMenu() []*mygo.MenuItem {
 		{"capture", "开始截图…"}, {"pin", "剪贴板贴图"}, {"toggle", "显示或隐藏全部贴图"},
 		{"unlock", "解除所有贴图锁定和穿透"}, {"shelf", "显示或隐藏拖放架"},
 		{"qr", "框选识别二维码…"}, {"clipboardQR", "识别剪贴板图片二维码"},
+		{"ocr", "框选识别文字 (OCR)…"}, {"clipboardOCR", "识别剪贴板图片文字 (OCR)"},
 	} {
 		menu = append(menu, &mygo.MenuItem{ID: "capture_" + entry.action, Label: entry.label, Click: func(*mygo.MenuItem, *mygo.Window) { a.runCapture(entry.action) }})
 	}
@@ -45,7 +46,7 @@ func (a *app) runCapture(action string) {
 		return
 	}
 	// Keep the panel key until the screenshot overlay covers the frozen desktop.
-	if gs != nil && (action == "capture" || action == "qr" || action == "qrHotkey") && gs.IsControlCenterVisible() {
+	if gs != nil && (action == "capture" || action == "qr" || action == "qrHotkey" || action == "ocr" || action == "ocrHotkey") && gs.IsControlCenterVisible() {
 		_ = gs.HideControlCenter()
 		action = strings.TrimSuffix(action, "Hotkey")
 	}
@@ -116,7 +117,7 @@ func captureOptions(c capture.Config) capturemod.Options {
 // The menu and settings run on the UI thread. Keep shortcuts independent of the
 // gesture event tap so taking a screenshot doesn't require Accessibility access.
 func (a *app) syncCaptureKeys(c capture.Config) {
-	keys := map[string]string{"capture": c.Shortcut, "pin": c.PinShortcut, "toggle": c.ToggleShortcut, "shelf": c.ShelfShortcut, "qr": c.QRShortcut}
+	keys := map[string]string{"capture": c.Shortcut, "pin": c.PinShortcut, "toggle": c.ToggleShortcut, "shelf": c.ShelfShortcut, "qr": c.QRShortcut, "ocr": c.OCRShortcut}
 	if a.captureKeys == nil {
 		a.captureKeys = map[string]string{}
 	}
@@ -128,14 +129,14 @@ func (a *app) syncCaptureKeys(c capture.Config) {
 	}
 	var failed []string
 	cfg := a.state().cfg
-	for _, action := range []string{"capture", "pin", "toggle", "shelf", "qr"} {
+	for _, action := range []string{"capture", "pin", "toggle", "shelf", "qr", "ocr"} {
 		key := keys[action]
 		if key == "" || a.captureKeys[action] == key {
 			continue
 		}
 		if validCaptureKey(key, cfg) {
 			if err := mygo.GlobalShortcut.Register(key, func() {
-				if action == "capture" || action == "qr" {
+				if action == "capture" || action == "qr" || action == "ocr" {
 					a.runCapture(action + "Hotkey")
 					return
 				}
