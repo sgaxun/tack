@@ -19,7 +19,7 @@ var controlCenterSections = []controlCenterSection{
 	{"bluetooth", "蓝牙设备与电量"},
 	{"battery", "电池与充电控制"},
 	{"ble", "蓝牙靠近自动解锁"},
-	{"tiles", "输入法锁定与右键手势"},
+	{"tiles", "输入法与右键手势"},
 	{"keepAwake", "保持常亮"},
 	{"cleanLock", "屏幕清洁与锁定键盘"},
 }
@@ -148,8 +148,9 @@ func (a *app) syncControlCenterForce() {
 			SettingsAppPath: tis.FindSettingsApp(s.ID),
 		})
 	}
+	inputMode := st.cfg.Input.EffectiveMode()
 	activeSourceID := st.cfg.LockedID
-	if !st.cfg.Locked && st.current != "" {
+	if inputMode != tis.ModeLock && st.current != "" {
 		activeSourceID = st.current
 	}
 	activeSourceName := a.name(activeSourceID)
@@ -202,6 +203,7 @@ func (a *app) syncControlCenterForce() {
 		BLEProximityState: bleSt.ProximityState,
 		BLEBluetoothState: bleSt.BluetoothState,
 		InputLocked:       st.cfg.Locked,
+		InputMode:         inputMode,
 		InputSourceName:   activeSourceName,
 		InputSourceID:     activeSourceID,
 		InputSources:      sources,

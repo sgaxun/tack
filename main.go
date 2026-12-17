@@ -58,9 +58,10 @@ func parseAppVersion(data []byte) string {
 
 // config is what the app keeps between launches.
 type config struct {
-	Capture capture.Config `json:"capture"`
-	Locked   bool   `json:"locked"`
-	LockedID string `json:"lockedID"`
+	Capture  capture.Config `json:"capture"`
+	Locked   bool           `json:"locked"`
+	LockedID string         `json:"lockedID"`
+	Input    tis.Config     `json:"input,omitempty"`
 	// Seen lists the input sources at the last refresh, so that a source the
 	// user installs shows up without relaunching.
 	Seen            string         `json:"seen,omitempty"`
@@ -89,6 +90,7 @@ func (c config) autoCheckUpdateEnabled() bool {
 }
 
 func exportFullConfigJSON(c config) ([]byte, error) {
+	c.normalizeInput()
 	c.MenuBar = c.MenuBar.migrate(c.Battery.MenuBarStyle)
 	c.ControlCenter = c.ControlCenter.normalized()
 	c.Capture = capture.NormalizeConfig(c.Capture)
@@ -110,6 +112,11 @@ func importFullConfigJSON(data []byte, fallback config) (config, error) {
 		if _, ok := probe["capture"]; ok {
 			next.Capture = capture.DefaultConfig()
 		}
+		if _, hasInput := probe["input"]; hasInput {
+			next.Input = tis.Config{}
+		} else if _, hasLocked := probe["locked"]; hasLocked {
+			next.Input = tis.Config{}
+		}
 		// A missing layout or omitted exclusion list must not inherit stale settings.
 		next.Gesture.Layout = gesture.LayoutConfig{}
 		if err := json.Unmarshal(data, &next); err != nil {
@@ -126,6 +133,7 @@ func importFullConfigJSON(data []byte, fallback config) (config, error) {
 		next.MenuBar = next.MenuBar.migrate(next.Battery.MenuBarStyle)
 		next.ControlCenter = next.ControlCenter.normalized()
 		next.Keymap = keymap.NormalizeConfig(next.Keymap)
+		next.normalizeInput()
 		return next, nil
 	}
 	gcfg, err := gesture.ImportConfigJSON(data)
@@ -134,6 +142,7 @@ func importFullConfigJSON(data []byte, fallback config) (config, error) {
 	}
 	next := fallback
 	next.Gesture = gcfg
+	next.normalizeInput()
 	return next, nil
 }
 
@@ -159,8 +168,9 @@ type app struct {
 	firstRun bool
 	lastErr  string
 
-	tray *mygo.Tray
+	tray        *mygo.Tray
 	inputWakeCh chan struct{}
+	inputState  inputRuntimeState
 	menuBarGeneration uint64
 	menuBarActive menuBarRenderKey
 	menuBarFrame *menuBarFrame
@@ -187,7 +197,7 @@ type app struct {
 	settingsTabSig       *ui.Signal[int]
 	settingsSync         func(gesture.Config)
 	settingsUpdateSync   func(updateState)
-	settingsInputSync     func(locked bool, lockedID, current string, sources []tis.Source)
+	settingsInputSync     func(inputCfg tis.Config, lockedID, currentID string, sources []tis.Source)
 	settingsDisplaySync   func()
 	settingsBluetoothSync func()
 	settingsBatterySync   func()
@@ -259,6 +269,7 @@ func (a *app) load() {
 		a.cfg.Display = display.NormalizeConfig(a.cfg.Display)
 		a.cfg.Battery = battery.NormalizeConfig(a.cfg.Battery)
 		a.cfg.Keymap = keymap.NormalizeConfig(a.cfg.Keymap)
+		a.cfg.normalizeInput()
 		a.cfg.KeepAwakeMode = "both"
 		a.mu.Unlock()
 		return
@@ -272,6 +283,7 @@ func (a *app) load() {
 	a.cfg.Display = display.NormalizeConfig(a.cfg.Display)
 	a.cfg.Battery = battery.NormalizeConfig(a.cfg.Battery)
 	a.cfg.Keymap = keymap.NormalizeConfig(a.cfg.Keymap)
+	a.cfg.normalizeInput()
 	if a.cfg.KeepAwakeMode == "" {
 		a.cfg.KeepAwakeMode = "both"
 	}
@@ -392,33 +404,6 @@ func (a *app) name(id string) string {
 	return id
 }
 
-func (a *app) setLocked(locked bool) {
-	a.mu.Lock()
-	a.cfg.Locked = locked
-	a.mu.Unlock()
-	a.save()
-	a.syncIcon()
-	a.update()
-	a.wakeInputLoop()
-}
-
-func (a *app) setSource(id string) {
-	a.mu.Lock()
-	a.cfg.LockedID = id
-	a.mu.Unlock()
-	a.save()
-	if err := tis.Select(id); err != nil {
-		a.fail(err.Error())
-	} else {
-		a.mu.Lock()
-		a.current = id
-		a.lastErr = ""
-		a.mu.Unlock()
-	}
-	a.update()
-	a.wakeInputLoop()
-}
-
 func (a *app) setLogin(open bool) {
 	a.mu.Lock()
 	a.login = open
@@ -453,8 +438,13 @@ func (a *app) buildMenu() {
 	items := []*mygo.MenuItem{
 		{ID: "capture_menu", Label: "截图与贴图", Submenu: a.captureMenu()},
 		mygo.Separator(),
-		{ID: "lock", Label: "锁定输入法", Type: mygo.MenuItemCheckbox, Click: func(item *mygo.MenuItem, _ *mygo.Window) {
-			a.setLocked(item.Checked)
+		{ID: "lock", Label: "锁定输入法", Type: mygo.MenuItemCheckbox, Click: func(*mygo.MenuItem, *mygo.Window) {
+			a.toggleInputEnabled()
+		}},
+		{ID: "input_mode_menu", Label: "输入法模式", Submenu: []*mygo.MenuItem{
+			{ID: "input_mode:" + tis.ModeOff, Label: "关闭", Type: mygo.MenuItemRadio, Click: func(*mygo.MenuItem, *mygo.Window) { a.setInputMode(tis.ModeOff) }},
+			{ID: "input_mode:" + tis.ModeLock, Label: "全局锁定", Type: mygo.MenuItemRadio, Click: func(*mygo.MenuItem, *mygo.Window) { a.setInputMode(tis.ModeLock) }},
+			{ID: "input_mode:" + tis.ModePerApp, Label: "分应用规则", Type: mygo.MenuItemRadio, Click: func(*mygo.MenuItem, *mygo.Window) { a.setInputMode(tis.ModePerApp) }},
 		}},
 		{ID: "sources_menu", Label: "切换输入法", Submenu: sourceSubmenu},
 		mygo.Separator(),
@@ -565,6 +555,7 @@ func (a *app) update() {
 	trusted := a.trusted
 	inputTrusted := a.inputTrusted
 	svc := a.gestureSvc
+	inputRev := a.inputState.configRev
 	a.mu.Unlock()
 	a.updateMu.Lock()
 	updateVer := ""
@@ -581,8 +572,9 @@ func (a *app) update() {
 		}
 	}
 	needInputPerm := !inputTrusted && gesture.ConfigNeedsLogiInputMonitoring(st.cfg.Gesture, logiProducts)
-	key := fmt.Sprintf("%v|%s|%s|%s|%v|%v|%v|%s",
-		st.cfg.Locked, st.cfg.LockedID, st.current, st.err,
+	inputMode := st.cfg.Input.EffectiveMode()
+	key := fmt.Sprintf("%s|%d|%s|%s|%s|%v|%v|%v|%s",
+		inputMode, inputRev, st.cfg.LockedID, st.current, st.err,
 		st.cfg.Gesture.Enabled, trusted, needInputPerm, updateVer)
 	if key == a.drawn && a.menu != nil {
 		return
@@ -590,9 +582,12 @@ func (a *app) update() {
 	a.drawn = key
 
 	if a.tray != nil {
-		if st.cfg.Locked {
+		switch inputMode {
+		case tis.ModeLock:
 			a.tray.SetToolTip("Tack 正在锁定：" + lockedName + "（当前：" + currentName + "）")
-		} else {
+		case tis.ModePerApp:
+			a.tray.SetToolTip("Tack 分应用规则，当前：" + currentName)
+		default:
 			a.tray.SetToolTip("Tack 未锁定，当前：" + currentName)
 		}
 	}
@@ -600,20 +595,32 @@ func (a *app) update() {
 	if a.menu == nil {
 		return
 	}
-	lockLabel := "锁定输入法（当前：" + currentName + "）"
-	if st.cfg.Locked {
+	lockLabel := "输入法管理：已关闭（当前：" + currentName + "）"
+	switch inputMode {
+	case tis.ModeLock:
 		lockLabel = "锁定输入法：" + lockedName
+	case tis.ModePerApp:
+		lockLabel = "分应用规则（当前：" + currentName + "）"
 	}
 	if st.err != "" {
 		lockLabel += "（" + st.err + "）"
 	}
 	if it := a.menu.ItemByID("lock"); it != nil {
 		it.SetLabel(lockLabel)
-		it.SetChecked(st.cfg.Locked)
+		it.SetChecked(inputMode != tis.ModeOff)
+	}
+	for _, m := range []string{tis.ModeOff, tis.ModeLock, tis.ModePerApp} {
+		if it := a.menu.ItemByID("input_mode:" + m); it != nil {
+			it.SetChecked(inputMode == m)
+		}
+	}
+	checkedSourceID := st.cfg.LockedID
+	if inputMode != tis.ModeLock && st.current != "" {
+		checkedSourceID = st.current
 	}
 	for _, s := range st.sources {
 		if it := a.menu.ItemByID("src:" + s.ID); it != nil {
-			it.SetChecked(s.ID == st.cfg.LockedID)
+			it.SetChecked(s.ID == checkedSourceID)
 		}
 	}
 	a.mu.Lock()
@@ -621,12 +628,12 @@ func (a *app) update() {
 	inputSync := a.settingsInputSync
 	a.mu.Unlock()
 	if settingsWin != nil && inputSync != nil {
-		locked := st.cfg.Locked
+		inputCfg := st.cfg.Input.Clone()
 		lockedID := st.cfg.LockedID
 		curID := st.current
 		srcs := append([]tis.Source(nil), st.sources...)
 		settingsWin.Update(func() {
-			inputSync(locked, lockedID, curID, srcs)
+			inputSync(inputCfg, lockedID, curID, srcs)
 		})
 	}
 	if it := a.menu.ItemByID("gesture_enabled"); it != nil {
@@ -673,132 +680,7 @@ func (a *app) wakeInputLoop() {
 // An app that puts its own input source back right after the switch would be
 // fought forever, so a select that does not hold is retried later and later.
 func (a *app) loop() {
-	a.mu.Lock()
-	if a.inputWakeCh == nil {
-		a.inputWakeCh = make(chan struct{}, 1)
-	}
-	ch := a.inputWakeCh
-	a.mu.Unlock()
-
-	burstDelays := []time.Duration{150 * time.Millisecond, 300 * time.Millisecond, 500 * time.Millisecond}
-	burstIdx := len(burstDelays)
-
-	timer := time.NewTimer(100 * time.Millisecond)
-	defer timer.Stop()
-
-	var (
-		misses          int       // selects that came back
-		awaiting        time.Time // when the last select was made
-		nextTry         time.Time
-		lastGesturePoll time.Time
-	)
-
-	for {
-		select {
-		case <-ch:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			burstIdx = 0
-		case <-timer.C:
-		}
-
-		a.mu.Lock()
-		locked := a.cfg.Locked
-		target := a.cfg.LockedID
-		previous := a.current
-		installed := a.names[target] != ""
-		needGesturePoll := a.gestureSvc != nil && (a.settingsWin != nil || !a.trusted)
-		a.mu.Unlock()
-
-		if needGesturePoll && time.Since(lastGesturePoll) >= 2*time.Second {
-			lastGesturePoll = time.Now()
-			a.pollGestureState()
-		}
-
-		nextWait := func(d time.Duration) {
-			if needGesturePoll && d > 2*time.Second {
-				d = 2 * time.Second
-			}
-			timer.Reset(d)
-		}
-
-		var current string
-		var err error
-		mygo.RunOnMain(func() { current, err = tis.Current() })
-		if err != nil {
-			nextWait(5 * time.Second)
-			continue
-		}
-		if a.debug {
-			log.Printf("tick current=%q locked=%v target=%q", current, locked, target)
-		}
-		if current != previous {
-			a.mu.Lock()
-			a.current = current
-			a.mu.Unlock()
-			mygo.RunOnMain(a.update)
-		}
-		a.scheduleReload()
-		if current == target {
-			misses, awaiting, nextTry = 0, time.Time{}, time.Time{}
-			if locked && burstIdx < len(burstDelays) {
-				d := burstDelays[burstIdx]
-				burstIdx++
-				nextWait(d)
-			} else {
-				nextWait(30 * time.Second)
-			}
-			continue
-		}
-		if !locked || target == "" || !installed {
-			misses, awaiting, nextTry = 0, time.Time{}, time.Time{}
-			nextWait(30 * time.Second)
-			continue
-		}
-		if !awaiting.IsZero() {
-			// The switch we made did not hold: back off, 300ms and doubling
-			// to 4.8s, rather than switching every tick.
-			misses++
-			if misses > 4 {
-				misses = 4
-			}
-			nextTry = time.Now().Add(300 * time.Millisecond << misses)
-			awaiting = time.Time{}
-			if a.debug {
-				log.Printf("%s came back, trying again in %s", target, time.Until(nextTry).Round(time.Millisecond))
-			}
-		}
-		if now := time.Now(); now.Before(nextTry) {
-			d := nextTry.Sub(now)
-			if d < 50*time.Millisecond {
-				d = 50 * time.Millisecond
-			}
-			nextWait(d)
-			continue
-		}
-		var selErr error
-		mygo.RunOnMain(func() { selErr = tis.Select(target) })
-		if selErr == nil {
-			a.mu.Lock()
-			a.current = target
-			a.lastErr = ""
-			a.mu.Unlock()
-		}
-		if selErr != nil {
-			a.fail(selErr.Error())
-			nextWait(2 * time.Second)
-			continue
-		}
-		awaiting = time.Now()
-		if a.debug {
-			log.Printf("selected %q", target)
-		}
-		nextWait(150 * time.Millisecond)
-	}
+	a.runInputLoop()
 }
 
 

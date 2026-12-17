@@ -632,16 +632,20 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		a.wakeInputLoop()
 
 	case "frontmost_app_changed":
+		changed := false
 		if ev.BundleID != "" {
 			a.mu.Lock()
-			changed := a.lastFrontApp.BundleID != ev.BundleID
+			changed = a.lastFrontApp.BundleID != ev.BundleID
 			a.lastFrontApp = gesturemod.AppInfo{BundleID: ev.BundleID, Name: ev.Extra}
 			a.mu.Unlock()
 			if changed {
+				a.onFrontmostAppChanged(ev.BundleID)
 				mygo.RunOnMain(a.update)
 			}
 		}
-		a.wakeInputLoop()
+		if !changed {
+			a.wakeInputLoop()
+		}
 
 	case "ble_status_changed":
 		go a.syncControlCenter()
@@ -974,8 +978,12 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		}
 
 	case "cc_toggle_input_lock":
-		st := a.state()
-		a.setLocked(!st.cfg.Locked)
+		a.toggleInputEnabled()
+
+	case "cc_input_mode":
+		if ev.Extra != "" {
+			a.setInputMode(ev.Extra)
+		}
 
 	case "cc_select_input_source":
 		if ev.Extra != "" {

@@ -16,6 +16,7 @@ final class ControlCenterController: NSObject {
         bleProximityState: "idle",
         bleBluetoothState: "unknown",
         inputLocked: false,
+        inputMode: "off",
         inputSourceName: "",
         inputSourceID: "",
         inputSources: [],
@@ -697,7 +698,15 @@ final class ControlCenterController: NSObject {
             bleBadgeLabel?.stringValue = s.blerssi != 0 ? "\(s.blerssi) dBm" : ""
         }
 
-        inputTile?.setActive(s.inputLocked, subtitle: s.inputSourceName.isEmpty ? (s.inputLocked ? "已锁定" : "未锁定") : s.inputSourceName)
+        let inputMode = Self.effectiveInputMode(s)
+        switch inputMode {
+        case "lock":
+            inputTile?.setActive(true, title: "锁定输入法", subtitle: s.inputSourceName.isEmpty ? "已锁定" : s.inputSourceName)
+        case "per_app":
+            inputTile?.setActive(true, title: "分应用规则", subtitle: s.inputSourceName.isEmpty ? "已开启" : "当前：\(s.inputSourceName)")
+        default:
+            inputTile?.setActive(false, title: "输入法", subtitle: s.inputSourceName.isEmpty ? "已关闭" : "已关闭 · \(s.inputSourceName)")
+        }
         gestureTile?.setActive(s.gestureEnabled, subtitle: s.gestureEnabled ? "已开启" : "已关闭")
 
         let modeText: String
@@ -1438,8 +1447,34 @@ final class ControlCenterController: NSObject {
         emit("cc_apply_preset", extra: id)
     }
 
+    private static func effectiveInputMode(_ s: ControlCenterState) -> String {
+        switch s.inputMode {
+        case "lock", "per_app", "off": return s.inputMode
+        default: return s.inputLocked ? "lock" : "off"
+        }
+    }
+
     private func showInputSourceMenu(anchor: NSView) {
         let menu = NSMenu()
+        let menuWidth: CGFloat = 220
+
+        let modeItem = NSMenuItem()
+        modeItem.view = InputModeSelectorMenuItemView(
+            activeMode: Self.effectiveInputMode(currentState),
+            width: menuWidth,
+            onSelect: { [weak self] mode in
+                self?.emit("cc_input_mode", extra: mode)
+            }
+        )
+        menu.addItem(modeItem)
+
+        menu.addItem(.separator())
+
+        let headerItem = NSMenuItem()
+        headerItem.isEnabled = false
+        headerItem.view = InputMenuSectionHeaderView(title: "切换当前输入法", width: menuWidth)
+        menu.addItem(headerItem)
+
         if currentState.inputSources.isEmpty {
             let empty = NSMenuItem(title: "未检测到输入法", action: nil, keyEquivalent: "")
             empty.isEnabled = false
@@ -1450,6 +1485,7 @@ final class ControlCenterController: NSObject {
                 let rowView = InputSourceMenuItemView(
                     name: src.name,
                     isSelected: src.id == currentState.inputSourceID,
+                    width: menuWidth,
                     onSelect: { [weak self] in
                         self?.emit("cc_select_input_source", extra: src.id)
                     },
@@ -1814,8 +1850,9 @@ private final class TileButton: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    func setActive(_ active: Bool, subtitle: String) {
+    func setActive(_ active: Bool, title: String? = nil, subtitle: String) {
         isActive = active
+        if let title { titleLabel.stringValue = title }
         subLabel.stringValue = subtitle
         if active {
             iconBg.layer?.backgroundColor = activeColor.cgColor
@@ -2315,6 +2352,113 @@ private final class CCThemedBadgeView: NSView {
     }
 }
 
+private final class InputModeSelectorMenuItemView: NSView {
+    private let options: [(title: String, mode: String)] = [
+        ("关闭", "off"),
+        ("全局锁定", "lock"),
+        ("分应用", "per_app"),
+    ]
+    private var activeMode: String
+    private let onSelect: (String) -> Void
+    private let trackView = NSView()
+    private var buttons: [NSButton] = []
+
+    init(activeMode: String, width: CGFloat, onSelect: @escaping (String) -> Void) {
+        self.activeMode = activeMode
+        self.onSelect = onSelect
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 34))
+
+        let padX: CGFloat = 8
+        let trackH: CGFloat = 26
+        trackView.frame = NSRect(x: padX, y: 4, width: width - padX * 2, height: trackH)
+        trackView.wantsLayer = true
+        trackView.layer?.cornerRadius = 7
+        trackView.layer?.borderWidth = 1
+        addSubview(trackView)
+
+        let inset: CGFloat = 2
+        let gap: CGFloat = 2
+        let innerW = trackView.bounds.width - inset * 2
+        let segW = (innerW - gap * CGFloat(options.count - 1)) / CGFloat(options.count)
+
+        for (idx, opt) in options.enumerated() {
+            let btn = NSButton(frame: NSRect(
+                x: inset + CGFloat(idx) * (segW + gap),
+                y: inset,
+                width: segW,
+                height: trackH - inset * 2
+            ))
+            btn.isBordered = false
+            btn.title = opt.title
+            btn.tag = idx
+            btn.target = self
+            btn.action = #selector(onSegmentClicked(_:))
+            btn.wantsLayer = true
+            btn.layer?.cornerRadius = 5
+            btn.setButtonType(.momentaryChange)
+            trackView.addSubview(btn)
+            buttons.append(btn)
+        }
+        applyTheme()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTheme()
+    }
+
+    private func applyTheme() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        trackView.layer?.backgroundColor = isDark
+            ? NSColor.white.withAlphaComponent(0.06).cgColor
+            : NSColor.black.withAlphaComponent(0.05).cgColor
+        trackView.layer?.borderColor = isDark
+            ? NSColor.white.withAlphaComponent(0.09).cgColor
+            : NSColor.black.withAlphaComponent(0.08).cgColor
+
+        for (idx, btn) in buttons.enumerated() {
+            let selected = options[idx].mode == activeMode
+            btn.layer?.backgroundColor = selected ? NSColor.systemBlue.cgColor : NSColor.clear.cgColor
+            let color: NSColor = selected ? .white : .secondaryLabelColor
+            let font: NSFont = .systemFont(ofSize: 11.5, weight: selected ? .semibold : .medium)
+            let pStyle = NSMutableParagraphStyle()
+            pStyle.alignment = .center
+            btn.attributedTitle = NSAttributedString(
+                string: options[idx].title,
+                attributes: [
+                    .font: font,
+                    .foregroundColor: color,
+                    .paragraphStyle: pStyle,
+                ]
+            )
+        }
+    }
+
+    @objc private func onSegmentClicked(_ sender: NSButton) {
+        guard sender.tag >= 0 && sender.tag < options.count else { return }
+        let mode = options[sender.tag].mode
+        activeMode = mode
+        applyTheme()
+        enclosingMenuItem?.menu?.cancelTracking()
+        onSelect(mode)
+    }
+}
+
+private final class InputMenuSectionHeaderView: NSView {
+    init(title: String, width: CGFloat) {
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 18))
+        let lbl = NSTextField(labelWithString: title)
+        lbl.font = .systemFont(ofSize: 10.5, weight: .medium)
+        lbl.textColor = .secondaryLabelColor
+        lbl.frame = NSRect(x: 12, y: 2, width: width - 24, height: 14)
+        addSubview(lbl)
+    }
+
+    required init?(coder: NSCoder) { nil }
+}
+
 private final class InputSourceMenuItemView: NSView {
     private let onSelect: () -> Void
     private let onOpenSettings: () -> Void
@@ -2322,12 +2466,12 @@ private final class InputSourceMenuItemView: NSView {
     private let gearBtn = NSButton()
     private var tracking: NSTrackingArea?
 
-    init(name: String, isSelected: Bool, onSelect: @escaping () -> Void, onOpenSettings: @escaping () -> Void) {
+    init(name: String, isSelected: Bool, width: CGFloat = 220, onSelect: @escaping () -> Void, onOpenSettings: @escaping () -> Void) {
         self.onSelect = onSelect
         self.onOpenSettings = onOpenSettings
-        super.init(frame: NSRect(x: 0, y: 0, width: 196, height: 26))
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 26))
 
-        hoverBg.frame = NSRect(x: 5, y: 1, width: 186, height: 24)
+        hoverBg.frame = NSRect(x: 5, y: 1, width: width - 10, height: 24)
         hoverBg.wantsLayer = true
         hoverBg.layer?.cornerRadius = 5
         hoverBg.layer?.backgroundColor = NSColor.clear.cgColor
@@ -2344,10 +2488,10 @@ private final class InputSourceMenuItemView: NSView {
         titleLbl.font = .systemFont(ofSize: 13, weight: .regular)
         titleLbl.textColor = .labelColor
         titleLbl.lineBreakMode = .byTruncatingTail
-        titleLbl.frame = NSRect(x: 24, y: 5, width: 136, height: 16)
+        titleLbl.frame = NSRect(x: 24, y: 5, width: width - 60, height: 16)
         addSubview(titleLbl)
 
-        gearBtn.frame = NSRect(x: 164, y: 2, width: 22, height: 22)
+        gearBtn.frame = NSRect(x: width - 32, y: 2, width: 22, height: 22)
         gearBtn.isBordered = false
         gearBtn.bezelStyle = .inline
         let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .regular)

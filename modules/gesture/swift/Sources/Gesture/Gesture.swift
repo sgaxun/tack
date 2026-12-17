@@ -177,6 +177,8 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     @MainActor
     private lazy var overlay = OverlayController()
+    @MainActor
+    private lazy var inputSourceHUD = InputSourceHUDController()
     @MainActor private lazy var windowLayout = WindowLayout()
     private let missionControl = MissionControlPro()
 
@@ -925,6 +927,12 @@ final class MacGestureService: Service, @unchecked Sendable {
         lock.unlock()
         Task { @MainActor [weak self] in
             self?.overlay.flashHUD(label: label, detail: detail, matched: matched, nearCocoaPoint: mouseLoc, config: cfg)
+        }
+    }
+
+    func showInputHUD(sourceID: String, shortLabel: String, fullName: String, position: String) {
+        Task { @MainActor [weak self] in
+            self?.inputSourceHUD.show(sourceID: sourceID, shortLabel: shortLabel, fullName: fullName, position: position)
         }
     }
 

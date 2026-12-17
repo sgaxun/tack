@@ -124,6 +124,7 @@ type Service interface {
 	Stop()
 	UpdateHUD(label string, detail string, matched bool)
 	FlashHUD(label string, detail string, matched bool)
+	ShowInputHUD(sourceID string, shortLabel string, fullName string, position string)
 	SendShortcut(key string, cmd, opt, ctrl, shift bool) error
 	PerformSystemAction(action string) error
 
@@ -374,6 +375,7 @@ type ControlCenterState struct {
 	BLEProximityState string
 	BLEBluetoothState string
 	InputLocked       bool
+	InputMode         string // "off" | "lock" | "per_app"
 	InputSourceName   string
 	InputSourceID     string
 	InputSources      []InputSourceInfo
