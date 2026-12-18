@@ -10,6 +10,7 @@ export interface FeatureRowCopy {
   kicker: string;
   title: string;
   body: TextSegment[];
+  fit?: 'cover' | 'stage' | 'split-portrait';
   animatedHint?: boolean;
   tone: 'blue' | 'indigo' | 'teal' | 'violet';
 }
@@ -52,6 +53,14 @@ export interface SiteCopy {
       caption: string;
       animatedHint?: boolean;
       tone: 'blue' | 'indigo' | 'teal' | 'violet';
+    }>;
+  };
+  allFeatures: {
+    title: string;
+    sub: string;
+    groups: Array<{
+      title: string;
+      items: string[];
     }>;
   };
   more: {

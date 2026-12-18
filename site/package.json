@@ -7,7 +7,8 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "check": "astro check"
+    "check": "astro check",
+    "deploy": "npm run check && npm run build && wrangler pages deploy dist --project-name=tack --branch=main"
   },
   "dependencies": {
     "astro": "^5.7.13"

@@ -80,6 +80,7 @@ const readmeUrl =
                     name={row.slot}
                     alt={row.title}
                     aspect="16/10"
+                    fit={row.fit ?? 'stage'}
                     animatedHint={row.animatedHint}
                     tone={row.tone}
                   />
@@ -117,8 +118,31 @@ const readmeUrl =
       </div>
     </section>
 
-    <!-- 4. Native Reliability: 3 Tiles + Quiet Chips (#000000) -->
-    <section id="more" class="band">
+    <!-- 4. Complete 12-Module Overview (#000000) -->
+    <section id="all-features" class="band">
+      <div class="wrap">
+        <div class="sec-head reveal">
+          <h2 class="sec-h2">{copy.allFeatures.title}</h2>
+          <p class="sec-sub">{copy.allFeatures.sub}</p>
+        </div>
+
+        <div class="spec-grid reveal">
+          {copy.allFeatures.groups.map((group) => (
+            <div class="spec-card">
+              <h3>{group.title}</h3>
+              <ul>
+                {group.items.map((item) => (
+                  <li>{item}</li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Native Reliability: 3 Tiles + Quiet Chips (#0b0b0d) -->
+    <section id="more" class="band alt">
       <div class="wrap">
         <div class="sec-head reveal">
           <h2 class="sec-h2">{copy.more.title}</h2>
@@ -165,8 +189,8 @@ const readmeUrl =
       </div>
     </section>
 
-    <!-- 5. Install (#0b0b0d) -->
-    <section id="install" class="band alt">
+    <!-- 6. Install (#000000) -->
+    <section id="install" class="band">
       <div class="wrap-narrow">
         <div class="sec-head reveal">
           <h2 class="sec-h2">{copy.install.title}</h2>
@@ -207,8 +231,8 @@ const readmeUrl =
       </div>
     </section>
 
-    <!-- 6. FAQ (#000000) -->
-    <section id="faq" class="band">
+    <!-- 7. FAQ (#0b0b0d) -->
+    <section id="faq" class="band alt">
       <div class="wrap-narrow">
         <div class="sec-head reveal">
           <h2 class="sec-h2">{copy.faq.title}</h2>
@@ -239,7 +263,67 @@ const readmeUrl =
       </div>
     </div>
   </footer>
+
+  <!-- Lightbox Modal -->
+  <div id="tack-lightbox" class="lightbox" hidden aria-hidden="true" role="dialog" aria-modal="true">
+    <button type="button" class="lb-close" aria-label="Close">×</button>
+    <div class="lb-stage">
+      <img id="tack-lightbox-img" src="" alt="" />
+    </div>
+  </div>
 </BaseLayout>
+
+<script is:inline>
+  (() => {
+    const lb = document.getElementById('tack-lightbox');
+    const lbImg = document.getElementById('tack-lightbox-img');
+    const closeBtn = lb ? lb.querySelector('.lb-close') : null;
+    if (lb && lbImg) {
+      const close = () => {
+        lb.hidden = true;
+        lb.setAttribute('aria-hidden', 'true');
+        lbImg.removeAttribute('src');
+        document.body.style.overflow = '';
+      };
+
+      const open = (src, alt) => {
+        lbImg.src = src;
+        lbImg.alt = alt || '';
+        lb.hidden = false;
+        lb.setAttribute('aria-hidden', 'false');
+        document.body.style.overflow = 'hidden';
+        lb.scrollTop = 0;
+      };
+
+      document.addEventListener('click', (e) => {
+        const target = e.target;
+        const trigger = target && target.closest ? target.closest('[data-lightbox-src]') : null;
+        if (trigger) {
+          const src = trigger.getAttribute('data-lightbox-src');
+          if (src) open(src, trigger.getAttribute('data-lightbox-alt') || '');
+          return;
+        }
+        if (target === lb || target === closeBtn || (target && target.classList && target.classList.contains('lb-stage'))) {
+          close();
+        }
+      });
+
+      document.addEventListener('keydown', (e) => {
+        if (!lb.hidden && e.key === 'Escape') close();
+      });
+
+      document.querySelectorAll('[data-lightbox-src]').forEach((el) => {
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            const src = el.getAttribute('data-lightbox-src');
+            if (src) open(src, el.getAttribute('data-lightbox-alt') || '');
+          }
+        });
+      });
+    }
+  })();
+</script>
 
 <script is:inline>
   (() => {
@@ -595,6 +679,93 @@ const readmeUrl =
     color: var(--text);
   }
 
+  /* 12-Module Spec Grid */
+  .spec-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  .spec-card {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 20px;
+  }
+
+  .spec-card h3 {
+    margin: 0 0 10px;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text);
+    letter-spacing: -0.01em;
+  }
+
+  .spec-card ul {
+    margin: 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 13.5px;
+    line-height: 1.5;
+  }
+
+  /* Lightbox */
+  .lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 200;
+    background: rgba(0, 0, 0, 0.88);
+    backdrop-filter: blur(10px);
+    overflow-y: auto;
+    padding: 48px 20px;
+  }
+
+  .lightbox[hidden] {
+    display: none;
+  }
+
+  .lb-stage {
+    min-height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .lb-stage img {
+    max-width: min(92vw, 1180px);
+    height: auto;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.8);
+    display: block;
+  }
+
+  .lb-close {
+    position: fixed;
+    top: 16px;
+    right: 20px;
+    z-index: 210;
+    width: 36px;
+    height: 36px;
+    border-radius: 99px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(30, 30, 34, 0.85);
+    color: #f5f5f7;
+    font-size: 22px;
+    line-height: 1;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .lb-close:hover {
+    background: rgba(56, 56, 62, 0.95);
+  }
+
   /* Responsive */
   @media (max-width: 900px) {
     .row,
@@ -617,6 +788,10 @@ const readmeUrl =
     .install-steps {
       grid-template-columns: 1fr;
     }
+
+    .spec-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
   }
 
   @media (max-width: 640px) {
@@ -626,6 +801,10 @@ const readmeUrl =
 
     .sec-head {
       margin-bottom: 40px;
+    }
+
+    .spec-grid {
+      grid-template-columns: 1fr;
     }
   }
 </style>
