@@ -16,7 +16,7 @@ export const zhCopy: SiteCopy = {
     altLangLabel: 'English',
   },
   hero: {
-    eyebrow: 'v0.15.0 · 现已支持分应用输入法与 HUD',
+    eyebrow: 'v0.15.1 · 窗口切换现已支持按当前显示器过滤',
     title: 'Tack',
     lede: [
       { text: '把十二项高频桌面工具，收进菜单栏的一枚图钉。' },
@@ -206,6 +206,7 @@ export const zhCopy: SiteCopy = {
           '紧凑横向 MRU 切换条（按住 Tab/⇧Tab 切、松开即切）',
           '悬停多窗口实时缩略图预览与单窗口快速关闭',
           '同步 Dock 未读消息角标，支持运行中应用排序',
+          '支持按鼠标所在显示器与当前桌面空间过滤，跨屏多窗口显示 1/2 角标与预览',
         ],
       },
       {

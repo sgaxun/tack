@@ -16,7 +16,7 @@ export const enCopy: SiteCopy = {
     altLangLabel: '中文',
   },
   hero: {
-    eyebrow: 'v0.15.0 · Now with Per-App Input & HUD',
+    eyebrow: 'v0.15.1 · Now with Per-Display Window Switcher Filtering',
     title: 'Tack',
     lede: [
       { text: 'Twelve everyday Mac utilities distilled into one menu bar pin. ' },
@@ -206,6 +206,7 @@ export const enCopy: SiteCopy = {
           'Compact horizontal MRU bar (hold Tab/⇧Tab and release to switch)',
           'Hover multi-window live thumbnails & single-window close button',
           'Syncs Dock unread badges & supports dragging running app order',
+          'Filter by current display & active Space with split badges (e.g. 1/2) & previews',
         ],
       },
       {
