@@ -1,11 +1,12 @@
 ---
 import { resolveMedia } from '../lib/media';
+import { withBase } from '../i18n';
 
 export interface Props {
   name: string;
   alt: string;
   aspect?: '16/10' | '16/9';
-  fit?: 'cover' | 'stage' | 'split-portrait';
+  fit?: 'cover' | 'stage' | 'popover';
   animatedHint?: boolean;
   tone?: 'blue' | 'indigo' | 'teal' | 'violet';
 }
@@ -23,7 +24,7 @@ const media = resolveMedia(name);
 const hintExt = animatedHint ? 'mp4 / gif' : 'jpg / png';
 ---
 
-<div class={`shot tone-${tone} ${media ? `fit-${fit}` : ''}`} style={`aspect-ratio: ${aspect}`}>
+<div class={`shot tone-${tone} ${media ? `fit-${fit}` : ''}`} style={fit === 'popover' ? undefined : `aspect-ratio: ${aspect}`}>
   {media ? (
     media.kind === 'video' ? (
       <div class="shot-stage-inner">
@@ -37,27 +38,29 @@ const hintExt = animatedHint ? 'mp4 / gif' : 'jpg / png';
           aria-label={alt}
         ></video>
       </div>
-    ) : fit === 'split-portrait' ? (
-      <div
-        class="shot-stage-inner shot-split shot-zoom"
-        data-lightbox-src={media.src}
-        data-lightbox-alt={alt}
-        role="button"
-        tabindex="0"
-        aria-label={alt}
-      >
-        <div class="split-card split-top">
-          <img src={media.src} alt={alt} loading="lazy" decoding="async" class="split-img top" />
+    ) : fit === 'popover' ? (
+      <div class="popover-wrap">
+        <div class="popover-bar" aria-hidden="true">
+          <span class="popover-pin">
+            <img src={withBase('icon.png')} width="14" height="14" alt="" />
+          </span>
         </div>
-        <div class="split-card split-bottom">
-          <img src={media.src} alt="" aria-hidden="true" loading="lazy" decoding="async" class="split-img bottom" />
+        <div
+          class="popover-card shot-zoom"
+          data-lightbox-src={media.src}
+          data-lightbox-alt={alt}
+          role="button"
+          tabindex="0"
+          aria-label={alt}
+        >
+          <img src={media.src} alt={alt} loading="lazy" decoding="async" class="popover-img" />
+          <span class="zoom-badge" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="7" />
+              <path d="M21 21l-4.35-4.35M11 8v6M8 11h6" />
+            </svg>
+          </span>
         </div>
-        <span class="zoom-badge" aria-hidden="true">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="11" cy="11" r="7" />
-            <path d="M21 21l-4.35-4.35M11 8v6M8 11h6" />
-          </svg>
-        </span>
       </div>
     ) : (
       <div
@@ -146,20 +149,77 @@ const hintExt = animatedHint ? 'mp4 / gif' : 'jpg / png';
     background: radial-gradient(circle at 60% 40%, rgba(124, 58, 237, 0.18), transparent 65%), #0c0c10;
   }
 
-  .shot.fit-split-portrait.tone-blue {
-    background: radial-gradient(circle at 35% 35%, rgba(41, 151, 255, 0.16), transparent 65%), #0c0c10;
+  .shot.fit-popover {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    overflow: visible;
+    padding-block: 6px;
   }
 
-  .shot.fit-split-portrait.tone-indigo {
-    background: radial-gradient(circle at 65% 35%, rgba(91, 91, 240, 0.2), transparent 65%), #0c0c10;
+  .shot.fit-popover.tone-blue {
+    background: radial-gradient(circle at 50% 45%, rgba(41, 151, 255, 0.14), transparent 68%);
   }
 
-  .shot.fit-split-portrait.tone-teal {
-    background: radial-gradient(circle at 40% 60%, rgba(100, 210, 255, 0.15), transparent 65%), #0c0c10;
+  .shot.fit-popover.tone-indigo {
+    background: radial-gradient(circle at 50% 45%, rgba(91, 91, 240, 0.16), transparent 68%);
   }
 
-  .shot.fit-split-portrait.tone-violet {
-    background: radial-gradient(circle at 60% 40%, rgba(124, 58, 237, 0.18), transparent 65%), #0c0c10;
+  .shot.fit-popover.tone-teal {
+    background: radial-gradient(circle at 50% 45%, rgba(100, 210, 255, 0.14), transparent 68%);
+  }
+
+  .shot.fit-popover.tone-violet {
+    background: radial-gradient(circle at 50% 45%, rgba(124, 58, 237, 0.15), transparent 68%);
+  }
+
+  .popover-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .popover-bar {
+    width: min(100%, 360px);
+    height: 26px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    backdrop-filter: blur(12px);
+  }
+
+  .popover-pin {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 18px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  .popover-pin img {
+    display: block;
+    border-radius: 3px;
+  }
+
+  .popover-card {
+    position: relative;
+    width: min(100%, 340px);
+    border-radius: 16px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  }
+
+  .popover-img {
+    width: 100%;
+    height: auto;
+    display: block;
   }
 
   .shot-zoom {
@@ -189,47 +249,6 @@ const hintExt = animatedHint ? 'mp4 / gif' : 'jpg / png';
   .shot-zoom:focus-visible .zoom-badge {
     opacity: 1;
     transform: translateY(0);
-  }
-
-  .shot-split {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 16px;
-    padding: 20px 26px;
-    align-items: stretch;
-  }
-
-  .split-card {
-    position: relative;
-    height: 100%;
-    border-radius: 12px;
-    overflow: hidden;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-    background: #141417;
-  }
-
-  .split-card.split-top {
-    transform: translateY(-6px);
-  }
-
-  .split-card.split-bottom {
-    transform: translateY(6px);
-  }
-
-  .split-img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-  }
-
-  .split-img.top {
-    object-position: center top;
-  }
-
-  .split-img.bottom {
-    object-position: center bottom;
   }
 
   .shot.fit-cover .shot-media {
@@ -351,11 +370,6 @@ const hintExt = animatedHint ? 'mp4 / gif' : 'jpg / png';
 
   @media (max-width: 640px) {
     .shot.fit-stage .shot-stage-inner {
-      padding: 12px;
-    }
-
-    .shot-split {
-      gap: 10px;
       padding: 12px;
     }
   }

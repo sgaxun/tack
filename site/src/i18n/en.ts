@@ -47,7 +47,7 @@ export const enCopy: SiteCopy = {
         { text: 'multi-display DDC controls, Bluetooth batteries, 3-mode input switching, Keep Awake, and Screen Clean / Keyboard Lock', strong: true },
         { text: '—with global hotkey summon and customizable card order.' },
       ],
-      fit: 'split-portrait',
+      fit: 'popover',
       tone: 'blue',
     },
     {
@@ -70,7 +70,7 @@ export const enCopy: SiteCopy = {
         { text: 'P/E core CPU curves, memory pressure (App/Wired/Compressed), fan RPM, and per-core process load', strong: true },
         { text: '—hover any app to quit or ⌥-click to force quit.' },
       ],
-      fit: 'split-portrait',
+      fit: 'popover',
       tone: 'indigo',
     },
     {

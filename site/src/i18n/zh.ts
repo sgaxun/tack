@@ -47,7 +47,7 @@ export const zhCopy: SiteCopy = {
         { text: '多屏亮度音量、蓝牙电量、输入法三模式、保持常亮与屏幕清洁/锁键盘', strong: true },
         { text: '顺手直达；支持全局快捷键呼出，卡片顺序与显隐也可自由编排。' },
       ],
-      fit: 'split-portrait',
+      fit: 'popover',
       tone: 'blue',
     },
     {
@@ -70,7 +70,7 @@ export const zhCopy: SiteCopy = {
         { text: '大小核曲线、内存压力（App/联动/压缩）、风扇转速与单核进程排行', strong: true },
         { text: '；悬停即可退出或 ⌥ 强制结束异常进程。' },
       ],
-      fit: 'split-portrait',
+      fit: 'popover',
       tone: 'indigo',
     },
     {

@@ -10,7 +10,7 @@ export interface FeatureRowCopy {
   kicker: string;
   title: string;
   body: TextSegment[];
-  fit?: 'cover' | 'stage' | 'split-portrait';
+  fit?: 'cover' | 'stage' | 'popover';
   animatedHint?: boolean;
   tone: 'blue' | 'indigo' | 'teal' | 'violet';
 }

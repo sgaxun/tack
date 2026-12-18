@@ -73,8 +73,9 @@ const readmeUrl =
         <div class="rows">
           {copy.featureRows.map((row, idx) => {
             const flip = idx % 2 === 1;
+            const isPopover = row.fit === 'popover';
             return (
-              <div class={`row ${flip ? 'flip' : ''} reveal`}>
+              <div class={`row ${flip ? 'flip' : ''} ${isPopover ? 'is-popover' : ''} reveal`}>
                 <div class="row-media">
                   <MediaShot
                     name={row.slot}
@@ -395,6 +396,17 @@ const readmeUrl =
     grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
     gap: clamp(28px, 4vw, 56px);
     align-items: center;
+  }
+
+  .row.is-popover {
+    align-items: start;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  }
+
+  .row.is-popover .row-copy {
+    position: sticky;
+    top: 28vh;
+    padding-top: 28px;
   }
 
   .row.flip {
@@ -769,9 +781,16 @@ const readmeUrl =
   /* Responsive */
   @media (max-width: 900px) {
     .row,
-    .row.flip {
+    .row.flip,
+    .row.is-popover {
       grid-template-columns: 1fr;
       gap: 26px;
+      align-items: center;
+    }
+
+    .row.is-popover .row-copy {
+      position: static;
+      padding-top: 0;
     }
 
     .row.flip .row-media,
