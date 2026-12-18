@@ -175,4 +175,111 @@ final class SwitcherWindowTests: XCTestCase {
         XCTAssertEqual(res, .init(keptIndices: [0], totalCount: 1, showApp: true))
         XCTAssertNil(WindowSwitcherController.windowBadgeText(visibleCount: res.keptIndices.count, totalCount: res.totalCount))
     }
+
+    func testAXFallbackToOnscreenCGWindows() {
+        let onA = WindowSwitcherController.CGWinInfo(
+            id: 101, frame: CGRect(x: 100, y: 100, width: 1000, height: 700), name: "DataGrip", isOnscreen: true
+        )
+        let off1 = WindowSwitcherController.CGWinInfo(
+            id: 102, frame: CGRect(x: 200, y: 200, width: 400, height: 300), name: "", isOnscreen: false
+        )
+        let off2 = WindowSwitcherController.CGWinInfo(
+            id: 103, frame: CGRect(x: 300, y: 300, width: 400, height: 300), name: "", isOnscreen: false
+        )
+
+        // AX fails + 1 onscreen on A + 2 offscreen ghosts -> keeps only onscreen CGWindow
+        let failWithOnscreen = WindowSwitcherController.fallbackOnscreenWindows(
+            axSucceeded: false, axCount: 0, cgList: [onA, off1, off2]
+        )
+        XCTAssertEqual(failWithOnscreen?.map(\.id), [101])
+
+        // AX fails + only offscreen ghosts -> nil (preserve existing cache, do not clobber with [])
+        let failWithoutOnscreen = WindowSwitcherController.fallbackOnscreenWindows(
+            axSucceeded: false, axCount: 0, cgList: [off1, off2]
+        )
+        XCTAssertNil(failWithoutOnscreen)
+
+        // AX succeeds with 0 windows + 1 onscreen CGWindow -> falls back to onscreen CGWindow
+        let emptyAXWithOnscreen = WindowSwitcherController.fallbackOnscreenWindows(
+            axSucceeded: true, axCount: 0, cgList: [onA, off1]
+        )
+        XCTAssertEqual(emptyAXWithOnscreen?.map(\.id), [101])
+
+        // AX succeeds with 0 windows + 0 onscreen CGWindows -> genuinely 0-window app ([])
+        let emptyAXNoOnscreen = WindowSwitcherController.fallbackOnscreenWindows(
+            axSucceeded: true, axCount: 0, cgList: [off1]
+        )
+        XCTAssertEqual(emptyAXNoOnscreen?.count, 0)
+
+        // AX succeeds with >= 1 windows -> no fallback needed
+        let normalAX = WindowSwitcherController.fallbackOnscreenWindows(
+            axSucceeded: true, axCount: 1, cgList: [onA]
+        )
+        XCTAssertNil(normalAX)
+    }
+
+    func testInactiveSpaceDisplayAttribution() {
+        let screenUUIDs: [String?] = ["UUID-A", "UUID-B"]
+        // Space 3 is an inactive fullscreen/desktop Space on Display A; Space 6 is an inactive Space on Display B.
+        // Space 1 (active on A) and Space 2 (active on B) are NOT in inactiveSpaceDisplayUUID.
+        let inactiveMap: [Int: String] = [
+            3: "UUID-A",
+            6: "UUID-B",
+            9: "Main",
+        ]
+
+        // 1. Truly 0-window or active-Space-ghost app (spaces=[] or spaces=[1]) -> empty set -> shown on both A & B
+        let ghostDisplays = WindowSwitcherController.inactiveSpaceDisplayIndices(
+            offscreenWindows: [
+                (id: 1, frame: CGRect(x: 100, y: 100, width: 600, height: 400)),
+                (id: 2, frame: CGRect(x: 100, y: 100, width: 600, height: 400)),
+            ],
+            inactiveSpaceDisplayUUID: inactiveMap,
+            screenUUIDs: screenUUIDs,
+            screenFramesCocoa: screens,
+            primaryTop: primaryTop
+        ) { wid in wid == 1 ? [] : [1] }
+        XCTAssertEqual(ghostDisplays, [])
+        XCTAssertTrue(WindowSwitcherController.shouldShowAppWithNoActiveWindows(targetScreenIndex: 0, inactiveSpaceDisplays: ghostDisplays))
+        XCTAssertTrue(WindowSwitcherController.shouldShowAppWithNoActiveWindows(targetScreenIndex: 1, inactiveSpaceDisplays: ghostDisplays))
+
+        // 2. DataGrip fullscreened on Display A and switched away (Space 3 -> UUID-A) -> shown on A, hidden on B
+        let fullOnA = WindowSwitcherController.inactiveSpaceDisplayIndices(
+            offscreenWindows: [(id: 10, frame: CGRect(x: 0, y: 0, width: 1440, height: 900))],
+            inactiveSpaceDisplayUUID: inactiveMap,
+            screenUUIDs: screenUUIDs,
+            screenFramesCocoa: screens,
+            primaryTop: primaryTop
+        ) { _ in [3] }
+        XCTAssertEqual(fullOnA, [0])
+        XCTAssertTrue(WindowSwitcherController.shouldShowAppWithNoActiveWindows(targetScreenIndex: 0, inactiveSpaceDisplays: fullOnA))
+        XCTAssertFalse(WindowSwitcherController.shouldShowAppWithNoActiveWindows(targetScreenIndex: 1, inactiveSpaceDisplays: fullOnA))
+
+        // 3. Separate Spaces OFF ("Main") falls back to window frame overlap (x=1600 -> Display B)
+        let mainFallback = WindowSwitcherController.inactiveSpaceDisplayIndices(
+            offscreenWindows: [(id: 20, frame: CGRect(x: 1600, y: 100, width: 800, height: 600))],
+            inactiveSpaceDisplayUUID: inactiveMap,
+            screenUUIDs: screenUUIDs,
+            screenFramesCocoa: screens,
+            primaryTop: primaryTop
+        ) { _ in [9] }
+        XCTAssertEqual(mainFallback, [1])
+        XCTAssertFalse(WindowSwitcherController.shouldShowAppWithNoActiveWindows(targetScreenIndex: 0, inactiveSpaceDisplays: mainFallback))
+        XCTAssertTrue(WindowSwitcherController.shouldShowAppWithNoActiveWindows(targetScreenIndex: 1, inactiveSpaceDisplays: mainFallback))
+
+        // 4. Inactive Space windows on both Display A and Display B -> shown on both
+        let bothDisplays = WindowSwitcherController.inactiveSpaceDisplayIndices(
+            offscreenWindows: [
+                (id: 30, frame: CGRect(x: 100, y: 100, width: 800, height: 600)),
+                (id: 31, frame: CGRect(x: 1600, y: 100, width: 800, height: 600)),
+            ],
+            inactiveSpaceDisplayUUID: inactiveMap,
+            screenUUIDs: screenUUIDs,
+            screenFramesCocoa: screens,
+            primaryTop: primaryTop
+        ) { wid in wid == 30 ? [3] : [6] }
+        XCTAssertEqual(bothDisplays, [0, 1])
+        XCTAssertTrue(WindowSwitcherController.shouldShowAppWithNoActiveWindows(targetScreenIndex: 0, inactiveSpaceDisplays: bothDisplays))
+        XCTAssertTrue(WindowSwitcherController.shouldShowAppWithNoActiveWindows(targetScreenIndex: 1, inactiveSpaceDisplays: bothDisplays))
+    }
 }

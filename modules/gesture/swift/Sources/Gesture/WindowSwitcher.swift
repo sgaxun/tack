@@ -197,6 +197,7 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor private var activePrimaryTop: CGFloat = 900
     @MainActor private var activeTargetScreenIndex: Int?
     @MainActor private var activeTargetVisibleFrame: NSRect = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    @MainActor private var activeSpaceSnapshot: DisplaySpaceLookup.Snapshot?
     @MainActor private var mruBundleIDs: [String] = []
     @MainActor private var isHoldSession = false
     @MainActor private var isCompactMRUMode = false
@@ -641,6 +642,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         let screen = screens.first { NSPointInRect(mouseLoc, $0.frame) } ?? NSScreen.main ?? screens.first
         activeTargetScreenIndex = screen.flatMap { s in frames.firstIndex(of: s.frame) }
         activeTargetVisibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        activeSpaceSnapshot = (filterByCurrentScreen && frames.count > 1) ? DisplaySpaceLookup.snapshot(for: screens) : nil
     }
 
     @MainActor
@@ -851,11 +853,13 @@ final class WindowSwitcherController: @unchecked Sendable {
             let name = runApp.localizedName ?? bid
             let icon = iconForApp(bundleID: bid, runningApp: runApp)
             let windows: [WindowEntry]
+            let cgList: [CGWinInfo]
             if bid == selfID {
                 windows = selfWins
+                cgList = []
             } else {
                 let pid = runApp.processIdentifier
-                let cgList = cgWindowsByPID[pid] ?? []
+                cgList = cgWindowsByPID[pid] ?? []
                 windows = mergeExternalWindows(pid: pid, cgList: cgList, allowNewOnscreenCG: allowNewOnscreenCG)
                 externalTargets.append((bundleID: bid, pid: pid, cgList: cgList))
             }
@@ -870,6 +874,9 @@ final class WindowSwitcherController: @unchecked Sendable {
                     primaryTop: activePrimaryTop
                 )
                 if !res.showApp { continue }
+                if res.totalCount == 0 && !shouldShowWhenEmpty(cgList: cgList, targetScreenIndex: targetIdx) {
+                    continue
+                }
                 filteredWindows = res.kept
                 totalCount = res.totalCount
             } else {
@@ -1293,8 +1300,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                 guard apps.count == 1, let app = apps.first, app.processIdentifier != getpid() else { return nil }
                 let pid = app.processIdentifier
                 let list = Self.collectCGWindowsByPID()[pid] ?? []
-                let wins = Self.axWindows(for: pid, cgList: list, primaryWidth: width)
-                guard !wins.isEmpty else { return nil }
+                guard let wins = Self.axWindows(for: pid, cgList: list, primaryWidth: width), !wins.isEmpty else { return nil }
                 return (pid, icon.frame, SendableWindowBox(windows: wins))
             }.value
             guard !Task.isCancelled, let self, self.panel?.isVisible != true,
@@ -1785,7 +1791,11 @@ final class WindowSwitcherController: @unchecked Sendable {
             }
             return merged
         }
-        return cgList.filter(\.isOnscreen).enumerated().map { idx, cg in
+        return Self.onscreenCGWindowEntries(from: cgList)
+    }
+
+    private static func onscreenCGWindowEntries(from cgList: [CGWinInfo]) -> [WindowEntry] {
+        cgList.filter(\.isOnscreen).enumerated().map { idx, cg in
             let title = cg.name.isEmpty ? "窗口 \(idx + 1)" : cg.name
             return WindowEntry(
                 title: title,
@@ -1794,9 +1804,70 @@ final class WindowSwitcherController: @unchecked Sendable {
                 minimized: false,
                 frame: cg.frame,
                 cgWindowID: cg.id,
-                isOnscreen: cg.isOnscreen
+                isOnscreen: true
             )
         }
+    }
+
+    static func fallbackOnscreenWindows(axSucceeded: Bool, axCount: Int, cgList: [CGWinInfo]) -> [CGWinInfo]? {
+        if axSucceeded && axCount > 0 {
+            return nil
+        }
+        let onscreen = cgList.filter(\.isOnscreen)
+        if !onscreen.isEmpty {
+            return onscreen
+        }
+        return axSucceeded ? [] : nil
+    }
+
+    static func inactiveSpaceDisplayIndices(
+        offscreenWindows: [(id: CGWindowID, frame: CGRect)],
+        inactiveSpaceDisplayUUID: [Int: String],
+        screenUUIDs: [String?],
+        screenFramesCocoa: [CGRect],
+        primaryTop: CGFloat,
+        spacesForWindow: (CGWindowID) -> [Int]
+    ) -> Set<Int> {
+        var indices = Set<Int>()
+        for (id, frame) in offscreenWindows {
+            for sid in spacesForWindow(id) {
+                guard let dispUUID = inactiveSpaceDisplayUUID[sid] else { continue }
+                if dispUUID != "Main",
+                   let idx = screenUUIDs.firstIndex(where: { $0?.caseInsensitiveCompare(dispUUID) == .orderedSame }) {
+                    indices.insert(idx)
+                } else {
+                    let cocoa = LayoutGeometry.flip(frame, primaryTop: primaryTop)
+                    if cocoa.width > 0 && cocoa.height > 0,
+                       let idx = LayoutGeometry.screenIndex(for: cocoa, in: screenFramesCocoa) {
+                        indices.insert(idx)
+                    }
+                }
+            }
+        }
+        return indices
+    }
+
+    static func shouldShowAppWithNoActiveWindows(targetScreenIndex: Int, inactiveSpaceDisplays: Set<Int>) -> Bool {
+        if inactiveSpaceDisplays.isEmpty {
+            return true
+        }
+        return inactiveSpaceDisplays.contains(targetScreenIndex)
+    }
+
+    @MainActor
+    private func shouldShowWhenEmpty(cgList: [CGWinInfo], targetScreenIndex: Int) -> Bool {
+        guard let snap = activeSpaceSnapshot else { return true }
+        let offscreen = cgList.filter { !$0.isOnscreen }.map { ($0.id, $0.frame) }
+        guard !offscreen.isEmpty else { return true }
+        let indices = Self.inactiveSpaceDisplayIndices(
+            offscreenWindows: offscreen,
+            inactiveSpaceDisplayUUID: snap.inactiveSpaceDisplayUUID,
+            screenUUIDs: snap.screenUUIDs,
+            screenFramesCocoa: activeScreenFramesCocoa,
+            primaryTop: activePrimaryTop,
+            spacesForWindow: DisplaySpaceLookup.spaces(for:)
+        )
+        return Self.shouldShowAppWithNoActiveWindows(targetScreenIndex: targetScreenIndex, inactiveSpaceDisplays: indices)
     }
 
     struct ScreenFilterWindow: Equatable {
@@ -1959,11 +2030,13 @@ final class WindowSwitcherController: @unchecked Sendable {
             let name = runApp.localizedName ?? bid
             let icon = iconForApp(bundleID: bid, runningApp: runApp)
             let windows: [WindowEntry]
+            let cgList: [CGWinInfo]
             if bid == selfID {
                 windows = selfWins
+                cgList = []
             } else {
                 let pid = runApp.processIdentifier
-                let cgList = cgWindowsByPID[pid] ?? []
+                cgList = cgWindowsByPID[pid] ?? []
                 windows = mergeExternalWindows(pid: pid, cgList: cgList, allowNewOnscreenCG: allowNewOnscreenCG)
                 externalTargets.append((bundleID: bid, pid: pid, cgList: cgList))
             }
@@ -1978,6 +2051,9 @@ final class WindowSwitcherController: @unchecked Sendable {
                     primaryTop: activePrimaryTop
                 )
                 if !res.showApp { continue }
+                if res.totalCount == 0 && !shouldShowWhenEmpty(cgList: cgList, targetScreenIndex: targetIdx) {
+                    continue
+                }
                 filteredWindows = res.kept
                 totalCount = res.totalCount
             } else {
@@ -2008,16 +2084,17 @@ final class WindowSwitcherController: @unchecked Sendable {
         let primaryW = NSScreen.screens.first?.frame.width ?? 1440
         Task.detached(priority: .userInitiated) { [weak self] in
             var needsRelayout = false
-            await withTaskGroup(of: (String, pid_t, SendableWindowBox).self) { group in
+            await withTaskGroup(of: (String, pid_t, SendableWindowBox?, [CGWinInfo]).self) { group in
                 for t in targets {
                     group.addTask {
                         let wins = Self.axWindows(for: t.pid, cgList: t.cgList, primaryWidth: primaryW)
-                        return (t.bundleID, t.pid, SendableWindowBox(windows: wins))
+                        return (t.bundleID, t.pid, wins.map { SendableWindowBox(windows: $0) }, t.cgList)
                     }
                 }
-                for await (bid, pid, box) in group {
+                for await (bid, pid, box, cgList) in group {
                     let relayoutThis = await MainActor.run { [weak self] () -> Bool in
                         guard let self, self.axRefreshGen == expectedGen, self.panel?.isVisible == true else { return false }
+                        guard let box else { return false }
                         self.windowCacheByPID[pid] = box.windows
                         let existingIdx = self.currentEntries.firstIndex(where: { $0.bundleID == bid })
                         let isPinnedInGrid = !self.isCompactMRUMode && (existingIdx.map { self.currentEntries[$0].isPinned } ?? false)
@@ -2030,8 +2107,9 @@ final class WindowSwitcherController: @unchecked Sendable {
                                 screenFramesCocoa: self.activeScreenFramesCocoa,
                                 primaryTop: self.activePrimaryTop
                             )
+                            let effectiveShow = res.showApp && (res.totalCount > 0 || self.shouldShowWhenEmpty(cgList: cgList, targetScreenIndex: targetIdx))
                             let wasVisible = (existingIdx != nil)
-                            if wasVisible != res.showApp {
+                            if wasVisible != effectiveShow {
                                 return true
                             }
                             if let idx = existingIdx {
@@ -2196,7 +2274,9 @@ final class WindowSwitcherController: @unchecked Sendable {
                   let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary) else { continue }
             if rect.width < 160 || rect.height < 100 { continue }
             let name = (w[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let isOnscreen = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
+            let isOnscreen = (w[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+            let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            if isOnscreen && alpha <= 0.01 { continue }
             map[pid, default: []].append(CGWinInfo(id: CGWindowID(num), frame: rect, name: name, isOnscreen: isOnscreen))
         }
         return map
@@ -2228,13 +2308,14 @@ final class WindowSwitcherController: @unchecked Sendable {
         return resolved
     }
 
-    private static func axWindows(for pid: pid_t, cgList: [CGWinInfo], primaryWidth: CGFloat) -> [WindowEntry] {
+    private static func axWindows(for pid: pid_t, cgList: [CGWinInfo], primaryWidth: CGFloat) -> [WindowEntry]? {
         let appEl = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appEl, 0.08)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value) == .success,
               let list = value as? [AXUIElement] else {
-            return []
+            let fallback = onscreenCGWindowEntries(from: cgList)
+            return fallback.isEmpty ? nil : fallback
         }
 
         var usedCGIDs = Set<CGWindowID>()
@@ -2243,7 +2324,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         let primaryW = primaryWidth
 
         for win in list {
-            AXUIElementSetMessagingTimeout(win, 0.05)
+            AXUIElementSetMessagingTimeout(win, 0.1)
             var roleVal: CFTypeRef?
             if AXUIElementCopyAttributeValue(win, kAXRoleAttribute as CFString, &roleVal) == .success,
                let role = roleVal as? String, role != (kAXWindowRole as String) {
@@ -2275,12 +2356,17 @@ final class WindowSwitcherController: @unchecked Sendable {
                let sAX = sizeVal {
                 AXValueGetValue(sAX as! AXValue, .cgSize, &sz)
             }
-            let frame = CGRect(origin: pos, size: sz)
-            if !minimized && (sz.width < 160 || sz.height < 100) {
+            var frame = CGRect(origin: pos, size: sz)
+            let number = AXWindowNumber.read(win)
+            if (sz.width < 160 || sz.height < 100),
+               let number,
+               let cgByNumber = cgList.first(where: { $0.id == number }) {
+                frame = cgByNumber.frame
+            }
+            if !minimized && (frame.width < 160 || frame.height < 100) {
                 continue
             }
 
-            let number = AXWindowNumber.read(win)
             let matchedCG = previewMatch(id: number, frame: frame, candidates: cgList)
             if let matchedCG, !usedCGIDs.insert(matchedCG.id).inserted { continue }
 
@@ -2332,6 +2418,12 @@ final class WindowSwitcherController: @unchecked Sendable {
                 cgWindowID: number ?? matchedCG?.id,
                 isOnscreen: matchedCG?.isOnscreen ?? !minimized
             ))
+        }
+        if out.isEmpty {
+            let fallback = onscreenCGWindowEntries(from: cgList)
+            if !fallback.isEmpty {
+                return fallback
+            }
         }
         return out
     }
@@ -3316,5 +3408,62 @@ private enum SwitcherTheme {
 
     static var warningText: NSColor {
         isDark ? NSColor(srgbRed: 0.99, green: 0.82, blue: 0.40, alpha: 1.0) : NSColor(srgbRed: 0.68, green: 0.36, blue: 0.0, alpha: 1.0)
+    }
+}
+
+private enum DisplaySpaceLookup {
+    struct Snapshot {
+        let inactiveSpaceDisplayUUID: [Int: String]
+        let screenUUIDs: [String?]
+    }
+
+    private typealias MainConnFn = @convention(c) () -> Int32
+    private typealias CopyManagedDisplaySpacesFn = @convention(c) (Int32) -> Unmanaged<CFArray>?
+    private typealias CopySpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+
+    private static let skyLightHandle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    private static let mainConn: MainConnFn? = skyLightHandle
+        .flatMap { dlsym($0, "SLSMainConnectionID") }
+        .map { unsafeBitCast($0, to: MainConnFn.self) }
+    private static let copyManagedDisplaySpaces: CopyManagedDisplaySpacesFn? = skyLightHandle
+        .flatMap { dlsym($0, "SLSCopyManagedDisplaySpaces") }
+        .map { unsafeBitCast($0, to: CopyManagedDisplaySpacesFn.self) }
+    private static let copySpacesForWindows: CopySpacesForWindowsFn? = skyLightHandle
+        .flatMap { dlsym($0, "SLSCopySpacesForWindows") }
+        .map { unsafeBitCast($0, to: CopySpacesForWindowsFn.self) }
+
+    static func snapshot(for screens: [NSScreen]) -> Snapshot? {
+        guard let mainConn, let copyManagedDisplaySpaces else { return nil }
+        let cid = mainConn()
+        guard let displays = copyManagedDisplaySpaces(cid)?.takeRetainedValue() as? [[String: Any]] else {
+            return nil
+        }
+        var inactiveSpaceDisplayUUID: [Int: String] = [:]
+        for d in displays {
+            guard let uuid = d["Display Identifier"] as? String else { continue }
+            let currentID = (d["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? Int
+            let spaces = d["Spaces"] as? [[String: Any]] ?? []
+            for sp in spaces {
+                guard let sid = sp["ManagedSpaceID"] as? Int, sid != currentID else { continue }
+                inactiveSpaceDisplayUUID[sid] = uuid
+            }
+        }
+        guard !inactiveSpaceDisplayUUID.isEmpty else { return nil }
+        let screenUUIDs: [String?] = screens.map { screen in
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                  let cfUUID = CGDisplayCreateUUIDFromDisplayID(num)?.takeRetainedValue(),
+                  let str = CFUUIDCreateString(nil, cfUUID) as String? else {
+                return nil
+            }
+            return str
+        }
+        return Snapshot(inactiveSpaceDisplayUUID: inactiveSpaceDisplayUUID, screenUUIDs: screenUUIDs)
+    }
+
+    static func spaces(for windowID: CGWindowID) -> [Int] {
+        guard let mainConn, let copySpacesForWindows else { return [] }
+        let cid = mainConn()
+        let arr = [NSNumber(value: windowID)] as CFArray
+        return (copySpacesForWindows(cid, 0x7, arr)?.takeRetainedValue() as? [Int]) ?? []
     }
 }
