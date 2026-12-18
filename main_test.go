@@ -113,8 +113,8 @@ func TestLoadNormalizesGestureConfigAndPreservesLegacyFields(t *testing.T) {
 	if len(first.cfg.Gesture.Rules) != 5 {
 		t.Errorf("first-run gesture rules = %d, want 5", len(first.cfg.Gesture.Rules))
 	}
-	if !first.cfg.Gesture.Enabled {
-		t.Error("expected first-run gesture enabled = true")
+	if first.cfg.Gesture.Enabled {
+		t.Error("expected first-run gesture enabled = false")
 	}
 
 	// Legacy config without "gesture" key preserves locked/lockedID and populates defaults.

@@ -287,7 +287,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		ConfigVersion:  currentConfigVersion,
-		Enabled:        true,
+		Enabled:        false,
 		Threshold:      12,
 		IdleCancelMs:   1000,
 		ShowTrail:      true,

@@ -237,7 +237,7 @@ func TestNormalizeConfig(t *testing.T) {
 	// Zero-value config (e.g. upgraded from older config.json) gets full defaults.
 	var empty Config
 	NormalizeConfig(&empty)
-	if !empty.Enabled || !empty.ShowTrail || !empty.ShowHUD {
+	if empty.Enabled || !empty.ShowTrail || !empty.ShowHUD {
 		t.Fatalf("empty NormalizeConfig booleans = %+v", empty)
 	}
 	if empty.Threshold != 12 || empty.TrailColor != "#38BDF8" || empty.TrailWidth != 3.5 {
