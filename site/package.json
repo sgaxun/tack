@@ -8,7 +8,7 @@
     "build": "astro build",
     "preview": "astro preview",
     "check": "astro check",
-    "deploy": "npm run check && npm run build && wrangler pages deploy dist --project-name=tack --branch=main"
+    "deploy": "npm run check && npm run build && CLOUDFLARE_ACCOUNT_ID=${CLOUDFLARE_ACCOUNT_ID:-b2a7b4a4ab234e1eb69dbfd2831f13cf} wrangler pages deploy dist --project-name=tack --branch=main"
   },
   "dependencies": {
     "astro": "^5.7.13"
