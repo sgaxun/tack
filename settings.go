@@ -505,6 +505,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		initialSwitcherMode = "grid"
 	}
 	switcherModeSig := ui.NewSignal(initialSwitcherMode)
+	switcherFilterScreenSig := ui.NewSignal(cfg.SwitcherFilterCurrentScreen)
 	initialSwitcherModeIdx := 0
 	if initialSwitcherMode == "compact" {
 		initialSwitcherModeIdx = 1
@@ -874,8 +875,9 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			SmoothScroll:         smoothScrollSig.Peek(),
 			ScrollSpeed:          scrollSpeedOptions[scrollSpeedIdxSig.Peek()],
 			MouseProfiles:        gesture.CloneMouseProfiles(mouseProfilesSig.Peek()),
-			SwitcherShortcut:     switcherShortcutSig.Peek(),
-			SwitcherShortcutMode: switcherModeSig.Peek(),
+			SwitcherShortcut:            switcherShortcutSig.Peek(),
+			SwitcherShortcutMode:        switcherModeSig.Peek(),
+			SwitcherFilterCurrentScreen: switcherFilterScreenSig.Peek(),
 			PinnedApps:           clonePinned(pinnedAppsSig.Peek()),
 			RunningAppOrder:      append([]string(nil), a.state().cfg.Gesture.RunningAppOrder...),
 		}
@@ -962,6 +964,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			mode = "grid"
 		}
 		switcherModeSig.Set(mode)
+		switcherFilterScreenSig.Set(next.SwitcherFilterCurrentScreen)
 		if mode == "compact" {
 			switcherModeIdxSig.Set(1)
 		} else {
@@ -1006,6 +1009,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 			mode = "grid"
 		}
 		switcherModeSig.Set(mode)
+		switcherFilterScreenSig.Set(next.SwitcherFilterCurrentScreen)
 		if mode == "compact" {
 			switcherModeIdxSig.Set(1)
 		} else {
@@ -3661,6 +3665,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							initSwitcherEffect := true
 							ui.Effect(func() {
 								switcherShortcutSig.Get()
+								switcherFilterScreenSig.Get()
 								idx := switcherModeIdxSig.Get()
 								if idx == 1 {
 									switcherModeSig.Set("compact")
@@ -3797,6 +3802,20 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 										}
 										return "按快捷键呼出完整固定网格面板，支持悬停多窗口缩略图与拖动排序"
 									}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									settingsHairline()
+									singleDisplay := func() bool { return len(displaysSig.Get()) <= 1 }
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Gap(2), s.Width(0), s.Grow(1)).Children(func() {
+											ui.Text("仅显示当前显示器窗口").Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+											ui.Text(func() string {
+												if singleDisplay() {
+													return "仅检测到 1 块显示器，连接多台显示器后可启用"
+												}
+												return "按鼠标所在显示器与当前桌面空间过滤；固定应用与无窗口应用始终显示"
+											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+										})
+										ui.Switch(switcherFilterScreenSig, "").Label("仅显示当前显示器窗口").Disabled(singleDisplay)
+									})
 									ui.Show(func() bool {
 										return switcherHotkeyWarning(switcherShortcutSig.Get()) != ""
 									}, func() {

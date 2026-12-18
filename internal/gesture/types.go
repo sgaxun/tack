@@ -277,6 +277,7 @@ type Config struct {
 	MouseProfiles        []MouseProfile `json:"mouseProfiles,omitempty"`
 	SwitcherShortcut     string        `json:"switcherShortcut,omitempty"`
 	SwitcherShortcutMode string        `json:"switcherShortcutMode,omitempty"`
+	SwitcherFilterCurrentScreen bool   `json:"switcherFilterCurrentScreen,omitempty"`
 	Excluded             []ExcludedApp `json:"excluded"`
 	PinnedApps      []PinnedApp   `json:"pinnedApps,omitempty"`
 	RunningAppOrder []string      `json:"runningAppOrder,omitempty"`

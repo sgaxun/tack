@@ -121,6 +121,7 @@ final class MacGestureService: Service, @unchecked Sendable {
         switcherHotkeyCtrl: false,
         switcherHotkeyShift: false,
         switcherShortcutMode: "grid",
+        switcherFilterCurrentScreen: false,
         keyboardBacklightHotkeyKey: "",
         keyboardBacklightHotkeyCmd: false,
         keyboardBacklightHotkeyOpt: false,
@@ -774,6 +775,7 @@ final class MacGestureService: Service, @unchecked Sendable {
             let excluded = Set(cfg.layoutExcluded)
             self?.missionControl.configure(enabled: cfg.missionControlPro, excluded: excluded)
             self?.switcher.configureDockPreview(enabled: cfg.dockPreview, excluded: excluded)
+            self?.switcher.configureScreenFilter(enabled: cfg.switcherFilterCurrentScreen)
             self?.switcher.updatePinnedApps(cfg.pinnedApps, runningAppOrder: cfg.runningAppOrder)
         }
     }

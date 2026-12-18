@@ -61,6 +61,25 @@ final class WindowSwitcherController: @unchecked Sendable {
         let minimized: Bool
         let frame: CGRect
         let cgWindowID: CGWindowID?
+        let isOnscreen: Bool
+
+        init(
+            title: String,
+            axElement: AXUIElement?,
+            nsWindow: NSWindow?,
+            minimized: Bool,
+            frame: CGRect,
+            cgWindowID: CGWindowID?,
+            isOnscreen: Bool = true
+        ) {
+            self.title = title
+            self.axElement = axElement
+            self.nsWindow = nsWindow
+            self.minimized = minimized
+            self.frame = frame
+            self.cgWindowID = cgWindowID
+            self.isOnscreen = isOnscreen
+        }
     }
 
     private struct AppEntry {
@@ -71,7 +90,42 @@ final class WindowSwitcherController: @unchecked Sendable {
         let isRunning: Bool
         let runningApp: NSRunningApplication?
         let windows: [WindowEntry]
+        let totalWindowCount: Int
         let shortcutIndex: Int?
+
+        init(
+            bundleID: String,
+            name: String,
+            icon: NSImage,
+            isPinned: Bool,
+            isRunning: Bool,
+            runningApp: NSRunningApplication?,
+            windows: [WindowEntry],
+            totalWindowCount: Int? = nil,
+            shortcutIndex: Int?
+        ) {
+            self.bundleID = bundleID
+            self.name = name
+            self.icon = icon
+            self.isPinned = isPinned
+            self.isRunning = isRunning
+            self.runningApp = runningApp
+            self.windows = windows
+            self.totalWindowCount = totalWindowCount ?? windows.count
+            self.shortcutIndex = shortcutIndex
+        }
+
+        var isSplitAcrossDisplays: Bool {
+            totalWindowCount >= 2 && windows.count < totalWindowCount
+        }
+
+        var shouldShowWindowPreview: Bool {
+            !windows.isEmpty && totalWindowCount >= 2
+        }
+
+        var windowBadgeText: String? {
+            WindowSwitcherController.windowBadgeText(visibleCount: windows.count, totalCount: totalWindowCount)
+        }
     }
 
     private struct SendableWindowBox: @unchecked Sendable {
@@ -138,6 +192,11 @@ final class WindowSwitcherController: @unchecked Sendable {
     private var screenParamObserver: NSObjectProtocol?
     @MainActor private var cachedScreenFrames: [CGRect] = []
     @MainActor private var cachedPrimaryFrame: CGRect = .zero
+    @MainActor private var filterByCurrentScreen = false
+    @MainActor private var activeScreenFramesCocoa: [CGRect] = []
+    @MainActor private var activePrimaryTop: CGFloat = 900
+    @MainActor private var activeTargetScreenIndex: Int?
+    @MainActor private var activeTargetVisibleFrame: NSRect = NSRect(x: 0, y: 0, width: 1440, height: 900)
     @MainActor private var mruBundleIDs: [String] = []
     @MainActor private var isHoldSession = false
     @MainActor private var isCompactMRUMode = false
@@ -553,27 +612,60 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
-    private func rebuildContent(keepingFrameOrigin: Bool) {
+    private var isScreenFilterActive: Bool {
+        filterByCurrentScreen && activeScreenFramesCocoa.count > 1 && activeTargetScreenIndex != nil
+    }
+
+    @MainActor
+    func configureScreenFilter(enabled: Bool) {
+        guard filterByCurrentScreen != enabled else { return }
+        filterByCurrentScreen = enabled
+        guard let panel, panel.isVisible else { return }
+        if isCompactMRUMode {
+            rebuildCompactMRUContent(refreshAX: false)
+        } else {
+            rebuildContent(keepingFrameOrigin: true, refreshAX: false)
+        }
+    }
+
+    @MainActor
+    private func lockTargetScreen(useExistingIfAvailable: Bool) {
+        if useExistingIfAvailable && !activeScreenFramesCocoa.isEmpty && activeTargetScreenIndex != nil {
+            return
+        }
+        let screens = NSScreen.screens
+        let frames = screens.map(\.frame)
+        activeScreenFramesCocoa = frames
+        activePrimaryTop = screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
+        let mouseLoc = NSEvent.mouseLocation
+        let screen = screens.first { NSPointInRect(mouseLoc, $0.frame) } ?? NSScreen.main ?? screens.first
+        activeTargetScreenIndex = screen.flatMap { s in frames.firstIndex(of: s.frame) }
+        activeTargetVisibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+
+    @MainActor
+    private func rebuildContent(keepingFrameOrigin: Bool, refreshAX: Bool = true) {
         guard let panel else { return }
         hideSubPanelImmediately()
         pinnedCardViews = []
         runningCardViews = []
         draggingOriginalIndex = nil
         draggingTargetIndex = nil
-        axRefreshGen &+= 1
+        if refreshAX {
+            axRefreshGen &+= 1
+        }
         let refreshGen = axRefreshGen
         cardViewsByBundle = [:]
         badgeViewsByBundle = [:]
         orderedCardViews = []
-        let (entries, externalTargets) = collectFastEntries()
+        lockTargetScreen(useExistingIfAvailable: keepingFrameOrigin)
+        let visible = activeTargetVisibleFrame
+        let (entries, externalTargets) = collectFastEntries(allowNewOnscreenCG: refreshAX)
         currentEntries = entries
 
         let pinned = entries.filter { $0.isPinned }
         let others = entries.filter { !$0.isPinned }
 
-        let mouseLoc = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSPointInRect(mouseLoc, $0.frame) } ?? NSScreen.main ?? NSScreen.screens.first
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let cols = visible.width >= 980 ? 5 : 4
         activeGridColumns = cols
 
@@ -690,7 +782,8 @@ final class WindowSwitcherController: @unchecked Sendable {
         }
 
         if pinned.isEmpty && others.isEmpty {
-            let empty = NSTextField(labelWithString: "暂无运行中的应用")
+            let emptyText = isScreenFilterActive ? "当前显示器暂无运行中的应用" : "暂无运行中的应用"
+            let empty = NSTextField(labelWithString: emptyText)
             empty.font = NSFont.systemFont(ofSize: 13)
             empty.textColor = .secondaryLabelColor
             empty.alignment = .center
@@ -702,12 +795,14 @@ final class WindowSwitcherController: @unchecked Sendable {
         root.addSubview(scroll)
         panel.contentView = effect
 
-        refreshWindowsAsync(targets: externalTargets, expectedGen: refreshGen)
-        refreshDockBadgesAsync(expectedGen: refreshGen)
+        if refreshAX {
+            refreshWindowsAsync(targets: externalTargets, expectedGen: refreshGen)
+            refreshDockBadgesAsync(expectedGen: refreshGen)
+        }
     }
 
     @MainActor
-    private func collectMRUEntries() -> ([AppEntry], [(bundleID: String, pid: pid_t, cgList: [CGWinInfo])]) {
+    private func collectMRUEntries(allowNewOnscreenCG: Bool) -> ([AppEntry], [(bundleID: String, pid: pid_t, cgList: [CGWinInfo])]) {
         let selfID = Bundle.main.bundleIdentifier
         var runningByBundle: [String: NSRunningApplication] = [:]
         var activePIDs = Set<pid_t>()
@@ -761,22 +856,25 @@ final class WindowSwitcherController: @unchecked Sendable {
             } else {
                 let pid = runApp.processIdentifier
                 let cgList = cgWindowsByPID[pid] ?? []
-                if let cached = windowCacheByPID[pid] {
-                    windows = cached
-                } else {
-                    windows = cgList.enumerated().map { idx, cg in
-                        let title = cg.name.isEmpty ? "窗口 \(idx + 1)" : cg.name
-                        return WindowEntry(
-                            title: title,
-                            axElement: nil,
-                            nsWindow: nil,
-                            minimized: false,
-                            frame: cg.frame,
-                            cgWindowID: cg.id
-                        )
-                    }
-                }
+                windows = mergeExternalWindows(pid: pid, cgList: cgList, allowNewOnscreenCG: allowNewOnscreenCG)
                 externalTargets.append((bundleID: bid, pid: pid, cgList: cgList))
+            }
+            let filteredWindows: [WindowEntry]
+            let totalCount: Int
+            if isScreenFilterActive, let targetIdx = activeTargetScreenIndex {
+                let res = Self.filterWindowEntries(
+                    windows,
+                    appIsHidden: runApp.isHidden,
+                    targetScreenIndex: targetIdx,
+                    screenFramesCocoa: activeScreenFramesCocoa,
+                    primaryTop: activePrimaryTop
+                )
+                if !res.showApp { continue }
+                filteredWindows = res.kept
+                totalCount = res.totalCount
+            } else {
+                filteredWindows = windows
+                totalCount = windows.count
             }
             entries.append(AppEntry(
                 bundleID: bid,
@@ -785,7 +883,8 @@ final class WindowSwitcherController: @unchecked Sendable {
                 isPinned: false,
                 isRunning: true,
                 runningApp: runApp,
-                windows: windows,
+                windows: filteredWindows,
+                totalWindowCount: totalCount,
                 shortcutIndex: nil
             ))
         }
@@ -793,27 +892,28 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
-    private func rebuildCompactMRUContent() {
+    private func rebuildCompactMRUContent(refreshAX: Bool = true) {
         guard let panel else { return }
+        let prevSelectedBundleID = selectedCardView?.bundleID
         hideSubPanelImmediately()
         isCompactMRUMode = true
         pinnedCardViews = []
         runningCardViews = []
         draggingOriginalIndex = nil
         draggingTargetIndex = nil
-        axRefreshGen &+= 1
+        if refreshAX {
+            axRefreshGen &+= 1
+        }
         let refreshGen = axRefreshGen
         cardViewsByBundle = [:]
         badgeViewsByBundle = [:]
         orderedCardViews = []
         selectedCardView = nil
 
-        let (entries, externalTargets) = collectMRUEntries()
+        lockTargetScreen(useExistingIfAvailable: !refreshAX)
+        let visible = activeTargetVisibleFrame
+        let (entries, externalTargets) = collectMRUEntries(allowNewOnscreenCG: refreshAX)
         currentEntries = entries
-
-        let mouseLoc = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSPointInRect(mouseLoc, $0.frame) } ?? NSScreen.main ?? NSScreen.screens.first
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
         let tileW: CGFloat = 86
         let tileH: CGFloat = 92
@@ -861,7 +961,8 @@ final class WindowSwitcherController: @unchecked Sendable {
         let startX = entries.isEmpty ? 0 : max(0, (docW - rawRowW) * 0.5)
 
         if entries.isEmpty {
-            let empty = NSTextField(labelWithString: "暂无运行中的应用")
+            let emptyText = isScreenFilterActive ? "当前显示器暂无运行中的应用" : "暂无运行中的应用"
+            let empty = NSTextField(labelWithString: emptyText)
             empty.font = NSFont.systemFont(ofSize: 13)
             empty.textColor = .secondaryLabelColor
             empty.alignment = .center
@@ -884,7 +985,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                         item.setHovered(true)
                         self.selectedCardView = item
                         let liveEntry = item.entry
-                        if liveEntry.windows.count >= 2 {
+                        if liveEntry.shouldShowWindowPreview {
                             if self.isHoldSession {
                                 self.holdPinnedByMouse = true
                             }
@@ -920,6 +1021,22 @@ final class WindowSwitcherController: @unchecked Sendable {
         root.addSubview(footer)
 
         panel.contentView = effect
+        if !refreshAX {
+            let pHeight = NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
+            frameLock.lock()
+            visibleFrameCocoa = panel.frame
+            cachedPrimaryHeight = pHeight
+            frameLock.unlock()
+            if !orderedCardViews.isEmpty {
+                if let prev = prevSelectedBundleID,
+                   let idx = orderedCardViews.firstIndex(where: { $0.bundleID == prev }) {
+                    selectCardByKeyboard(at: idx)
+                } else {
+                    selectCardByKeyboard(at: 0)
+                }
+            }
+            return
+        }
         refreshWindowsAsync(targets: externalTargets, expectedGen: refreshGen)
         refreshDockBadgesAsync(expectedGen: refreshGen)
     }
@@ -950,7 +1067,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                     cardView.setHovered(true)
                     self.selectedCardView = cardView
                     let liveEntry = cardView.entry
-                    if liveEntry.windows.count >= 2 {
+                    if liveEntry.shouldShowWindowPreview {
                         self.showSubPanel(for: liveEntry, anchorCard: cardView)
                     } else {
                         self.hideSubPanelImmediately()
@@ -1431,6 +1548,10 @@ final class WindowSwitcherController: @unchecked Sendable {
 
     @MainActor
     private func activateApp(_ entry: AppEntry) {
+        if entry.isSplitAcrossDisplays, let first = entry.windows.first {
+            activateWindow(entry: entry, window: first)
+            return
+        }
         hide()
         if entry.bundleID == Bundle.main.bundleIdentifier {
             if let win = Self.selfNormalWindows().first {
@@ -1612,13 +1733,152 @@ final class WindowSwitcherController: @unchecked Sendable {
                 nsWindow: win,
                 minimized: win.isMiniaturized,
                 frame: win.frame,
-                cgWindowID: wid
+                cgWindowID: wid,
+                isOnscreen: win.isOnActiveSpace && !win.isMiniaturized && win.isVisible
             )
         }
     }
 
     @MainActor
-    private func collectFastEntries() -> ([AppEntry], [(bundleID: String, pid: pid_t, cgList: [CGWinInfo])]) {
+    private func mergeExternalWindows(pid: pid_t, cgList: [CGWinInfo], allowNewOnscreenCG: Bool) -> [WindowEntry] {
+        if let cached = windowCacheByPID[pid] {
+            var byID: [CGWindowID: CGWinInfo] = [:]
+            byID.reserveCapacity(cgList.count)
+            for cg in cgList { byID[cg.id] = cg }
+
+            var merged: [WindowEntry] = []
+            var seenIDs = Set<CGWindowID>()
+            merged.reserveCapacity(max(cached.count, cgList.count))
+            for entry in cached {
+                if let wid = entry.cgWindowID {
+                    guard let live = byID[wid] else {
+                        // Window was closed or no longer exists in WindowServer.
+                        continue
+                    }
+                    seenIDs.insert(wid)
+                    merged.append(WindowEntry(
+                        title: entry.title,
+                        axElement: entry.axElement,
+                        nsWindow: nil,
+                        minimized: entry.minimized,
+                        frame: live.frame,
+                        cgWindowID: wid,
+                        isOnscreen: live.isOnscreen
+                    ))
+                } else {
+                    merged.append(entry)
+                }
+            }
+            if allowNewOnscreenCG {
+                for (idx, cg) in cgList.enumerated() where cg.isOnscreen && !seenIDs.contains(cg.id) {
+                    let title = cg.name.isEmpty ? "窗口 \(idx + 1)" : cg.name
+                    merged.append(WindowEntry(
+                        title: title,
+                        axElement: nil,
+                        nsWindow: nil,
+                        minimized: false,
+                        frame: cg.frame,
+                        cgWindowID: cg.id,
+                        isOnscreen: cg.isOnscreen
+                    ))
+                }
+            }
+            return merged
+        }
+        return cgList.filter(\.isOnscreen).enumerated().map { idx, cg in
+            let title = cg.name.isEmpty ? "窗口 \(idx + 1)" : cg.name
+            return WindowEntry(
+                title: title,
+                axElement: nil,
+                nsWindow: nil,
+                minimized: false,
+                frame: cg.frame,
+                cgWindowID: cg.id,
+                isOnscreen: cg.isOnscreen
+            )
+        }
+    }
+
+    struct ScreenFilterWindow: Equatable {
+        let frame: CGRect
+        let isCocoa: Bool
+        let minimized: Bool
+        let isOnscreen: Bool
+    }
+
+    struct ScreenFilterResult: Equatable {
+        let keptIndices: [Int]
+        let totalCount: Int
+        let showApp: Bool
+    }
+
+    static func windowBadgeText(visibleCount: Int, totalCount: Int) -> String? {
+        if totalCount >= 2 && visibleCount < totalCount {
+            return "\(visibleCount)/\(totalCount)"
+        }
+        if visibleCount >= 2 {
+            return "\(visibleCount)"
+        }
+        return nil
+    }
+
+    static func filterWindows(
+        _ windows: [ScreenFilterWindow],
+        appIsHidden: Bool,
+        targetScreenIndex: Int,
+        screenFramesCocoa: [CGRect],
+        primaryTop: CGFloat
+    ) -> ScreenFilterResult {
+        if windows.isEmpty {
+            return ScreenFilterResult(keptIndices: [], totalCount: 0, showApp: true)
+        }
+        var kept: [Int] = []
+        var eligibleCount = 0
+        kept.reserveCapacity(windows.count)
+        for (i, w) in windows.enumerated() {
+            guard w.isOnscreen || w.minimized || appIsHidden else { continue }
+            eligibleCount += 1
+            let cocoa = w.isCocoa ? w.frame : LayoutGeometry.flip(w.frame, primaryTop: primaryTop)
+            if cocoa.width > 0 && cocoa.height > 0,
+               let idx = LayoutGeometry.screenIndex(for: cocoa, in: screenFramesCocoa) {
+                if idx == targetScreenIndex {
+                    kept.append(i)
+                }
+            } else {
+                // Unknown display fallback: keep visible on all displays.
+                kept.append(i)
+            }
+        }
+        return ScreenFilterResult(keptIndices: kept, totalCount: eligibleCount, showApp: !kept.isEmpty)
+    }
+
+    private static func filterWindowEntries(
+        _ windows: [WindowEntry],
+        appIsHidden: Bool,
+        targetScreenIndex: Int,
+        screenFramesCocoa: [CGRect],
+        primaryTop: CGFloat
+    ) -> (kept: [WindowEntry], totalCount: Int, showApp: Bool) {
+        let mapped = windows.map {
+            ScreenFilterWindow(
+                frame: $0.frame,
+                isCocoa: $0.nsWindow != nil,
+                minimized: $0.minimized,
+                isOnscreen: $0.isOnscreen
+            )
+        }
+        let res = filterWindows(
+            mapped,
+            appIsHidden: appIsHidden,
+            targetScreenIndex: targetScreenIndex,
+            screenFramesCocoa: screenFramesCocoa,
+            primaryTop: primaryTop
+        )
+        return (res.keptIndices.map { windows[$0] }, res.totalCount, res.showApp)
+    }
+
+    @MainActor
+    private func collectFastEntries(allowNewOnscreenCG: Bool) -> ([AppEntry], [(bundleID: String, pid: pid_t, cgList: [CGWinInfo])]) {
         let selfID = Bundle.main.bundleIdentifier
         var runningByBundle: [String: NSRunningApplication] = [:]
         var activePIDs = Set<pid_t>()
@@ -1642,23 +1902,6 @@ final class WindowSwitcherController: @unchecked Sendable {
         var externalTargets: [(bundleID: String, pid: pid_t, cgList: [CGWinInfo])] = []
         var pinnedSet = Set<String>()
 
-        func initialExternalWindows(pid: pid_t, cgList: [CGWinInfo]) -> [WindowEntry] {
-            if let cached = windowCacheByPID[pid] {
-                return cached
-            }
-            return cgList.enumerated().map { idx, cg in
-                let title = cg.name.isEmpty ? "窗口 \(idx + 1)" : cg.name
-                return WindowEntry(
-                    title: title,
-                    axElement: nil,
-                    nsWindow: nil,
-                    minimized: false,
-                    frame: cg.frame,
-                    cgWindowID: cg.id
-                )
-            }
-        }
-
         for (idx, p) in pinnedApps.enumerated() {
             guard !p.bundleID.isEmpty, pinnedSet.insert(p.bundleID).inserted else { continue }
             let isSelf = (p.bundleID == selfID)
@@ -1671,7 +1914,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             } else if let runApp {
                 let pid = runApp.processIdentifier
                 let cgList = cgWindowsByPID[pid] ?? []
-                windows = initialExternalWindows(pid: pid, cgList: cgList)
+                windows = mergeExternalWindows(pid: pid, cgList: cgList, allowNewOnscreenCG: allowNewOnscreenCG)
                 externalTargets.append((bundleID: p.bundleID, pid: pid, cgList: cgList))
             } else {
                 windows = []
@@ -1684,6 +1927,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                 isRunning: isSelf || runApp != nil,
                 runningApp: runApp,
                 windows: windows,
+                totalWindowCount: windows.count,
                 shortcutIndex: idx < 9 ? idx + 1 : nil
             ))
         }
@@ -1710,7 +1954,8 @@ final class WindowSwitcherController: @unchecked Sendable {
             }
 
         let assignNumbersToOthers = result.isEmpty
-        for (idx, (bid, runApp)) in others.enumerated() {
+        var shortcutIdx = 0
+        for (bid, runApp) in others {
             let name = runApp.localizedName ?? bid
             let icon = iconForApp(bundleID: bid, runningApp: runApp)
             let windows: [WindowEntry]
@@ -1719,9 +1964,28 @@ final class WindowSwitcherController: @unchecked Sendable {
             } else {
                 let pid = runApp.processIdentifier
                 let cgList = cgWindowsByPID[pid] ?? []
-                windows = initialExternalWindows(pid: pid, cgList: cgList)
+                windows = mergeExternalWindows(pid: pid, cgList: cgList, allowNewOnscreenCG: allowNewOnscreenCG)
                 externalTargets.append((bundleID: bid, pid: pid, cgList: cgList))
             }
+            let filteredWindows: [WindowEntry]
+            let totalCount: Int
+            if isScreenFilterActive, let targetIdx = activeTargetScreenIndex {
+                let res = Self.filterWindowEntries(
+                    windows,
+                    appIsHidden: runApp.isHidden,
+                    targetScreenIndex: targetIdx,
+                    screenFramesCocoa: activeScreenFramesCocoa,
+                    primaryTop: activePrimaryTop
+                )
+                if !res.showApp { continue }
+                filteredWindows = res.kept
+                totalCount = res.totalCount
+            } else {
+                filteredWindows = windows
+                totalCount = windows.count
+            }
+            let assignedShortcut = (assignNumbersToOthers && shortcutIdx < 9) ? shortcutIdx + 1 : nil
+            shortcutIdx += 1
             result.append(AppEntry(
                 bundleID: bid,
                 name: name,
@@ -1729,8 +1993,9 @@ final class WindowSwitcherController: @unchecked Sendable {
                 isPinned: false,
                 isRunning: true,
                 runningApp: runApp,
-                windows: windows,
-                shortcutIndex: (assignNumbersToOthers && idx < 9) ? idx + 1 : nil
+                windows: filteredWindows,
+                totalWindowCount: totalCount,
+                shortcutIndex: assignedShortcut
             ))
         }
 
@@ -1742,6 +2007,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         guard !targets.isEmpty else { return }
         let primaryW = NSScreen.screens.first?.frame.width ?? 1440
         Task.detached(priority: .userInitiated) { [weak self] in
+            var needsRelayout = false
             await withTaskGroup(of: (String, pid_t, SendableWindowBox).self) { group in
                 for t in targets {
                     group.addTask {
@@ -1750,10 +2016,50 @@ final class WindowSwitcherController: @unchecked Sendable {
                     }
                 }
                 for await (bid, pid, box) in group {
-                    await MainActor.run { [weak self] in
-                        guard let self, self.axRefreshGen == expectedGen, self.panel?.isVisible == true else { return }
+                    let relayoutThis = await MainActor.run { [weak self] () -> Bool in
+                        guard let self, self.axRefreshGen == expectedGen, self.panel?.isVisible == true else { return false }
                         self.windowCacheByPID[pid] = box.windows
-                        if let idx = self.currentEntries.firstIndex(where: { $0.bundleID == bid }) {
+                        let existingIdx = self.currentEntries.firstIndex(where: { $0.bundleID == bid })
+                        let isPinnedInGrid = !self.isCompactMRUMode && (existingIdx.map { self.currentEntries[$0].isPinned } ?? false)
+                        if self.isScreenFilterActive && !isPinnedInGrid, let targetIdx = self.activeTargetScreenIndex {
+                            let appIsHidden = NSRunningApplication(processIdentifier: pid)?.isHidden ?? false
+                            let res = Self.filterWindowEntries(
+                                box.windows,
+                                appIsHidden: appIsHidden,
+                                targetScreenIndex: targetIdx,
+                                screenFramesCocoa: self.activeScreenFramesCocoa,
+                                primaryTop: self.activePrimaryTop
+                            )
+                            let wasVisible = (existingIdx != nil)
+                            if wasVisible != res.showApp {
+                                return true
+                            }
+                            if let idx = existingIdx {
+                                let old = self.currentEntries[idx]
+                                let updated = AppEntry(
+                                    bundleID: old.bundleID,
+                                    name: old.name,
+                                    icon: old.icon,
+                                    isPinned: old.isPinned,
+                                    isRunning: old.isRunning,
+                                    runningApp: old.runningApp,
+                                    windows: res.kept,
+                                    totalWindowCount: res.totalCount,
+                                    shortcutIndex: old.shortcutIndex
+                                )
+                                self.currentEntries[idx] = updated
+                                self.badgeViewsByBundle[bid]?.updateEntry(updated)
+                                if self.isCompactMRUMode,
+                                   let sel = self.selectedCardView,
+                                   sel.bundleID == bid,
+                                   updated.shouldShowWindowPreview,
+                                   self.subPanel?.isVisible != true {
+                                    self.showSubPanel(for: updated, anchorCard: sel)
+                                }
+                            }
+                            return false
+                        }
+                        if let idx = existingIdx {
                             let old = self.currentEntries[idx]
                             let updated = AppEntry(
                                 bundleID: old.bundleID,
@@ -1763,6 +2069,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                                 isRunning: old.isRunning,
                                 runningApp: old.runningApp,
                                 windows: box.windows,
+                                totalWindowCount: box.windows.count,
                                 shortcutIndex: old.shortcutIndex
                             )
                             self.currentEntries[idx] = updated
@@ -1770,11 +2077,25 @@ final class WindowSwitcherController: @unchecked Sendable {
                             if self.isCompactMRUMode,
                                let sel = self.selectedCardView,
                                sel.bundleID == bid,
-                               updated.windows.count >= 2,
+                               updated.shouldShowWindowPreview,
                                self.subPanel?.isVisible != true {
                                 self.showSubPanel(for: updated, anchorCard: sel)
                             }
                         }
+                        return false
+                    }
+                    if relayoutThis {
+                        needsRelayout = true
+                    }
+                }
+            }
+            if needsRelayout {
+                await MainActor.run { [weak self] in
+                    guard let self, self.axRefreshGen == expectedGen, self.panel?.isVisible == true else { return }
+                    if self.isCompactMRUMode {
+                        self.rebuildCompactMRUContent(refreshAX: false)
+                    } else {
+                        self.rebuildContent(keepingFrameOrigin: true, refreshAX: false)
                     }
                 }
             }
@@ -1844,6 +2165,14 @@ final class WindowSwitcherController: @unchecked Sendable {
         let id: CGWindowID
         let frame: CGRect
         let name: String
+        let isOnscreen: Bool
+
+        init(id: CGWindowID, frame: CGRect, name: String, isOnscreen: Bool = true) {
+            self.id = id
+            self.frame = frame
+            self.name = name
+            self.isOnscreen = isOnscreen
+        }
     }
 
     static func previewMatch(id: CGWindowID?, frame: CGRect, candidates: [CGWinInfo]) -> CGWinInfo? {
@@ -1867,7 +2196,8 @@ final class WindowSwitcherController: @unchecked Sendable {
                   let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary) else { continue }
             if rect.width < 160 || rect.height < 100 { continue }
             let name = (w[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            map[pid, default: []].append(CGWinInfo(id: CGWindowID(num), frame: rect, name: name))
+            let isOnscreen = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
+            map[pid, default: []].append(CGWinInfo(id: CGWindowID(num), frame: rect, name: name, isOnscreen: isOnscreen))
         }
         return map
     }
@@ -1999,7 +2329,8 @@ final class WindowSwitcherController: @unchecked Sendable {
                 nsWindow: nil,
                 minimized: minimized,
                 frame: frame,
-                cgWindowID: number ?? matchedCG?.id
+                cgWindowID: number ?? matchedCG?.id,
+                isOnscreen: matchedCG?.isOnscreen ?? !minimized
             ))
         }
         return out
@@ -2134,14 +2465,14 @@ final class WindowSwitcherController: @unchecked Sendable {
         selectedCardView = card
         card.scrollToVisible(card.bounds)
         hideSubPanelImmediately()
-        if isCompactMRUMode && card.entry.windows.count >= 2 {
+        if isCompactMRUMode && card.entry.shouldShowWindowPreview {
             let work = DispatchWorkItem { [weak self, weak card] in
                 guard let self, let card,
                       self.panel?.isVisible == true,
                       self.isCompactMRUMode,
                       self.selectedCardView === card else { return }
                 let liveEntry = card.entry
-                if liveEntry.windows.count >= 2 {
+                if liveEntry.shouldShowWindowPreview {
                     self.showSubPanel(for: liveEntry, anchorCard: card)
                 }
             }
@@ -2258,8 +2589,10 @@ final class WindowSwitcherController: @unchecked Sendable {
 
         private func refreshCountBadge() {
             guard let countBadgeView else { return }
-            if entry.windows.count >= 2 {
-                countBadgeView.stringValue = "\(entry.windows.count)"
+            if let text = entry.windowBadgeText {
+                countBadgeView.stringValue = text
+                let w = max(18, ceil(countBadgeView.intrinsicContentSize.width) + 8)
+                countBadgeView.frame = NSRect(x: 6, y: bounds.height - 20, width: w, height: 14)
                 countBadgeView.isHidden = false
             } else {
                 countBadgeView.isHidden = true
@@ -2501,15 +2834,16 @@ final class WindowSwitcherController: @unchecked Sendable {
         }
 
         private static func makeStaticBadge(for entry: AppEntry, cardWidth: CGFloat, cardHeight: CGFloat) -> NSView? {
-            if entry.windows.count >= 2 {
-                let badge = NSTextField(labelWithString: "\(entry.windows.count)")
+            if let text = entry.windowBadgeText {
+                let badge = NSTextField(labelWithString: text)
                 badge.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .bold)
                 badge.textColor = .white
                 badge.alignment = .center
                 badge.wantsLayer = true
                 badge.layer?.cornerRadius = 7
                 badge.layer?.backgroundColor = SwitcherTheme.countBadgeBg
-                badge.frame = NSRect(x: cardWidth - 26, y: cardHeight - 22, width: 18, height: 14)
+                let w = max(18, ceil(badge.intrinsicContentSize.width) + 10)
+                badge.frame = NSRect(x: cardWidth - 8 - w, y: cardHeight - 22, width: w, height: 14)
                 return badge
             } else if let num = entry.shortcutIndex {
                 let badge = NSTextField(labelWithString: "\(num)")
