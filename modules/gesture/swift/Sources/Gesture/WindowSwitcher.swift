@@ -187,8 +187,13 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor private var orderedCardViews: [any SwitcherItemView] = []
     @MainActor private var activeGridColumns: Int = 5
     @MainActor private var axRefreshGen: UInt64 = 0
+    @MainActor private var badgePollTask: Task<Void, Never>?
+    @MainActor private var liveRefreshWork: DispatchWorkItem?
+    @MainActor private var pendingLiveRefreshAfterDrag = false
 
     private var appActivateObserver: NSObjectProtocol?
+    private var appLaunchObserver: NSObjectProtocol?
+    private var appTerminateObserver: NSObjectProtocol?
     private var screenParamObserver: NSObjectProtocol?
     @MainActor private var cachedScreenFrames: [CGRect] = []
     @MainActor private var cachedPrimaryFrame: CGRect = .zero
@@ -265,12 +270,74 @@ final class WindowSwitcherController: @unchecked Sendable {
                 self.recordActivatedBundle(bid)
             }
         }
+        appLaunchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self else { return }
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.activationPolicy == .regular,
+                  let bid = app.bundleIdentifier,
+                  !bid.isEmpty,
+                  bid != Bundle.main.bundleIdentifier else { return }
+            MainActor.assumeIsolated {
+                if self.panel?.isVisible == true {
+                    self.scheduleLiveRefresh()
+                }
+            }
+        }
+        appTerminateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self else { return }
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            let pid = app.processIdentifier
+            let bid = app.bundleIdentifier
+            let policy = app.activationPolicy
+            let selfID = Bundle.main.bundleIdentifier
+            MainActor.assumeIsolated {
+                let hasCachedWindows = self.windowCacheByPID[pid] != nil
+                let entryBundleIDs = Set(self.currentEntries.map(\.bundleID))
+                guard Self.shouldHandleAppTermination(
+                    activationPolicy: policy,
+                    bundleID: bid,
+                    selfBundleID: selfID,
+                    hasCachedWindows: hasCachedWindows,
+                    mruBundleIDs: self.mruBundleIDs,
+                    currentEntryBundleIDs: entryBundleIDs
+                ) else { return }
+                self.windowCacheByPID.removeValue(forKey: pid)
+                if let bid, !bid.isEmpty {
+                    self.mruBundleIDs.removeAll { $0 == bid }
+                    self.badgeCacheByBundle.removeValue(forKey: bid)
+                    if self.subPanel?.isVisible == true, self.hoveredBundleID == bid {
+                        self.hideSubPanelImmediately()
+                    }
+                }
+                if self.panel?.isVisible == true {
+                    self.scheduleLiveRefresh()
+                }
+            }
+        }
     }
 
     deinit {
         if let dockMonitor { NSEvent.removeMonitor(dockMonitor) }
         dockTask?.cancel()
+        badgePollTask?.cancel()
+        badgePollTask = nil
+        liveRefreshWork?.cancel()
+        liveRefreshWork = nil
         if let obs = appActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let obs = appLaunchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let obs = appTerminateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
         if let obs = screenParamObserver {
@@ -430,6 +497,11 @@ final class WindowSwitcherController: @unchecked Sendable {
     func hide() {
         windowSelection?.cancel()
         dockTask?.cancel()
+        badgePollTask?.cancel()
+        badgePollTask = nil
+        liveRefreshWork?.cancel()
+        liveRefreshWork = nil
+        pendingLiveRefreshAfterDrag = false
         dockAnchor = nil
         pendingHoldShowWork?.cancel()
         pendingHoldShowWork = nil
@@ -522,6 +594,9 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor
     private func showCompactMRU(initialBackward: Bool) {
         windowSelection?.cancel()
+        liveRefreshWork?.cancel()
+        liveRefreshWork = nil
+        pendingLiveRefreshAfterDrag = false
         panelShownAt = CFAbsoluteTimeGetCurrent()
         ensurePanel()
         rebuildCompactMRUContent()
@@ -540,11 +615,15 @@ final class WindowSwitcherController: @unchecked Sendable {
             frameLock.unlock()
         }
         panel?.orderFrontRegardless()
+        startBadgePolling()
     }
 
     @MainActor
     private func show() {
         windowSelection?.cancel()
+        liveRefreshWork?.cancel()
+        liveRefreshWork = nil
+        pendingLiveRefreshAfterDrag = false
         panelShownAt = CFAbsoluteTimeGetCurrent()
         isCompactMRUMode = false
         ensurePanel()
@@ -558,6 +637,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             frameLock.unlock()
         }
         panel?.orderFrontRegardless()
+        startBadgePolling()
     }
 
     @MainActor
@@ -646,13 +726,45 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
+    private func scheduleLiveRefresh() {
+        guard panel?.isVisible == true else { return }
+        liveRefreshWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.liveRefreshWork = nil
+            self.performLiveRefresh()
+        }
+        liveRefreshWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+    }
+
+    @MainActor
+    private func performLiveRefresh() {
+        guard let panel, panel.isVisible else { return }
+        if !isCompactMRUMode && draggingOriginalIndex != nil {
+            pendingLiveRefreshAfterDrag = true
+            return
+        }
+        pendingLiveRefreshAfterDrag = false
+        if isCompactMRUMode {
+            rebuildCompactMRUContent(refreshAX: true, keepingScreenLock: true)
+        } else {
+            rebuildContent(keepingFrameOrigin: true, refreshAX: true)
+        }
+    }
+
+    @MainActor
     private func rebuildContent(keepingFrameOrigin: Bool, refreshAX: Bool = true) {
         guard let panel else { return }
+        let prevSelectedBundleID = selectedCardView?.bundleID
+        let prevSelectedIndex = selectedCardView.flatMap { sel in orderedCardViews.firstIndex(where: { $0 === sel }) }
         hideSubPanelImmediately()
         pinnedCardViews = []
         runningCardViews = []
         draggingOriginalIndex = nil
         draggingTargetIndex = nil
+        pendingLiveRefreshAfterDrag = false
+        selectedCardView = nil
         if refreshAX {
             axRefreshGen &+= 1
         }
@@ -797,6 +909,16 @@ final class WindowSwitcherController: @unchecked Sendable {
         root.addSubview(scroll)
         panel.contentView = effect
 
+        if let prevSelectedBundleID,
+           let resolvedIdx = Self.resolvedSelectionIndex(
+               previousBundleID: prevSelectedBundleID,
+               previousIndex: prevSelectedIndex,
+               newBundleIDs: orderedCardViews.map(\.bundleID),
+               fallbackToFirst: false
+           ) {
+            selectCardByKeyboard(at: resolvedIdx)
+        }
+
         if refreshAX {
             refreshWindowsAsync(targets: externalTargets, expectedGen: refreshGen)
             refreshDockBadgesAsync(expectedGen: refreshGen)
@@ -899,15 +1021,17 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
-    private func rebuildCompactMRUContent(refreshAX: Bool = true) {
+    private func rebuildCompactMRUContent(refreshAX: Bool = true, keepingScreenLock: Bool = false) {
         guard let panel else { return }
         let prevSelectedBundleID = selectedCardView?.bundleID
+        let prevSelectedIndex = selectedCardView.flatMap { sel in orderedCardViews.firstIndex(where: { $0 === sel }) }
         hideSubPanelImmediately()
         isCompactMRUMode = true
         pinnedCardViews = []
         runningCardViews = []
         draggingOriginalIndex = nil
         draggingTargetIndex = nil
+        pendingLiveRefreshAfterDrag = false
         if refreshAX {
             axRefreshGen &+= 1
         }
@@ -917,7 +1041,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         orderedCardViews = []
         selectedCardView = nil
 
-        lockTargetScreen(useExistingIfAvailable: !refreshAX)
+        lockTargetScreen(useExistingIfAvailable: !refreshAX || keepingScreenLock)
         let visible = activeTargetVisibleFrame
         let (entries, externalTargets) = collectMRUEntries(allowNewOnscreenCG: refreshAX)
         currentEntries = entries
@@ -1028,20 +1152,23 @@ final class WindowSwitcherController: @unchecked Sendable {
         root.addSubview(footer)
 
         panel.contentView = effect
-        if !refreshAX {
-            let pHeight = NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
-            frameLock.lock()
-            visibleFrameCocoa = panel.frame
-            cachedPrimaryHeight = pHeight
-            frameLock.unlock()
-            if !orderedCardViews.isEmpty {
-                if let prev = prevSelectedBundleID,
-                   let idx = orderedCardViews.firstIndex(where: { $0.bundleID == prev }) {
-                    selectCardByKeyboard(at: idx)
-                } else {
-                    selectCardByKeyboard(at: 0)
-                }
+        let pHeight = NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
+        frameLock.lock()
+        visibleFrameCocoa = panel.frame
+        cachedPrimaryHeight = pHeight
+        frameLock.unlock()
+
+        if !orderedCardViews.isEmpty, (prevSelectedBundleID != nil || !refreshAX) {
+            if let resolvedIdx = Self.resolvedSelectionIndex(
+                previousBundleID: prevSelectedBundleID,
+                previousIndex: prevSelectedIndex,
+                newBundleIDs: orderedCardViews.map(\.bundleID),
+                fallbackToFirst: true
+            ) {
+                selectCardByKeyboard(at: resolvedIdx)
             }
+        }
+        if !refreshAX {
             return
         }
         refreshWindowsAsync(targets: externalTargets, expectedGen: refreshGen)
@@ -1175,6 +1302,8 @@ final class WindowSwitcherController: @unchecked Sendable {
                     let target = self.draggingTargetIndex
                     self.draggingOriginalIndex = nil
                     self.draggingTargetIndex = nil
+                    let hadPendingLiveRefresh = self.pendingLiveRefreshAfterDrag
+                    self.pendingLiveRefreshAfterDrag = false
                     if let orig, let target, orig != target {
                         if isPinned {
                             if let appIdx = self.pinnedApps.firstIndex(where: { $0.bundleID == card.bundleID }) {
@@ -1195,11 +1324,17 @@ final class WindowSwitcherController: @unchecked Sendable {
                         }
                         self.rebuildContent(keepingFrameOrigin: true)
                     } else if let orig {
-                        NSAnimationContext.runAnimationGroup { ctx in
-                            ctx.duration = 0.14
-                            ctx.allowsImplicitAnimation = true
-                            card.animator().frame = self.slotFrame(index: orig, startY: sectionStartY)
+                        if hadPendingLiveRefresh {
+                            self.performLiveRefresh()
+                        } else {
+                            NSAnimationContext.runAnimationGroup { ctx in
+                                ctx.duration = 0.14
+                                ctx.allowsImplicitAnimation = true
+                                card.animator().frame = self.slotFrame(index: orig, startY: sectionStartY)
+                            }
                         }
+                    } else if hadPendingLiveRefresh {
+                        self.performLiveRefresh()
                     }
                 }
             )
@@ -2180,6 +2315,116 @@ final class WindowSwitcherController: @unchecked Sendable {
         }
     }
 
+    final class BundleIDURLCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [String: String] = [:]
+        private let resolver: (URL) -> String?
+
+        init(resolver: @escaping (URL) -> String? = { Bundle(url: $0)?.bundleIdentifier }) {
+            self.resolver = resolver
+        }
+
+        func bundleID(for url: URL) -> String? {
+            let normalizedURL = url.standardizedFileURL
+            let key = normalizedURL.path
+            lock.lock()
+            if let cached = cache[key] {
+                lock.unlock()
+                return cached.isEmpty ? nil : cached
+            }
+            lock.unlock()
+
+            let resolved = resolver(normalizedURL) ?? ""
+            lock.lock()
+            cache[key] = resolved
+            lock.unlock()
+            return resolved.isEmpty ? nil : resolved
+        }
+    }
+
+    private static let dockBundleIDCache = BundleIDURLCache()
+
+    static func diffDockBadges(old: [String: String], new: [String: String]) -> [String: String?] {
+        var updates: [String: String?] = [:]
+        for (bid, newVal) in new where old[bid] != newVal {
+            updates[bid] = newVal
+        }
+        for bid in old.keys where new[bid] == nil {
+            updates.updateValue(nil, forKey: bid)
+        }
+        return updates
+    }
+
+    static func shouldHandleAppTermination(
+        activationPolicy: NSApplication.ActivationPolicy,
+        bundleID: String?,
+        selfBundleID: String?,
+        hasCachedWindows: Bool,
+        mruBundleIDs: [String],
+        currentEntryBundleIDs: Set<String>
+    ) -> Bool {
+        if let bundleID, !bundleID.isEmpty, bundleID == selfBundleID {
+            return false
+        }
+        if activationPolicy == .regular || hasCachedWindows {
+            return true
+        }
+        if let bundleID, !bundleID.isEmpty {
+            return mruBundleIDs.contains(bundleID) || currentEntryBundleIDs.contains(bundleID)
+        }
+        return false
+    }
+
+    static func resolvedSelectionIndex(
+        previousBundleID: String?,
+        previousIndex: Int?,
+        newBundleIDs: [String],
+        fallbackToFirst: Bool
+    ) -> Int? {
+        guard !newBundleIDs.isEmpty else { return nil }
+        if let prev = previousBundleID, let idx = newBundleIDs.firstIndex(of: prev) {
+            return idx
+        }
+        guard fallbackToFirst else { return nil }
+        return min(previousIndex ?? 0, newBundleIDs.count - 1)
+    }
+
+    @MainActor
+    private func applyDockBadges(_ newBadges: [String: String]) {
+        let updates = Self.diffDockBadges(old: badgeCacheByBundle, new: newBadges)
+        badgeCacheByBundle = newBadges
+        for (bid, badge) in updates {
+            badgeViewsByBundle[bid]?.setUnreadBadge(badge)
+        }
+    }
+
+    @MainActor
+    private func startBadgePolling() {
+        badgePollTask?.cancel()
+        badgePollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled,
+                      let self,
+                      self.panel?.isVisible == true else {
+                    break
+                }
+                guard let dockPID = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.dock" })?.processIdentifier else {
+                    continue
+                }
+                let badges = await Task.detached(priority: .utility) {
+                    Self.collectDockBadges(dockPID: dockPID)
+                }.value
+                guard !Task.isCancelled,
+                      self.panel?.isVisible == true,
+                      let badges else {
+                    continue
+                }
+                self.applyDockBadges(badges)
+            }
+        }
+    }
+
     @MainActor
     private func refreshDockBadgesAsync(expectedGen: UInt64) {
         guard let dockPID = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.dock" })?.processIdentifier else {
@@ -2189,10 +2434,7 @@ final class WindowSwitcherController: @unchecked Sendable {
             let badges = Self.collectDockBadges(dockPID: dockPID)
             await MainActor.run { [weak self] in
                 guard let self, self.axRefreshGen == expectedGen, self.panel?.isVisible == true, let badges else { return }
-                self.badgeCacheByBundle = badges
-                for (bid, view) in self.badgeViewsByBundle {
-                    view.setUnreadBadge(badges[bid])
-                }
+                self.applyDockBadges(badges)
             }
         }
     }
@@ -2230,8 +2472,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                 var urlVal: CFTypeRef?
                 if AXUIElementCopyAttributeValue(item, kAXURLAttribute as CFString, &urlVal) == .success,
                    let appURL = urlVal as? URL,
-                   let bundleID = Bundle(url: appURL)?.bundleIdentifier,
-                   !bundleID.isEmpty {
+                   let bundleID = dockBundleIDCache.bundleID(for: appURL) {
                     result[bundleID] = label
                 }
             }

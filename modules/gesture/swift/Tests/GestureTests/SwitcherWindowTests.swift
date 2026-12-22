@@ -282,4 +282,160 @@ final class SwitcherWindowTests: XCTestCase {
         XCTAssertTrue(WindowSwitcherController.shouldShowAppWithNoActiveWindows(targetScreenIndex: 0, inactiveSpaceDisplays: bothDisplays))
         XCTAssertTrue(WindowSwitcherController.shouldShowAppWithNoActiveWindows(targetScreenIndex: 1, inactiveSpaceDisplays: bothDisplays))
     }
+
+    func testDiffDockBadges() {
+        let old: [String: String] = [
+            "com.apple.mail": "3",
+            "com.tinyspeck.slackmacgap": "12",
+            "com.tencent.xinWeChat": "1",
+        ]
+        let new: [String: String] = [
+            "com.apple.mail": "3",           // unchanged -> omitted
+            "com.tinyspeck.slackmacgap": "15", // changed -> "15"
+            "com.apple.MobileSMS": "2",      // added -> "2"
+            // WeChat cleared -> nil
+        ]
+        let diff = WindowSwitcherController.diffDockBadges(old: old, new: new)
+        XCTAssertEqual(diff.count, 3)
+        XCTAssertNil(diff.index(forKey: "com.apple.mail"))
+        XCTAssertEqual(diff["com.tinyspeck.slackmacgap"] ?? nil, "15")
+        XCTAssertEqual(diff["com.apple.MobileSMS"] ?? nil, "2")
+        let clearedIdx = diff.index(forKey: "com.tencent.xinWeChat")
+        XCTAssertNotNil(clearedIdx)
+        XCTAssertNil(diff["com.tencent.xinWeChat"] ?? "unexpected")
+    }
+
+    func testBundleIDURLCacheHitsAndThreadSafety() {
+        let lock = NSLock()
+        var resolveCount = 0
+        let cache = WindowSwitcherController.BundleIDURLCache { url in
+            lock.lock()
+            resolveCount += 1
+            lock.unlock()
+            if url.lastPathComponent == "Safari.app" {
+                return "com.apple.Safari"
+            }
+            if url.lastPathComponent == "Empty.app" {
+                return ""
+            }
+            return nil
+        }
+
+        let safariA = URL(fileURLWithPath: "/Applications/Safari.app")
+        let safariB = URL(fileURLWithPath: "/Applications/Safari.app/")
+        let empty = URL(fileURLWithPath: "/Applications/Empty.app")
+        let missing = URL(fileURLWithPath: "/Applications/Missing.app")
+
+        XCTAssertEqual(cache.bundleID(for: safariA), "com.apple.Safari")
+        XCTAssertEqual(cache.bundleID(for: safariB), "com.apple.Safari")
+        XCTAssertNil(cache.bundleID(for: empty))
+        XCTAssertNil(cache.bundleID(for: empty))
+        XCTAssertNil(cache.bundleID(for: missing))
+        XCTAssertNil(cache.bundleID(for: missing))
+
+        lock.lock()
+        XCTAssertEqual(resolveCount, 3)
+        lock.unlock()
+
+        DispatchQueue.concurrentPerform(iterations: 64) { i in
+            let url = URL(fileURLWithPath: "/Applications/App\(i % 4).app")
+            _ = cache.bundleID(for: url)
+        }
+    }
+
+    func testResolvedSelectionIndex() {
+        let ids = ["com.a", "com.b", "com.c"]
+        // Preserves bundleID even when index shifts
+        XCTAssertEqual(
+            WindowSwitcherController.resolvedSelectionIndex(
+                previousBundleID: "com.b",
+                previousIndex: 0,
+                newBundleIDs: ids,
+                fallbackToFirst: false
+            ),
+            1
+        )
+        // Grid mode: disappeared app clears selection
+        XCTAssertNil(
+            WindowSwitcherController.resolvedSelectionIndex(
+                previousBundleID: "com.gone",
+                previousIndex: 1,
+                newBundleIDs: ids,
+                fallbackToFirst: false
+            )
+        )
+        // Compact MRU mode: disappeared app clamps to valid index
+        XCTAssertEqual(
+            WindowSwitcherController.resolvedSelectionIndex(
+                previousBundleID: "com.gone",
+                previousIndex: 5,
+                newBundleIDs: ids,
+                fallbackToFirst: true
+            ),
+            2
+        )
+        // Empty list always returns nil
+        XCTAssertNil(
+            WindowSwitcherController.resolvedSelectionIndex(
+                previousBundleID: "com.a",
+                previousIndex: 0,
+                newBundleIDs: [],
+                fallbackToFirst: true
+            )
+        )
+    }
+
+    func testShouldHandleAppTermination() {
+        let selfID = "com.example.Tack"
+        XCTAssertFalse(
+            WindowSwitcherController.shouldHandleAppTermination(
+                activationPolicy: .regular,
+                bundleID: selfID,
+                selfBundleID: selfID,
+                hasCachedWindows: true,
+                mruBundleIDs: [selfID],
+                currentEntryBundleIDs: [selfID]
+            )
+        )
+        XCTAssertTrue(
+            WindowSwitcherController.shouldHandleAppTermination(
+                activationPolicy: .regular,
+                bundleID: "com.apple.Safari",
+                selfBundleID: selfID,
+                hasCachedWindows: false,
+                mruBundleIDs: [],
+                currentEntryBundleIDs: []
+            )
+        )
+        XCTAssertTrue(
+            WindowSwitcherController.shouldHandleAppTermination(
+                activationPolicy: .prohibited,
+                bundleID: "com.apple.Safari",
+                selfBundleID: selfID,
+                hasCachedWindows: true,
+                mruBundleIDs: [],
+                currentEntryBundleIDs: []
+            )
+        )
+        XCTAssertTrue(
+            WindowSwitcherController.shouldHandleAppTermination(
+                activationPolicy: .prohibited,
+                bundleID: "com.apple.Notes",
+                selfBundleID: selfID,
+                hasCachedWindows: false,
+                mruBundleIDs: ["com.apple.Notes"],
+                currentEntryBundleIDs: []
+            )
+        )
+        XCTAssertFalse(
+            WindowSwitcherController.shouldHandleAppTermination(
+                activationPolicy: .accessory,
+                bundleID: "com.apple.helper",
+                selfBundleID: selfID,
+                hasCachedWindows: false,
+                mruBundleIDs: [],
+                currentEntryBundleIDs: []
+            )
+        )
+    }
 }
