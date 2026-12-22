@@ -184,6 +184,7 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
 
     private static let postUnlockGraceSeconds: TimeInterval = 15.0
 
+    private static let loginFrameworkPath = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
     private static let keychainService = "dev.sgaxun.tack.ble-unlock"
     private static let keychainAccount = "login-password"
     private static let deviceInfoServiceUUID = CBUUID(string: "180A")
@@ -1176,7 +1177,10 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
     }
 
     private func tryUnlockScreen(cfg: BLEConfig) {
-        if cfg.useScreensaverToLock {
+        if Self.shouldDismissScreenSaver(
+            useScreensaverToLock: cfg.useScreensaverToLock,
+            isScreenSaverRunning: Self.isScreenSaverRunning
+        ) {
             let src = CGEventSource(stateID: .hidSystemState)
             CGEvent(keyboardEventSource: src, virtualKey: 0x35, keyDown: true)?.post(tap: .cghidEventTap)
             CGEvent(keyboardEventSource: src, virtualKey: 0x35, keyDown: false)?.post(tap: .cghidEventTap)
@@ -1224,9 +1228,25 @@ final class BLEUnlockController: NSObject, CBCentralManagerDelegate, CBPeriphera
         _ = fn(command, nil)
     }
 
+    internal static func shouldDismissScreenSaver(
+        useScreensaverToLock: Bool,
+        isScreenSaverRunning: () -> Bool
+    ) -> Bool {
+        useScreensaverToLock && isScreenSaverRunning()
+    }
+
+    internal static func isScreenSaverRunning() -> Bool {
+        if let handle = dlopen(loginFrameworkPath, RTLD_LAZY),
+           let sym = dlsym(handle, "SACScreenSaverIsRunning") {
+            let fn = unsafeBitCast(sym, to: (@convention(c) () -> Bool).self)
+            return fn()
+        }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.ScreenSaver.Engine")
+            .contains { !$0.isTerminated }
+    }
+
     private static func lockScreenImmediate() {
-        let path = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
-        if let handle = dlopen(path, RTLD_LAZY),
+        if let handle = dlopen(loginFrameworkPath, RTLD_LAZY),
            let sym = dlsym(handle, "SACLockScreenImmediate") {
             let fn = unsafeBitCast(sym, to: (@convention(c) () -> Void).self)
             fn()

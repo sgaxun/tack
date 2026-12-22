@@ -329,6 +329,14 @@ final class BluetoothHUDController {
     }
 }
 
+struct AccessoryPowerInfo: Equatable {
+    var percent: Int = -1
+    var left: Int = -1
+    var right: Int = -1
+    var casePercent: Int = -1
+    var isCharging: Bool = false
+}
+
 final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @unchecked Sendable {
     var onDevicesChanged: (@Sendable () -> Void)?
 
@@ -346,6 +354,8 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
     private var lastHUDShownAt: [String: CFAbsoluteTime] = [:]
     private var lastDisconnectHUDShownAt: [String: CFAbsoluteTime] = [:]
     private var lastGATTKickAt: CFAbsoluteTime = 0
+    private var powerSourceRunLoopSource: CFRunLoopSource?
+    private var lastPowerNotifyAt: CFAbsoluteTime = 0
 
     private let cbQueue = DispatchQueue(label: "dev.sgaxun.tack.bt.cb", qos: .utility)
     private let actionQueue = DispatchQueue(label: "dev.sgaxun.tack.bt.action", qos: .userInitiated)
@@ -372,6 +382,15 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
                     self.registerDisconnectNotification(for: dev)
                 }
             }
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            if let src = IOPSNotificationCreateRunLoopSource({ rawCtx in
+                guard let rawCtx else { return }
+                let ctrl = Unmanaged<BluetoothDevicesController>.fromOpaque(rawCtx).takeUnretainedValue()
+                ctrl.handlePowerSourceNotification()
+            }, ctx)?.takeRetainedValue() {
+                self.powerSourceRunLoopSource = src
+                CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+            }
         }
         cbQueue.async { [weak self] in
             guard let self else { return }
@@ -390,6 +409,9 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
         for (_, note) in disconnectNotifications {
             note.unregister()
         }
+        if let src = powerSourceRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+        }
     }
 
     func setSettings(_ cfg: BluetoothDeviceSettings) {
@@ -402,6 +424,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
         var list: [BluetoothDeviceBattery] = []
 
         let audioInfo = Self.coreAudioOutputDevices()
+        let iopsBatteries = Self.accessoryPowerSourceMap()
         let hidBatteries = Self.hidBatteryMap()
         lock.lock()
         let gattByName = gattBatteryByName
@@ -428,21 +451,46 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
                 var left = -1
                 var right = -1
                 var casePct = -1
+                var isCharging = false
+                let normName = Self.normalizeDeviceName(displayName)
 
                 if connected {
-                    if let s = Self.safeBatteryInt(dev, selector: "batteryPercentSingle"), s > 0 && s <= 100 {
-                        batt = s
+                    // 1. Live IOKit accessory power sources (same source as macOS Batteries widget / pmset -g accps)
+                    if let iops = iopsBatteries[id] ?? iopsBatteries[normName] {
+                        if iops.percent >= 0 { batt = iops.percent }
+                        if iops.left >= 0 { left = iops.left }
+                        if iops.right >= 0 { right = iops.right }
+                        if iops.casePercent >= 0 { casePct = iops.casePercent }
+                        isCharging = iops.isCharging
                     }
-                    if let c = Self.safeBatteryInt(dev, selector: "batteryPercentCombined"), c > 0 && c <= 100 {
-                        batt = c
+                    // 2. IORegistry HID battery
+                    if batt < 0, let hidVal = hidBatteries[id] ?? hidBatteries[normName] {
+                        batt = hidVal
                     }
-                    if let l = Self.safeBatteryInt(dev, selector: "batteryPercentLeft"), l > 0 && l <= 100 {
+                    // 3. CoreBluetooth GATT Battery Service (180F / 2A19)
+                    if batt < 0 {
+                        if let gattVal = gattByUUID[id] ?? gattByName[normName] {
+                            batt = gattVal
+                        } else if let fuzzy = gattByName.first(where: { normName.contains($0.key) || $0.key.contains(normName) })?.value {
+                            batt = fuzzy
+                        }
+                    }
+                    // 4. IOBluetoothDevice KVC fallback (only fill missing fields; cached in-process)
+                    if batt < 0 {
+                        if let s = Self.safeBatteryInt(dev, selector: "batteryPercentSingle"), s > 0 && s <= 100 {
+                            batt = s
+                        }
+                        if let c = Self.safeBatteryInt(dev, selector: "batteryPercentCombined"), c > 0 && c <= 100 {
+                            batt = c
+                        }
+                    }
+                    if left < 0, let l = Self.safeBatteryInt(dev, selector: "batteryPercentLeft"), l > 0 && l <= 100 {
                         left = l
                     }
-                    if let r = Self.safeBatteryInt(dev, selector: "batteryPercentRight"), r > 0 && r <= 100 {
+                    if right < 0, let r = Self.safeBatteryInt(dev, selector: "batteryPercentRight"), r > 0 && r <= 100 {
                         right = r
                     }
-                    if let cs = Self.safeBatteryInt(dev, selector: "batteryPercentCase"), cs > 0 && cs <= 100 {
+                    if casePct < 0, let cs = Self.safeBatteryInt(dev, selector: "batteryPercentCase"), cs > 0 && cs <= 100 {
                         casePct = cs
                     }
                     if batt < 0 {
@@ -451,23 +499,11 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
                             batt = validEar.min() ?? -1
                         }
                     }
-                    let lowerName = displayName.lowercased()
-                    if batt < 0, let hidVal = hidBatteries[id] ?? hidBatteries[lowerName] {
-                        batt = hidVal
-                    }
-                    if batt < 0 {
-                        if let gattVal = gattByUUID[id] ?? gattByName[lowerName] {
-                            batt = gattVal
-                        } else if let fuzzy = gattByName.first(where: { lowerName.contains($0.key) || $0.key.contains(lowerName) })?.value {
-                            batt = fuzzy
-                        }
-                    }
                 }
 
-                let lowerName = displayName.lowercased()
                 let matchedAudio = audioInfo.outputs.first { out in
-                    let oname = out.name.lowercased()
-                    return oname == lowerName || oname.contains(lowerName) || lowerName.contains(oname)
+                    let oname = Self.normalizeDeviceName(out.name)
+                    return oname == normName || oname.contains(normName) || normName.contains(oname)
                 }
                 let isAudio = (matchedAudio != nil) || (kind == "airpods" || kind == "headphones" || kind == "speaker")
                 let isCurrentOutput = matchedAudio.map { $0.id == audioInfo.defaultOutputID } ?? false
@@ -481,7 +517,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
                     batteryLeft: left,
                     batteryRight: right,
                     batteryCase: casePct,
-                    isCharging: false,
+                    isCharging: isCharging,
                     onACPower: false,
                     isAudioDevice: isAudio,
                     isCurrentAudioOutput: isCurrentOutput
@@ -603,12 +639,13 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
             let item = list.first(where: { $0.id == id })
             let kind = item?.kind ?? Self.classifyKind(name: displayName, device: device)
             let batt = item?.batteryPercent ?? -1
+            let isCharging = item?.isCharging ?? false
             Task { @MainActor [weak self] in
                 self?.hud.show(
                     name: item?.name ?? displayName,
                     kind: kind,
                     batteryPercent: batt,
-                    isCharging: false,
+                    isCharging: isCharging,
                     subtitle: "已连接",
                     isWarning: false
                 )
@@ -789,10 +826,24 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
         recordGATTBattery(for: peripheral, data: characteristic.value)
     }
 
+    private func handlePowerSourceNotification() {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let shouldNotify = (now - lastPowerNotifyAt) >= 1.0
+        if shouldNotify {
+            lastPowerNotifyAt = now
+        }
+        lock.unlock()
+        guard shouldNotify else { return }
+        pollQueue.async { [weak self] in
+            self?.onDevicesChanged?()
+        }
+    }
+
     private func recordGATTBattery(for peripheral: CBPeripheral, data: Data?) {
         guard let first = data?.first else { return }
         let pct = max(0, min(100, Int(first)))
-        let pName = (peripheral.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let pName = Self.normalizeDeviceName(peripheral.name ?? "")
         let pUUID = peripheral.identifier.uuidString.uppercased()
         lock.lock()
         if !pName.isEmpty {
@@ -801,6 +852,153 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
         gattBatteryByUUID[pUUID] = pct
         lock.unlock()
         onDevicesChanged?()
+    }
+
+    static func normalizeDeviceName(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\u{00A0}", with: " ")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased()
+    }
+
+    private static let copyPowerSourcesByType: (@convention(c) (Int32) -> Unmanaged<CFTypeRef>?)? = {
+        guard let handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY),
+              let sym = dlsym(handle, "IOPSCopyPowerSourcesByType") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: (@convention(c) (Int32) -> Unmanaged<CFTypeRef>?).self)
+    }()
+
+    private static func accessoryPowerSourceMap() -> [String: AccessoryPowerInfo] {
+        guard let fn = copyPowerSourcesByType,
+              let info = fn(4)?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else {
+            return [:]
+        }
+        var descriptions: [[String: Any]] = []
+        descriptions.reserveCapacity(list.count)
+        for ps in list {
+            if let desc = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any] {
+                descriptions.append(desc)
+            }
+        }
+        return parseAccessoryPowerSources(descriptions)
+    }
+
+    static func parseAccessoryPowerSources(_ descriptions: [[String: Any]]) -> [String: AccessoryPowerInfo] {
+        struct GroupBucket {
+            var info = AccessoryPowerInfo()
+            var primaryNames: [String] = []
+            var caseNames: [String] = []
+            var macIDs: [String] = []
+        }
+
+        func percentFrom(_ dict: [String: Any]) -> Int {
+            guard let cur = (dict["Current Capacity"] as? NSNumber)?.intValue, cur >= 0 else { return -1 }
+            let maxCap = (dict["Max Capacity"] as? NSNumber)?.intValue ?? 100
+            guard maxCap > 0 else { return -1 }
+            return max(0, min(100, Int((Double(cur) * 100.0 / Double(maxCap)).rounded())))
+        }
+
+        func isMACAddress(_ raw: String) -> Bool {
+            let norm = normalizeAddress(raw)
+            let parts = norm.split(separator: ":")
+            guard parts.count == 6 else { return false }
+            return parts.allSatisfy { $0.count == 2 && $0.allSatisfy(\.isHexDigit) }
+        }
+
+        var groups: [String: GroupBucket] = [:]
+        var groupOrder: [String] = []
+
+        for desc in descriptions {
+            let transport = (desc["Transport Type"] as? String ?? "").lowercased()
+            guard transport.contains("bluetooth") else { continue }
+            if let present = desc["Is Present"] as? NSNumber, !present.boolValue { continue }
+
+            let rawName = desc["Name"] as? String ?? ""
+            let normName = normalizeDeviceName(rawName)
+            let accID = (desc["Accessory Identifier"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let groupID = (desc["Group Identifier"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let bucketKey = !groupID.isEmpty ? "group:\(groupID)" : (!normName.isEmpty ? "name:\(normName)" : "acc:\(accID)")
+            guard bucketKey != "acc:" else { continue }
+
+            if groups[bucketKey] == nil {
+                groups[bucketKey] = GroupBucket()
+                groupOrder.append(bucketKey)
+            }
+            var bucket = groups[bucketKey]!
+
+            let part = (desc["Part Identifier"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let pct = percentFrom(desc)
+            let charging = (desc["Is Charging"] as? NSNumber)?.boolValue ?? false
+
+            switch part {
+            case "case":
+                if pct >= 0 { bucket.info.casePercent = pct }
+                if !normName.isEmpty { bucket.caseNames.append(normName) }
+            case "left":
+                if pct >= 0 { bucket.info.left = pct }
+                if charging { bucket.info.isCharging = true }
+                if !normName.isEmpty { bucket.primaryNames.append(normName) }
+            case "right":
+                if pct >= 0 { bucket.info.right = pct }
+                if charging { bucket.info.isCharging = true }
+                if !normName.isEmpty { bucket.primaryNames.append(normName) }
+            default:
+                if pct >= 0 { bucket.info.percent = pct }
+                if charging { bucket.info.isCharging = true }
+                if !normName.isEmpty { bucket.primaryNames.append(normName) }
+            }
+
+            if let combinedParts = desc["Combined Parts"] as? [[String: Any]] {
+                for sub in combinedParts {
+                    let subPart = (sub["Part Identifier"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let subPct = percentFrom(sub)
+                    let subCharging = (sub["Is Charging"] as? NSNumber)?.boolValue ?? false
+                    switch subPart {
+                    case "left":
+                        if subPct >= 0 { bucket.info.left = subPct }
+                        if subCharging { bucket.info.isCharging = true }
+                    case "right":
+                        if subPct >= 0 { bucket.info.right = subPct }
+                        if subCharging { bucket.info.isCharging = true }
+                    case "case":
+                        if subPct >= 0 { bucket.info.casePercent = subPct }
+                    default:
+                        break
+                    }
+                }
+            }
+
+            if isMACAddress(accID) {
+                bucket.macIDs.append(normalizeAddress(accID))
+            }
+
+            groups[bucketKey] = bucket
+        }
+
+        var result: [String: AccessoryPowerInfo] = [:]
+        for key in groupOrder {
+            guard var bucket = groups[key] else { continue }
+            if bucket.info.percent < 0 {
+                let validEar = [bucket.info.left, bucket.info.right].filter { $0 > 0 }
+                if let minEar = validEar.min() {
+                    bucket.info.percent = minEar
+                }
+            }
+            if bucket.info.percent < 0 && bucket.info.left < 0 && bucket.info.right < 0 && bucket.info.casePercent < 0 {
+                continue
+            }
+            let names = bucket.primaryNames.isEmpty ? bucket.caseNames : bucket.primaryNames
+            for n in names where !n.isEmpty {
+                result[n] = bucket.info
+            }
+            for mac in bucket.macIDs {
+                result[mac] = bucket.info
+            }
+        }
+        return result
     }
 
     private static func normalizeAddress(_ raw: String) -> String {
@@ -916,7 +1114,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
                     result[normalizeAddress(addr)] = pct
                 }
                 if let prod = props["Product"] as? String {
-                    let clean = prod.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let clean = normalizeDeviceName(prod)
                     if !clean.isEmpty {
                         result[clean] = pct
                     }

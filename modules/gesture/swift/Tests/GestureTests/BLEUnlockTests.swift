@@ -141,4 +141,26 @@ final class BLEUnlockTests: XCTestCase {
         tracker.clearStationary(id: phone)
         XCTAssertTrue(tracker.canUnlock(deviceID: phone, rssi: -55, unlockRSSI: -60))
     }
+
+    func testShouldDismissScreenSaverOnlyWhenEnabledAndRunning() {
+        var queried = false
+        XCTAssertFalse(BLEUnlockController.shouldDismissScreenSaver(
+            useScreensaverToLock: false,
+            isScreenSaverRunning: {
+                queried = true
+                return true
+            }
+        ))
+        XCTAssertFalse(queried)
+
+        XCTAssertFalse(BLEUnlockController.shouldDismissScreenSaver(
+            useScreensaverToLock: true,
+            isScreenSaverRunning: { false }
+        ))
+
+        XCTAssertTrue(BLEUnlockController.shouldDismissScreenSaver(
+            useScreensaverToLock: true,
+            isScreenSaverRunning: { true }
+        ))
+    }
 }
