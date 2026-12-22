@@ -257,7 +257,7 @@ final class ShelfManager: NSObject {
     }
 
     func minimize() {
-        guard mode == .preview, shown, expanded, !store.items.isEmpty, !dragging else { return }
+        guard mode == .preview || mode == .mini, shown, expanded, !store.items.isEmpty, !dragging else { return }
         expanded = false
         refresh()
     }
@@ -327,7 +327,7 @@ final class ShelfManager: NSObject {
             return NSRect(x: floor(area.midX - width / 2), y: area.maxY - ShelfCord.panelHeight,
                           width: width, height: ShelfCord.panelHeight)
         }
-        if mode == .preview && count > 0 {
+        if (mode == .preview || (mode == .mini && expanded)) && count > 0 {
             let width = min(ShelfView.previewSize.width, max(1, area.width - 32))
             let height = min(max(1, area.height - 40), CGFloat(count) * ShelfView.previewPitch - ShelfView.previewGap)
             return NSRect(x: corner.left ? area.minX + 16 : area.maxX - width - 16,
@@ -446,7 +446,7 @@ final class ShelfManager: NSObject {
         }
         guard let panel, let view = shelfView else { return }
         let compact = !expanded
-        let displayMode: Mode = compact && mode == .preview ? .mini : mode
+        let displayMode: Mode = compact && mode == .preview ? .mini : (!compact && mode == .mini ? .preview : mode)
         let stack = displayMode == .preview && !store.items.isEmpty
         let frame = Self.frame(for: displayMode, expanded: expanded, count: store.items.count,
                                in: screen.visibleFrame, corner: corner,
@@ -565,7 +565,7 @@ final class ShelfManager: NSObject {
 
     func beginDrag() {
         dragging = true
-        if mode == .preview { panel?.alphaValue = 0 }
+        if mode == .preview || (mode == .mini && expanded) { panel?.alphaValue = 0 }
         timeout?.invalidate()
     }
 

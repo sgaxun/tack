@@ -410,21 +410,43 @@ final class ShelfView: NSView, NSDraggingSource {
         preview = nil
     }
 
+    static func previewEdge(hanging: Bool, left: Bool) -> NSRectEdge {
+        if hanging { return .minY }
+        return left ? .maxX : .minX
+    }
+
+    static func previewContentSize(for imageSize: CGSize, in visibleSize: CGSize,
+                                   shelfSize: CGSize, hanging: Bool) -> CGSize {
+        let availW = hanging ? visibleSize.width - 48 : visibleSize.width - shelfSize.width - 48
+        let availH = hanging ? visibleSize.height - shelfSize.height - 48 : visibleSize.height - 48
+        let maxW = min(960, max(320, availW))
+        let maxH = min(720, max(240, availH))
+        guard imageSize.width > 0, imageSize.height > 0 else {
+            return CGSize(width: 40, height: 40)
+        }
+        let scale = min(1, maxW / imageSize.width, maxH / imageSize.height)
+        return CGSize(width: max(40, (imageSize.width * scale).rounded()),
+                      height: max(40, (imageSize.height * scale).rounded()))
+    }
+
     private func showPreview(_ item: ShelfItems.Item, at index: Int) {
         closePreview()
         let image = NSImage(cgImage: item.fullImage(), size: .zero)
-        let scale = min(1, 460 / image.size.width, 340 / image.size.height)
+        let visibleSize = window?.screen?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
+        let size = Self.previewContentSize(for: image.size, in: visibleSize,
+                                             shelfSize: bounds.size, hanging: hanging)
         let imageView = NSImageView(image: image)
-        imageView.frame = NSRect(x: 0, y: 0, width: max(40, image.size.width * scale),
-                                 height: max(40, image.size.height * scale))
+        imageView.imageScaling = .scaleProportionallyDown
+        imageView.frame = NSRect(origin: .zero, size: size)
         let controller = NSViewController()
         controller.view = imageView
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = false
         popover.contentViewController = controller
-        popover.contentSize = imageView.frame.size
-        popover.show(relativeTo: rect(index), of: self, preferredEdge: .minY)
+        popover.contentSize = size
+        popover.show(relativeTo: rect(index), of: self,
+                     preferredEdge: Self.previewEdge(hanging: hanging, left: left))
         preview = popover
     }
 

@@ -136,6 +136,60 @@ final class ShelfTests: XCTestCase {
         XCTAssertEqual(shelf.store.items.count, 3)
     }
 
+    @MainActor func testMiniExpandsToPreviewStackAndMinimizesBack() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main)
+        let shelf = ShelfManager { _ in screen }
+        defer { shelf.shutdown() }
+        shelf.configure(mode: "mini", display: "", hover: false, duration: 0, capacity: 10, removeOnDrop: false)
+        shelf.add(image(6))
+        shelf.add(image(7))
+        XCTAssertFalse(shelf.expanded)
+        let id = try XCTUnwrap(shelf.captureWindowIDs.first)
+        let panel = try XCTUnwrap(NSApp.window(withWindowNumber: Int(id)))
+        XCTAssertEqual(panel.frame.size, CGSize(width: 40, height: 125))
+        shelf.expand()
+        XCTAssertTrue(shelf.expanded)
+        let view = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? ShelfView }.first)
+        XCTAssertEqual(view.bounds.size, CGSize(width: 200, height: 266))
+        XCTAssertTrue(panel.contentView?.subviews.first(where: { $0 is NSVisualEffectView })?.isHidden == true)
+        view.mouseMoved(with: NSEvent.mouseEvent(with: .mouseMoved, location: CGPoint(x: 100, y: 180),
+            modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 0, pressure: 0)!)
+        let mini = try XCTUnwrap(view.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "切换到迷你模式" })
+        XCTAssertFalse(mini.isHidden)
+        XCTAssertTrue(mini.sendAction(mini.action, to: mini.target))
+        XCTAssertFalse(shelf.expanded)
+        XCTAssertTrue(shelf.shown)
+        XCTAssertEqual(panel.frame.size, CGSize(width: 40, height: 125))
+    }
+
+    @MainActor func testPreviewPopoverEdgeAndSize() {
+        XCTAssertEqual(ShelfView.previewEdge(hanging: false, left: false), .minX)
+        XCTAssertEqual(ShelfView.previewEdge(hanging: false, left: true), .maxX)
+        XCTAssertEqual(ShelfView.previewEdge(hanging: true, left: false), .minY)
+        XCTAssertEqual(ShelfView.previewEdge(hanging: true, left: true), .minY)
+
+        let shelfSize = CGSize(width: 200, height: 266)
+        let large = CGSize(width: 1920, height: 1080)
+        XCTAssertEqual(
+            ShelfView.previewContentSize(for: large, in: CGSize(width: 1440, height: 900),
+                                           shelfSize: shelfSize, hanging: false),
+            CGSize(width: 960, height: 540)
+        )
+        XCTAssertEqual(
+            ShelfView.previewContentSize(for: large, in: CGSize(width: 900, height: 700),
+                                           shelfSize: shelfSize, hanging: false),
+            CGSize(width: 652, height: 367)
+        )
+        XCTAssertEqual(
+            ShelfView.previewContentSize(for: CGSize(width: 300, height: 200),
+                                           in: CGSize(width: 1440, height: 900),
+                                           shelfSize: shelfSize, hanging: false),
+            CGSize(width: 300, height: 200)
+        )
+    }
+
     @MainActor func testSinglePreviewRevealsActionsOnHover() {
         let shelf = ShelfManager { _ in nil }
         defer { shelf.shutdown() }
@@ -271,14 +325,17 @@ final class ShelfTests: XCTestCase {
         XCTAssertEqual(frame(.preview, true).maxX, area.maxX - 16)
         XCTAssertEqual(frame(.preview, true).maxY, area.maxY - 20)
         for expanded in [true, false] {
-            XCTAssertEqual(frame(.mini, expanded).maxX, area.maxX)
-            XCTAssertEqual(frame(.mini, expanded).maxY, area.maxY - (expanded ? 12 : 20))
+            XCTAssertEqual(frame(.mini, expanded).maxX, area.maxX - (expanded ? 16 : 0))
+            XCTAssertEqual(frame(.mini, expanded).maxY, area.maxY - 20)
+            if expanded {
+                XCTAssertEqual(frame(.mini, true), frame(.preview, true))
+            }
             for corner in [ShelfManager.Corner.topLeft, .bottomLeft, .bottomRight, .topRight] {
                 for mode in [ShelfManager.Mode.preview, .mini] {
                     let r = ShelfManager.frame(for: mode, expanded: expanded, count: 3, in: area, corner: corner)
-                    let margin: CGFloat = mode == .mini ? 0 : 16
+                    let margin: CGFloat = mode == .mini && !expanded ? 0 : 16
                     XCTAssertEqual(corner.left ? r.minX - area.minX : area.maxX - r.maxX, margin)
-                    XCTAssertEqual(corner.top ? area.maxY - r.maxY : r.minY - area.minY, mode == .mini && expanded ? 12 : 20)
+                    XCTAssertEqual(corner.top ? area.maxY - r.maxY : r.minY - area.minY, 20)
                 }
             }
             XCTAssertEqual(frame(.hanging, expanded).midX, area.midX)
