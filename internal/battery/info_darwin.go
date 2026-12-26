@@ -13,11 +13,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
 
-const kCFPropertyListXMLFormatV1 = 100
+const (
+	kCFPropertyListXMLFormatV1 = 100
+	kCFStringEncodingUTF8      = 0x08000100
+	kCFNumberSInt64Type        = 4
+	kCFNumberFloat64Type       = 6
+)
 
 var (
 	batteryIOOnce sync.Once
@@ -32,7 +38,50 @@ var (
 	batCFDataGetLength          func(data uintptr) int64
 	batCFDataGetBytes           func(data uintptr, location, length int64, buf *byte)
 	batCFRelease                func(cf uintptr)
+
+	batCFDictionaryGetValue   func(dict, key uintptr) uintptr
+	batCFNumberGetValue       func(num uintptr, theType int64, valuePtr unsafe.Pointer) uint8
+	batCFBooleanGetValue      func(b uintptr) uint8
+	batCFStringCreateWithCStr func(alloc uintptr, cstr *byte, enc uint32) uintptr
+	batCFStringGetCString     func(s uintptr, buf *byte, size int64, enc uint32) uint8
+	batCFGetTypeID            func(cf uintptr) uint64
+	batCFNumberGetTypeID      func() uint64
+	batCFBooleanGetTypeID     func() uint64
+	batCFDictionaryGetTypeID  func() uint64
+	batCFStringGetTypeID      func() uint64
+
+	batCFNumberTypeID     uint64
+	batCFBooleanTypeID    uint64
+	batCFDictionaryTypeID uint64
+	batCFStringTypeID     uint64
+
+	keyBatInstalled       uintptr
+	keyBatCurrentCap      uintptr
+	keyBatIsCharging      uintptr
+	keyBatExtConnected    uintptr
+	keyBatFullyCharged    uintptr
+	keyBatCycleCount      uintptr
+	keyBatVoltage         uintptr
+	keyBatInstantAmperage uintptr
+	keyBatTemperature     uintptr
+	keyBatData            uintptr
+	keyBatDesignCap       uintptr
+	keyBatRawMaxCap       uintptr
+	keyBatNominalCap      uintptr
+	keyBatAdapterDetails  uintptr
+	keyBatWatts           uintptr
+	keyBatName            uintptr
+	keyBatChargerData     uintptr
+	keyBatNotCharging     uintptr
+	keyBatPowerTelemetry  uintptr
+	keyBatSystemLoad      uintptr
+	keyBatBatteryPower    uintptr
 )
+
+func batCFStr(s string) uintptr {
+	b := append([]byte(s), 0)
+	return batCFStringCreateWithCStr(0, &b[0], kCFStringEncodingUTF8)
+}
 
 func loadBatteryIOKit() error {
 	batteryIOOnce.Do(func() {
@@ -54,8 +103,190 @@ func loadBatteryIOKit() error {
 		purego.RegisterLibFunc(&batCFDataGetLength, cf, "CFDataGetLength")
 		purego.RegisterLibFunc(&batCFDataGetBytes, cf, "CFDataGetBytes")
 		purego.RegisterLibFunc(&batCFRelease, cf, "CFRelease")
+
+		purego.RegisterLibFunc(&batCFDictionaryGetValue, cf, "CFDictionaryGetValue")
+		purego.RegisterLibFunc(&batCFNumberGetValue, cf, "CFNumberGetValue")
+		purego.RegisterLibFunc(&batCFBooleanGetValue, cf, "CFBooleanGetValue")
+		purego.RegisterLibFunc(&batCFStringCreateWithCStr, cf, "CFStringCreateWithCString")
+		purego.RegisterLibFunc(&batCFStringGetCString, cf, "CFStringGetCString")
+		purego.RegisterLibFunc(&batCFGetTypeID, cf, "CFGetTypeID")
+		purego.RegisterLibFunc(&batCFNumberGetTypeID, cf, "CFNumberGetTypeID")
+		purego.RegisterLibFunc(&batCFBooleanGetTypeID, cf, "CFBooleanGetTypeID")
+		purego.RegisterLibFunc(&batCFDictionaryGetTypeID, cf, "CFDictionaryGetTypeID")
+		purego.RegisterLibFunc(&batCFStringGetTypeID, cf, "CFStringGetTypeID")
+
+		batCFNumberTypeID = batCFNumberGetTypeID()
+		batCFBooleanTypeID = batCFBooleanGetTypeID()
+		batCFDictionaryTypeID = batCFDictionaryGetTypeID()
+		batCFStringTypeID = batCFStringGetTypeID()
+
+		keyBatInstalled = batCFStr("BatteryInstalled")
+		keyBatCurrentCap = batCFStr("CurrentCapacity")
+		keyBatIsCharging = batCFStr("IsCharging")
+		keyBatExtConnected = batCFStr("ExternalConnected")
+		keyBatFullyCharged = batCFStr("FullyCharged")
+		keyBatCycleCount = batCFStr("CycleCount")
+		keyBatVoltage = batCFStr("Voltage")
+		keyBatInstantAmperage = batCFStr("InstantAmperage")
+		keyBatTemperature = batCFStr("Temperature")
+		keyBatData = batCFStr("BatteryData")
+		keyBatDesignCap = batCFStr("DesignCapacity")
+		keyBatRawMaxCap = batCFStr("AppleRawMaxCapacity")
+		keyBatNominalCap = batCFStr("NominalChargeCapacity")
+		keyBatAdapterDetails = batCFStr("AdapterDetails")
+		keyBatWatts = batCFStr("Watts")
+		keyBatName = batCFStr("Name")
+		keyBatChargerData = batCFStr("ChargerData")
+		keyBatNotCharging = batCFStr("NotChargingReason")
+		keyBatPowerTelemetry = batCFStr("PowerTelemetryData")
+		keyBatSystemLoad = batCFStr("SystemLoad")
+		keyBatBatteryPower = batCFStr("BatteryPower")
 	})
 	return batteryIOErr
+}
+
+func cfDictInt(dict, key uintptr) int {
+	v := batCFDictionaryGetValue(dict, key)
+	if v == 0 || batCFGetTypeID(v) != batCFNumberTypeID {
+		return 0
+	}
+	var n int64
+	if batCFNumberGetValue(v, kCFNumberSInt64Type, unsafe.Pointer(&n)) != 0 {
+		return int(n)
+	}
+	var f float64
+	if batCFNumberGetValue(v, kCFNumberFloat64Type, unsafe.Pointer(&f)) != 0 {
+		return int(f)
+	}
+	return 0
+}
+
+func cfDictBool(dict, key uintptr) (bool, bool) {
+	v := batCFDictionaryGetValue(dict, key)
+	if v == 0 {
+		return false, false
+	}
+	tid := batCFGetTypeID(v)
+	if tid == batCFBooleanTypeID {
+		return batCFBooleanGetValue(v) != 0, true
+	}
+	if tid == batCFNumberTypeID {
+		var n int64
+		if batCFNumberGetValue(v, kCFNumberSInt64Type, unsafe.Pointer(&n)) != 0 {
+			return n != 0, true
+		}
+	}
+	return false, false
+}
+
+func cfDictString(dict, key uintptr) string {
+	v := batCFDictionaryGetValue(dict, key)
+	if v == 0 || batCFGetTypeID(v) != batCFStringTypeID {
+		return ""
+	}
+	var buf [512]byte
+	if batCFStringGetCString(v, &buf[0], int64(len(buf)), kCFStringEncodingUTF8) == 0 {
+		return ""
+	}
+	n := 0
+	for n < len(buf) && buf[n] != 0 {
+		n++
+	}
+	return string(buf[:n])
+}
+
+func cfDictSubdict(dict, key uintptr) uintptr {
+	v := batCFDictionaryGetValue(dict, key)
+	if v == 0 || batCFGetTypeID(v) != batCFDictionaryTypeID {
+		return 0
+	}
+	return v
+}
+
+func readLiveInfoIOKit() (LiveInfo, error) {
+	if err := loadBatteryIOKit(); err != nil {
+		return LiveInfo{}, err
+	}
+	matching := batIOServiceMatching("AppleSmartBattery")
+	if matching == 0 {
+		return LiveInfo{}, errors.New("IOServiceMatching(AppleSmartBattery) returned nil")
+	}
+	svc := batIOServiceGetMatchingService(0, matching)
+	if svc == 0 {
+		return LiveInfo{Present: false}, nil
+	}
+	defer batIOObjectRelease(svc)
+
+	var props uintptr
+	if kr := batIORegistryEntryCreateCFProperties(svc, &props, 0, 0); kr != 0 || props == 0 {
+		return LiveInfo{}, fmt.Errorf("IORegistryEntryCreateCFProperties: 0x%x", uint32(kr))
+	}
+	defer batCFRelease(props)
+
+	if batCFGetTypeID(props) != batCFDictionaryTypeID {
+		return LiveInfo{Present: false}, nil
+	}
+	if installed, ok := cfDictBool(props, keyBatInstalled); ok && !installed {
+		return LiveInfo{Present: false}, nil
+	}
+
+	isCharging, _ := cfDictBool(props, keyBatIsCharging)
+	extConnected, _ := cfDictBool(props, keyBatExtConnected)
+	fullyCharged, _ := cfDictBool(props, keyBatFullyCharged)
+
+	info := LiveInfo{
+		Present:           true,
+		Percent:           cfDictInt(props, keyBatCurrentCap),
+		IsCharging:        isCharging,
+		ExternalConnected: extConnected,
+		FullyCharged:      fullyCharged,
+		CycleCount:        cfDictInt(props, keyBatCycleCount),
+		VoltageMV:         cfDictInt(props, keyBatVoltage),
+		AmperageMA:        cfDictInt(props, keyBatInstantAmperage),
+	}
+
+	if bd := cfDictSubdict(props, keyBatData); bd != 0 {
+		info.DesignCapacity = cfDictInt(bd, keyBatDesignCap)
+		info.MaxCapacity = cfDictInt(bd, keyBatRawMaxCap)
+		if info.MaxCapacity == 0 {
+			info.MaxCapacity = cfDictInt(bd, keyBatNominalCap)
+		}
+		if info.Percent == 0 {
+			info.Percent = cfDictInt(bd, keyBatCurrentCap)
+		}
+	}
+	if info.DesignCapacity > 0 && info.MaxCapacity > 0 {
+		info.HealthPercent = int(math.Round(float64(info.MaxCapacity) * 100.0 / float64(info.DesignCapacity)))
+	}
+
+	if ad := cfDictSubdict(props, keyBatAdapterDetails); ad != 0 {
+		info.AdapterWatts = cfDictInt(ad, keyBatWatts)
+		info.AdapterName = cfDictString(ad, keyBatName)
+	}
+	if cd := cfDictSubdict(props, keyBatChargerData); cd != 0 {
+		info.NotChargingReason = cfDictInt(cd, keyBatNotCharging)
+	}
+	if pt := cfDictSubdict(props, keyBatPowerTelemetry); pt != 0 {
+		sysMW := cfDictInt(pt, keyBatSystemLoad)
+		if sysMW > 0 {
+			info.SystemWatts = float64(sysMW) / 1000.0
+		}
+		batMW := cfDictInt(pt, keyBatBatteryPower)
+		if batMW != 0 {
+			info.BatteryWatts = float64(batMW) / 1000.0
+		}
+	}
+	if info.BatteryWatts == 0 && info.VoltageMV > 0 && info.AmperageMA != 0 {
+		info.BatteryWatts = (float64(info.VoltageMV) / 1000.0) * (float64(info.AmperageMA) / 1000.0)
+	}
+
+	if tempC, ok := ReadTemperatureC(); ok {
+		info.TemperatureC = tempC
+	} else if rawTemp := cfDictInt(props, keyBatTemperature); rawTemp > 0 {
+		info.TemperatureC = float64(rawTemp) / 100.0
+	}
+
+	return info, nil
 }
 
 func readBatteryPlistIOKit() ([]byte, error) {
@@ -106,6 +337,9 @@ func isBatteryInstalled(d map[string]any) bool {
 }
 
 func ReadLiveInfo() (LiveInfo, error) {
+	if info, err := readLiveInfoIOKit(); err == nil {
+		return info, nil
+	}
 	out, err := readBatteryPlistIOKit()
 	if err == nil && len(out) == 0 {
 		return LiveInfo{Present: false}, nil
@@ -117,6 +351,10 @@ func ReadLiveInfo() (LiveInfo, error) {
 			return LiveInfo{}, fmt.Errorf("ioreg AppleSmartBattery: %w", err)
 		}
 	}
+	return parseLiveInfoFromPlist(out)
+}
+
+func parseLiveInfoFromPlist(out []byte) (LiveInfo, error) {
 	root, err := parsePlist(out)
 	if err != nil {
 		return LiveInfo{}, fmt.Errorf("parse AppleSmartBattery plist: %w", err)

@@ -20,7 +20,7 @@ enum QRCode {
 }
 
 enum QRText {
-    static let formats = ["原始文本", "varName", "var_name", "VarName", "VAR_NAME", "var-name"]
+    static let formats = ["原始文本", "小驼峰", "下划线", "大驼峰", "全大写下划线", "短横线"]
 
     static func format(_ text: String, as index: Int) -> String {
         guard index != 0 else { return text }
@@ -202,6 +202,7 @@ final class QRResults: NSObject, NSTextViewDelegate {
     }
 
     var isVisible: Bool { panel.isVisible }
+    var isPinned: Bool { panel.level == .popUpMenu }
 
     func hide() {
         panel.orderOut(nil)

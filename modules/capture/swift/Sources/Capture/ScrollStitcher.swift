@@ -25,6 +25,15 @@ enum ScrollDirection: String, CaseIterable {
         }
     }
 
+    var vImageInverseRotation: UInt8 {
+        switch self {
+        case .down: return UInt8(kRotate0DegreesClockwise)
+        case .up: return UInt8(kRotate180DegreesClockwise)
+        case .right: return UInt8(kRotate270DegreesClockwise)
+        case .left: return UInt8(kRotate90DegreesClockwise)
+        }
+    }
+
     // Normalize the advancing edge to the bottom. Undo this for both preview and export.
     func rotate(_ image: CGImage, inverse: Bool) -> CGImage? {
         guard self != .down else { return image }
@@ -57,10 +66,24 @@ struct ScrollStitcher {
     private var previous: ScrollRows?
     private var width = 0
     private(set) var height = 0
+    private var scratchFrame: CGContext?
+    private var scratchFrameSize = (w: 0, h: 0)
+    private var scratchRows: CGContext?
 
     init(pixelLimit: Int = 64_000_000, direction: ScrollDirection = .down) {
         self.pixelLimit = pixelLimit
         self.direction = direction
+    }
+
+    private mutating func ensureScratchFrame(width w: Int, height h: Int) -> CGContext? {
+        if let ctx = scratchFrame, scratchFrameSize.w == w, scratchFrameSize.h == h {
+            return ctx
+        }
+        guard let ctx = scrollBitmap(w, h) else { return nil }
+        ctx.setBlendMode(.copy)
+        scratchFrame = ctx
+        scratchFrameSize = (w, h)
+        return ctx
     }
 
     mutating func append(_ input: CGImage) -> Step {
@@ -69,7 +92,7 @@ struct ScrollStitcher {
         let w = image.width, h = image.height
         guard w >= 16, h >= 32, h <= 65535, w <= pixelLimit / h,
               previous == nil || (width == w && previous?.height == h),
-              let rows = ScrollRows(image) else { return .limit }
+              let rows = ScrollRows(image, scratch: &scratchRows) else { return .limit }
 
         var offset = 0, seam = 0
         if let previous {
@@ -83,7 +106,7 @@ struct ScrollStitcher {
         }
         let newHeight = previous == nil ? h : height + offset
         guard newHeight <= min(65535, pixelLimit / w),
-              let frame = scrollBitmap(w, h), let data = frame.data else { return .limit }
+              let frame = ensureScratchFrame(width: w, height: h), let data = frame.data else { return .limit }
         frame.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
 
         // Replace the entire tail after the seam, including the previous sticky footer.
@@ -100,12 +123,54 @@ struct ScrollStitcher {
     }
 
     func image() -> CGImage? {
-        guard height > 0, let provider = CGDataProvider(data: pixels as CFData) else { return nil }
-        guard let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                       bytesPerRow: width * 4, space: scrollColorSpace,
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return nil }
-        return direction.rotate(image, inverse: true)
+        guard height > 0 else { return nil }
+        let outData: Data
+        let outW: Int
+        let outH: Int
+        if direction == .down {
+            outData = pixels
+            outW = width
+            outH = height
+        } else {
+            outW = direction.horizontal ? height : width
+            outH = direction.horizontal ? width : height
+            var rotated = Data(count: outW * outH * 4)
+            let rotConst = direction.vImageInverseRotation
+            let status = pixels.withUnsafeBytes { srcBytes in
+                rotated.withUnsafeMutableBytes { dstBytes in
+                    var src = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(mutating: srcBytes.baseAddress),
+                        height: UInt(height),
+                        width: UInt(width),
+                        rowBytes: width * 4
+                    )
+                    var dst = vImage_Buffer(
+                        data: dstBytes.baseAddress,
+                        height: UInt(outH),
+                        width: UInt(outW),
+                        rowBytes: outW * 4
+                    )
+                    var bg: [UInt8] = [0, 0, 0, 0]
+                    return vImageRotate90_ARGB8888(&src, &dst, rotConst, &bg, vImage_Flags(kvImageNoFlags))
+                }
+            }
+            guard status == kvImageNoError else { return nil }
+            outData = rotated
+        }
+        guard let provider = CGDataProvider(data: outData as CFData) else { return nil }
+        return CGImage(
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: outW * 4,
+            space: scrollColorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
     }
 
     func preview() -> CGImage? {
@@ -113,12 +178,40 @@ struct ScrollStitcher {
         let ratio = min(1, 360 / Double(width), 960 / Double(height))
         let w = max(1, Int(Double(width) * ratio)), h = max(1, Int(Double(height) * ratio))
         guard let ctx = scrollBitmap(w, h), let output = ctx.data else { return nil }
-        // Scale directly from storage without copying the entire long image on each tick.
-        let status = pixels.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-            var source = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: bytes.baseAddress),
-                                       height: UInt(height), width: UInt(width), rowBytes: width * 4)
-            var target = vImage_Buffer(data: output, height: UInt(h), width: UInt(w), rowBytes: w * 4)
-            return vImageScale_ARGB8888(&source, &target, nil, vImage_Flags(kvImageNoFlags))
+
+        // For tall captures, stride-sample up to 2*h rows so preview stays O(1) instead of
+        // scanning up to 256 MB of full-resolution pixels on every scroll tick.
+        let status: vImage_Error
+        if height > h * 2 {
+            let sampleRows = h * 2
+            let rowBytes = width * 4
+            var sampled = Data(count: sampleRows * rowBytes)
+            status = pixels.withUnsafeBytes { srcBytes in
+                sampled.withUnsafeMutableBytes { dstBytes in
+                    guard let srcBase = srcBytes.baseAddress,
+                          let dstBase = dstBytes.baseAddress else { return kvImageNullPointerArgument }
+                    for y in 0..<sampleRows {
+                        let srcRow = (y * height) / sampleRows
+                        dstBase.advanced(by: y * rowBytes)
+                            .copyMemory(from: srcBase.advanced(by: srcRow * rowBytes), byteCount: rowBytes)
+                    }
+                    var source = vImage_Buffer(
+                        data: dstBase,
+                        height: UInt(sampleRows),
+                        width: UInt(width),
+                        rowBytes: rowBytes
+                    )
+                    var target = vImage_Buffer(data: output, height: UInt(h), width: UInt(w), rowBytes: w * 4)
+                    return vImageScale_ARGB8888(&source, &target, nil, vImage_Flags(kvImageNoFlags))
+                }
+            }
+        } else {
+            status = pixels.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                var source = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: bytes.baseAddress),
+                                           height: UInt(height), width: UInt(width), rowBytes: width * 4)
+                var target = vImage_Buffer(data: output, height: UInt(h), width: UInt(w), rowBytes: w * 4)
+                return vImageScale_ARGB8888(&source, &target, nil, vImage_Flags(kvImageNoFlags))
+            }
         }
         guard status == kvImageNoError, let image = ctx.makeImage() else { return nil }
         return direction.rotate(image, inverse: true)
@@ -141,10 +234,19 @@ private struct ScrollRows {
     private let samples: [UInt8]
     private static let columns = 64
 
-    init?(_ image: CGImage) {
+    init?(_ image: CGImage, scratch: inout CGContext?) {
         height = image.height
-        guard let ctx = scrollBitmap(Self.columns, height), let data = ctx.data else { return nil }
-        ctx.interpolationQuality = .low
+        let ctx: CGContext
+        if let existing = scratch, existing.width == Self.columns, existing.height == height {
+            ctx = existing
+        } else {
+            guard let created = scrollBitmap(Self.columns, height) else { return nil }
+            created.interpolationQuality = .low
+            created.setBlendMode(.copy)
+            scratch = created
+            ctx = created
+        }
+        guard let data = ctx.data else { return nil }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: Self.columns, height: height))
         samples = Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self),
                                             count: Self.columns * height * 4))

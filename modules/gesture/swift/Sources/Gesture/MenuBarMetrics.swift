@@ -137,6 +137,24 @@ final class MenuBarMetrics {
         return result
     }
 
+    private struct TextStyle: @unchecked Sendable {
+        let font: NSFont
+        let attrs: [NSAttributedString.Key: Any]
+        let lineHeightOffset: CGFloat
+
+        init(size: CGFloat) {
+            let font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold)
+            self.font = font
+            self.attrs = [.font: font, .foregroundColor: NSColor.black]
+            self.lineHeightOffset = font.descender.magnitude + font.capHeight / 2
+        }
+    }
+
+    private static let largeStyle = TextStyle(size: 12)
+    private static let splitTopStyle = TextStyle(size: 8)
+    private static let splitBottomStyle = TextStyle(size: 10)
+    private static let compactStyle = TextStyle(size: 8.5)
+
     static func render(_ columns: [Column]) -> Data? {
         var x: CGFloat = 0
         let width = columns.reduce(CGFloat.zero) { $0 + $1.width }
@@ -148,20 +166,26 @@ final class MenuBarMetrics {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSGraphicsContext.current = context
+
+        func drawLine(_ line: String, style: TextStyle, center: CGFloat, x: CGFloat, width: CGFloat) {
+            let left = x + (width - line.size(withAttributes: style.attrs).width) / 2
+            let y = center - style.lineHeightOffset
+            line.draw(at: NSPoint(x: (left * 2).rounded() / 2, y: (y * 2).rounded() / 2), withAttributes: style.attrs)
+        }
+
         for column in columns {
             if let data = column.image {
                 NSImage(data: data)?.draw(in: NSRect(x: x + 1, y: 0, width: column.width - 2, height: 18))
             }
             let single = column.bottom.isEmpty
             let split = column.width == 31
-            for (i, line) in [column.top, column.bottom].enumerated() where !line.isEmpty {
-                let size: CGFloat = column.large ? 12 : (split ? (i == 0 ? 8 : 10) : 8.5)
-                let font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold)
-                let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
-                let center: CGFloat = single ? 9 : (i == 0 ? 13.5 : 4.5)
-                let left = x + (column.width - line.size(withAttributes: attrs).width) / 2
-                let y = center - font.descender.magnitude - font.capHeight / 2
-                line.draw(at: NSPoint(x: (left * 2).rounded()/2, y: (y * 2).rounded()/2), withAttributes: attrs)
+            if !column.top.isEmpty {
+                let style = column.large ? largeStyle : (split ? splitTopStyle : compactStyle)
+                drawLine(column.top, style: style, center: single ? 9 : 13.5, x: x, width: column.width)
+            }
+            if !column.bottom.isEmpty {
+                let style = column.large ? largeStyle : (split ? splitBottomStyle : compactStyle)
+                drawLine(column.bottom, style: style, center: 4.5, x: x, width: column.width)
             }
             x += column.width
         }

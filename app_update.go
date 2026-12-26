@@ -159,6 +159,8 @@ func handleCLIArgs(args []string) {
 				log.Fatal(err)
 			}
 			os.Exit(0)
+		case "--ocr-worker":
+			os.Exit(runOCRWorker())
 		}
 	}
 }

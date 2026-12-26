@@ -61,7 +61,27 @@ final class ControlCenterController: NSObject {
     )
 
     var onAction: ((String, String) -> Void)?
+    var onVisibilityChange: (@Sendable (Bool) -> Void)?
     var isVisible: Bool { panel?.isVisible == true }
+    private nonisolated let visibleLock = NSLock()
+    private nonisolated(unsafe) var isVisibleState = false
+
+    nonisolated var isVisibleThreadSafe: Bool {
+        visibleLock.lock()
+        let visible = isVisibleState
+        visibleLock.unlock()
+        return visible
+    }
+
+    private func setVisibleState(_ visible: Bool) {
+        visibleLock.lock()
+        let changed = isVisibleState != visible
+        isVisibleState = visible
+        visibleLock.unlock()
+        if changed {
+            onVisibilityChange?(visible)
+        }
+    }
 
     // UI references for live updates
     private var rootStack: NSStackView?
@@ -163,6 +183,7 @@ final class ControlCenterController: NSObject {
     func hide() {
         monitoring.stop()
         removeMonitors()
+        setVisibleState(false)
         if let p = panel, p.isVisible {
             lastClosedAt = CFAbsoluteTimeGetCurrent()
             p.orderOut(nil)
@@ -197,6 +218,7 @@ final class ControlCenterController: NSObject {
         panel.setFrameOrigin(NSPoint(x: originX, y: originY))
         panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)
+        setVisibleState(true)
         if let monitor { monitoring.start(view: monitor, readSensors: readSensors) }
         NSApp.activate(ignoringOtherApps: false)
 

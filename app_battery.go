@@ -4,9 +4,19 @@ import (
 	"fmt"
 	"log"
 	"os/exec"
+	"sync"
 	"time"
 
 	"tack/internal/battery"
+)
+
+var (
+	powerUICacheMu  sync.Mutex
+	powerUICacheSet bool
+	powerUICacheVal bool
+
+	batteryApplyMu     sync.Mutex
+	batteryLastApplyAt time.Time
 )
 
 func (a *app) notifySettingsBatterySync() {
@@ -60,9 +70,9 @@ func (a *app) batteryLoop() {
 	a.batteryTick()
 	for {
 		st := a.state()
-		interval := 15 * time.Second
+		interval := 30 * time.Second
 		if st.batteryTopUp || st.batteryCal.IsActive() || st.batteryInfo.IsCharging {
-			interval = 5 * time.Second
+			interval = 10 * time.Second
 		}
 		timer := time.NewTimer(interval)
 		select {
@@ -94,7 +104,17 @@ func (a *app) batteryTick() {
 	helperOK := (pingErr == nil && daemonSt.OK && !outdated)
 	sailingOK := helperOK && daemonSt.SailingSupported()
 	magSafeOK := helperOK && daemonSt.MagSafeLEDSupported
-	powerUIOK := svc != nil && svc.PowerUISupported()
+
+	var powerUIOK bool
+	if svc != nil {
+		powerUICacheMu.Lock()
+		if !powerUICacheSet {
+			powerUICacheVal = svc.PowerUISupported()
+			powerUICacheSet = true
+		}
+		powerUIOK = powerUICacheVal
+		powerUICacheMu.Unlock()
+	}
 	backend := ""
 	if powerUIOK {
 		backend = "PowerUI"
@@ -158,9 +178,10 @@ func (a *app) batteryTick() {
 			a.batteryOptimisticState = ""
 		}
 	}
+	prevDaemonStatus := a.batteryDaemonStatus
 	a.mu.Unlock()
 
-	if svc != nil {
+	if svc != nil && (!helperOK || prevDaemonStatus == "" || lastApplied == "") {
 		ds := svc.BatteryDaemonStatus()
 		a.mu.Lock()
 		a.batteryDaemonStatus = ds
@@ -193,8 +214,15 @@ func (a *app) batteryTick() {
 			return
 		}
 		sig := fmt.Sprintf("%s:%d:%d:%v", act.Mode, act.Limit, act.Delta, act.Inhibit)
-		if sig != lastApplied || act.Mode != battery.ModeNormal {
+		batteryApplyMu.Lock()
+		lastApplyAt := batteryLastApplyAt
+		batteryApplyMu.Unlock()
+		if sig != lastApplied || time.Since(lastApplyAt) >= 5*time.Minute {
 			if err := battery.ApplyViaDaemon(act.Mode, act.Limit, act.Delta, act.Inhibit); err == nil {
+				now := time.Now()
+				batteryApplyMu.Lock()
+				batteryLastApplyAt = now
+				batteryApplyMu.Unlock()
 				a.mu.Lock()
 				a.batteryLastApplied = sig
 				a.mu.Unlock()

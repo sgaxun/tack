@@ -198,9 +198,12 @@ type app struct {
 	settingsSync         func(gesture.Config)
 	settingsUpdateSync   func(updateState)
 	settingsInputSync     func(inputCfg tis.Config, lockedID, currentID string, sources []tis.Source)
-	settingsDisplaySync   func()
-	settingsBluetoothSync func()
-	settingsBatterySync   func()
+	settingsDisplaySync     func()
+	settingsBluetoothSync   func()
+	settingsBatterySync     func()
+	settingsTextHistorySync   func()
+	settingsTextHistorySubTab *ui.Signal[int]
+	pendingTextHistorySubTab  int
 
 	batteryInfo            battery.LiveInfo
 	batteryTopUp           bool

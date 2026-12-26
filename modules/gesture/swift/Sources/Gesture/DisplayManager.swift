@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
 import IOKit
 
 // MARK: - Private Framework Function Types
@@ -212,6 +213,11 @@ final class DisplayManager: @unchecked Sendable {
             }
             result.append(info)
         }
+        lock.lock()
+        if !wallpaperCache.isEmpty {
+            wallpaperCache = wallpaperCache.filter { seenIDs.contains($0.key) }
+        }
+        lock.unlock()
 
         // Include soft-disabled displays that disappeared from CGGetOnlineDisplayList
         lock.lock()
@@ -588,18 +594,42 @@ final class DisplayManager: @unchecked Sendable {
         guard let screen = NSScreen.screens.first(where: {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
         }),
-        let url = NSWorkspace.shared.desktopImageURL(for: screen),
-        let img = NSImage(contentsOf: url) else {
+        let url = NSWorkspace.shared.desktopImageURL(for: screen) else {
             return Data()
         }
 
-        let targetW = 320
-        let targetH = 200
-        let ptSize = NSSize(width: targetW, height: targetH)
+        let png = Self.renderSubsampledWallpaperPNG(from: url)
+        if !png.isEmpty {
+            lock.lock()
+            wallpaperCache[displayID] = png
+            lock.unlock()
+        }
+        return png
+    }
+
+    internal static func renderSubsampledWallpaperPNG(from url: URL, targetWidth: Int = 320, targetHeight: Int = 200) -> Data {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 640,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceShouldCache: false,
+        ]
+        let img: NSImage?
+        if let src = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
+           let cgThumb = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOptions as CFDictionary) {
+            img = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+        } else {
+            img = NSImage(contentsOf: url)
+        }
+        guard let img else { return Data() }
+
+        let ptSize = NSSize(width: targetWidth, height: targetHeight)
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
-            pixelsWide: targetW,
-            pixelsHigh: targetH,
+            pixelsWide: targetWidth,
+            pixelsHigh: targetHeight,
             bitsPerSample: 8,
             samplesPerPixel: 4,
             hasAlpha: true,
@@ -629,13 +659,7 @@ final class DisplayManager: @unchecked Sendable {
         }
         NSGraphicsContext.restoreGraphicsState()
 
-        let png = rep.representation(using: .png, properties: [:]) ?? Data()
-        if !png.isEmpty {
-            lock.lock()
-            wallpaperCache[displayID] = png
-            lock.unlock()
-        }
-        return png
+        return rep.representation(using: .png, properties: [:]) ?? Data()
     }
 
     func currentBrightnessKeyMode() -> String {

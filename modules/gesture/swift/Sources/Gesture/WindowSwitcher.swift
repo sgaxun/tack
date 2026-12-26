@@ -168,6 +168,7 @@ final class WindowSwitcherController: @unchecked Sendable {
     @MainActor private var hoveredBundleID: String?
     @MainActor private var subPanelHideWork: DispatchWorkItem?
     @MainActor private var subPanelGen: UInt64 = 0
+    @MainActor private var subPanelThumbnailTask: Task<Void, Never>?
 
     @MainActor private var pinnedCardViews: [SwitcherCardView] = []
     @MainActor private var runningCardViews: [SwitcherCardView] = []
@@ -512,6 +513,8 @@ final class WindowSwitcherController: @unchecked Sendable {
         holdPinnedByMouse = false
         subPanelHideWork?.cancel()
         subPanelHideWork = nil
+        subPanelThumbnailTask?.cancel()
+        subPanelThumbnailTask = nil
         subPanelGen &+= 1
         frameLock.lock()
         visibleFrameCocoa = nil
@@ -520,6 +523,7 @@ final class WindowSwitcherController: @unchecked Sendable {
         visibleSubFrameCocoa = nil
         frameLock.unlock()
         removeMonitors()
+        Self.clearImages(in: subPanel?.contentView)
         subPanel?.orderOut(nil)
         subPanel?.contentView?.subviews.forEach { $0.removeFromSuperview() }
         subPanel?.contentView = nil
@@ -1471,12 +1475,15 @@ final class WindowSwitcherController: @unchecked Sendable {
         dockAnchor = nil
         subPanelHideWork?.cancel()
         subPanelHideWork = nil
+        subPanelThumbnailTask?.cancel()
+        subPanelThumbnailTask = nil
         let wasVisible = (hoveredBundleID != nil)
         hoveredBundleID = nil
         subPanelGen &+= 1
         frameLock.lock()
         visibleSubFrameCocoa = nil
         frameLock.unlock()
+        Self.clearImages(in: subPanel?.contentView)
         subPanel?.orderOut(nil)
         subPanel?.contentView?.subviews.forEach { $0.removeFromSuperview() }
         subPanel?.contentView = nil
@@ -1658,15 +1665,29 @@ final class WindowSwitcherController: @unchecked Sendable {
     }
 
     @MainActor
+    private static func clearImages(in view: NSView?) {
+        guard let view else { return }
+        if let imageView = view as? NSImageView {
+            imageView.image = nil
+        }
+        for sub in view.subviews {
+            clearImages(in: sub)
+        }
+    }
+
+    @MainActor
     private func loadThumbnails(for items: [(CGWindowID, NSImageView)], expectedGen: UInt64) {
+        subPanelThumbnailTask?.cancel()
         let wantedIDs = Set(items.map { $0.0 })
-        Task {
+        subPanelThumbnailTask = Task { [weak self] in
             guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else {
                 return
             }
             let scWindows = content.windows.filter { wantedIDs.contains($0.windowID) }
             for scWin in scWindows {
-                guard self.subPanelGen == expectedGen else { return }
+                guard !Task.isCancelled, let self else { return }
+                let stillValid = await MainActor.run { self.subPanelGen == expectedGen }
+                guard stillValid else { return }
                 let wid = scWin.windowID
                 let filter = SCContentFilter(desktopIndependentWindow: scWin)
                 let cfg = SCStreamConfiguration()
@@ -1676,6 +1697,7 @@ final class WindowSwitcherController: @unchecked Sendable {
                 guard let cgImg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else {
                     continue
                 }
+                guard !Task.isCancelled else { return }
                 let nsImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
                 await MainActor.run { [weak self] in
                     guard let self, self.subPanelGen == expectedGen else { return }

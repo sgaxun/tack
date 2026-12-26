@@ -600,3 +600,17 @@ func TestMatchPointsSingleLegAngularFallback(t *testing.T) {
 		t.Fatalf("withDiag skewedRight MatchPoints = (%+v, %v, %v), want minimize [DR]", r, pat, ok)
 	}
 }
+
+func BenchmarkMatchPoints(b *testing.B) {
+	rules := DefaultRules()
+	pts := append(
+		strokeLine(Point{0, 0}, 0, 120, 24),
+		strokeLine(Point{0, 120}, 120, 0, 24)[1:]...,
+	)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, ok := MatchPoints(rules, pts); !ok {
+			b.Fatal("expected MatchPoints to match")
+		}
+	}
+}

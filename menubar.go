@@ -217,14 +217,15 @@ func (a *app) togglePanel(page string) {
 	if svc == nil {
 		return
 	}
-	if !svc.IsControlCenterVisible() {
-		a.syncControlCenterForce()
-	}
+	wasVisible := svc.IsControlCenterVisible()
 	var b mygo.Rectangle
 	if a.tray != nil {
 		b = a.tray.Bounds()
 	}
 	_ = svc.ToggleControlCenter(float64(b.X), float64(b.Y), float64(b.Width), float64(b.Height), page)
+	if !wasVisible {
+		go a.syncControlCenterForce()
+	}
 }
 
 func (a *app) setMenuBar(m menuBarConfig) {

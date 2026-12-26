@@ -3,6 +3,7 @@ package main
 import (
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"tack/internal/battery"
@@ -110,7 +111,47 @@ func (a *app) syncControlCenter() {
 	a.syncControlCenterForce()
 }
 
+type ccSyncEntry struct {
+	inFlight bool
+	pending  bool
+}
+
+var (
+	ccSyncMu    sync.Mutex
+	ccSyncState = map[*app]*ccSyncEntry{}
+)
+
 func (a *app) syncControlCenterForce() {
+	ccSyncMu.Lock()
+	entry := ccSyncState[a]
+	if entry == nil {
+		entry = &ccSyncEntry{}
+		ccSyncState[a] = entry
+	}
+	if entry.inFlight {
+		entry.pending = true
+		ccSyncMu.Unlock()
+		return
+	}
+	entry.inFlight = true
+	ccSyncMu.Unlock()
+
+	for {
+		a.runSyncControlCenterOnce()
+
+		ccSyncMu.Lock()
+		if entry.pending {
+			entry.pending = false
+			ccSyncMu.Unlock()
+			continue
+		}
+		entry.inFlight = false
+		ccSyncMu.Unlock()
+		return
+	}
+}
+
+func (a *app) runSyncControlCenterOnce() {
 	st := a.state()
 	a.mu.Lock()
 	svc := a.gestureSvc

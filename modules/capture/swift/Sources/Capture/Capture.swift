@@ -11,6 +11,7 @@ final class CaptureService: Service {
     private let shelf = ShelfManager()
     private let pins = PinManager()
     private lazy var results = QRResults()
+    private lazy var textPanel = TextPanel()
     private var options: Options?
     private var scanning: Task<Void, Never>?
     private var stopped = false
@@ -65,9 +66,14 @@ final class CaptureService: Service {
             }
             scanning?.cancel()
             let hotkey = action.hasSuffix("Hotkey")
-            let shelfIDs = hotkey && !results.isVisible ? shelf.captureWindowIDs : []
-            let needsDismissal = !hotkey || (shelf.shown && shelfIDs.isEmpty) || results.isVisible
-            results.hide()
+            let isPlainCapture = action == "capture" || action == "captureHotkey"
+            let shouldHideResults = !isPlainCapture && !results.isPinned
+            let shouldHideTextPanel = !isPlainCapture && !textPanel.isPinned
+            let dismissedResult = (shouldHideResults && results.isVisible) || (shouldHideTextPanel && textPanel.isVisible)
+            let shelfIDs = hotkey && !dismissedResult ? shelf.captureWindowIDs : []
+            let needsDismissal = !hotkey || (shelf.shown && shelfIDs.isEmpty) || dismissedResult
+            if shouldHideResults { results.hide() }
+            if shouldHideTextPanel { textPanel.hide() }
             shelf.suspend(true, untilCovered: !shelfIDs.isEmpty)
             active = true
             let mode: SelectionSession.CaptureMode = action.hasPrefix("qr") ? .qr : (action.hasPrefix("ocr") ? .ocr : .normal)
@@ -120,7 +126,7 @@ final class CaptureService: Service {
             if action == "error" { report("无法获取截图，请检查屏幕录制权限和显示器连接") }
             return
         }
-        if action == "qr" || action == "ocr" { active = false; perform(action, output); return }
+        if action == "qr" || action == "ocr" { active = false; perform(action, output, anchorRect: rect.isEmpty ? nil : rect); return }
         let resolved: String
         if action == "finish" {
             switch o.doubleLeftAction {
@@ -152,7 +158,7 @@ final class CaptureService: Service {
         }
     }
 
-    private func perform(_ action: String, _ image: CGImage, _ document: AnnotationDocument? = nil) {
+    private func perform(_ action: String, _ image: CGImage, _ document: AnnotationDocument? = nil, anchorRect: CGRect? = nil) {
         guard let o = options, !stopped, !active else { return }
         switch action {
         case "copy":
@@ -195,18 +201,23 @@ final class CaptureService: Service {
             }
         case "ocr":
             scanning?.cancel()
+            textPanel.showLoading(image: image, anchorRect: anchorRect) { [weak self] src in
+                self?.perform("ocr", src, anchorRect: anchorRect)
+            }
             scanning = Task { [weak self] in
                 do {
-                    let values = try await Task.detached { try OCR.recognize(image) }.value
+                    let result = try await Task.detached { try OCR.recognizeStructured(image) }.value
                     guard let self, !Task.isCancelled else { return }
-                    if values.isEmpty { self.report("未识别到文字") }
-                    else {
-                        self.results.show(values, mode: .ocr, image: image) { [weak self] source in
-                            self?.perform("ocr", source)
-                        }
+                    if result.isEmpty {
+                        self.textPanel.showMessage("未识别到文字")
+                    } else {
+                        _ = TextHistoryStore.shared.recordOCR(sourceText: result.paragraphText, rawText: result.rawText)
+                        self.textPanel.updateResult(result)
                     }
                 } catch {
-                    if !Task.isCancelled { self?.report("文字识别失败", detail: error.localizedDescription) }
+                    if !Task.isCancelled {
+                        self?.textPanel.showMessage("文字识别失败：\(error.localizedDescription)", isError: true)
+                    }
                 }
             }
         default: break
@@ -227,6 +238,7 @@ final class CaptureService: Service {
         stopped = true
         scanning?.cancel()
         results.hide()
+        textPanel.hide()
         selection.close()
         scroll.cancel()
         shelf.shutdown()

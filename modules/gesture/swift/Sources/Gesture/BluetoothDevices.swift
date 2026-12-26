@@ -357,6 +357,8 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
     private var powerSourceRunLoopSource: CFRunLoopSource?
     private var lastPowerNotifyAt: CFAbsoluteTime = 0
 
+    private static let cacheTTL: CFAbsoluteTime = 5.0
+
     private let cbQueue = DispatchQueue(label: "dev.sgaxun.tack.bt.cb", qos: .utility)
     private let actionQueue = DispatchQueue(label: "dev.sgaxun.tack.bt.action", qos: .userInitiated)
     private let pollQueue = DispatchQueue(label: "dev.sgaxun.tack.bt.poll", qos: .utility)
@@ -366,11 +368,39 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
     private var gattBatteryByUUID: [String: Int] = [:]
     private var pollTimer: DispatchSourceTimer?
 
+    private var cachedDevices: [BluetoothDeviceBattery] = []
+    private var hasCachedDevices = false
+    private var lastRefreshAt: CFAbsoluteTime = 0
+    private var refreshInFlight = false
+    private var pendingForceRefresh = false
+
+    private let deviceFetcherOverride: (() -> [BluetoothDeviceBattery])?
+    private let cacheTTL: CFAbsoluteTime
+    private let nowProvider: () -> CFAbsoluteTime
+
     @MainActor
     private lazy var hud = BluetoothHUDController()
 
-    override init() {
+    override convenience init() {
+        self.init(
+            startMonitoring: true,
+            cacheTTL: Self.cacheTTL,
+            nowProvider: { CFAbsoluteTimeGetCurrent() },
+            deviceFetcher: nil
+        )
+    }
+
+    init(
+        startMonitoring: Bool,
+        cacheTTL: CFAbsoluteTime = 5.0,
+        nowProvider: @escaping () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() },
+        deviceFetcher: (() -> [BluetoothDeviceBattery])? = nil
+    ) {
+        self.cacheTTL = cacheTTL
+        self.nowProvider = nowProvider
+        self.deviceFetcherOverride = deviceFetcher
         super.init()
+        guard startMonitoring else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.connectNotification = IOBluetoothDevice.register(
@@ -401,6 +431,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
             )
         }
         startPollTimer()
+        refreshDevicesAsync(force: true)
     }
 
     deinit {
@@ -420,7 +451,77 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
         lock.unlock()
     }
 
+    static func devicesDiffer(_ lhs: [BluetoothDeviceBattery], _ rhs: [BluetoothDeviceBattery]) -> Bool {
+        lhs != rhs
+    }
+
     func getDevices() -> [BluetoothDeviceBattery] {
+        let now = nowProvider()
+        lock.lock()
+        let snapshot = cachedDevices
+        let needsRefresh = !hasCachedDevices || (now - lastRefreshAt) >= cacheTTL
+        lock.unlock()
+        if needsRefresh {
+            refreshDevicesAsync()
+        }
+        return snapshot
+    }
+
+    func refreshDevicesAsync(force: Bool = false) {
+        let now = nowProvider()
+        lock.lock()
+        if refreshInFlight {
+            if force {
+                pendingForceRefresh = true
+            }
+            lock.unlock()
+            return
+        }
+        if !force && hasCachedDevices && (now - lastRefreshAt) < cacheTTL {
+            lock.unlock()
+            return
+        }
+        refreshInFlight = true
+        lock.unlock()
+
+        pollQueue.async { [weak self] in
+            self?.runRefreshLoopOnPollQueue()
+        }
+    }
+
+    private func runRefreshLoopOnPollQueue() {
+        while true {
+            _ = performRefreshOnPollQueue()
+            lock.lock()
+            if pendingForceRefresh {
+                pendingForceRefresh = false
+                lock.unlock()
+                continue
+            }
+            refreshInFlight = false
+            lock.unlock()
+            return
+        }
+    }
+
+    @discardableResult
+    private func performRefreshOnPollQueue() -> [BluetoothDeviceBattery] {
+        let fresh = deviceFetcherOverride?() ?? fetchDevicesUncached()
+        let now = nowProvider()
+
+        lock.lock()
+        let changed = Self.devicesDiffer(cachedDevices, fresh)
+        cachedDevices = fresh
+        hasCachedDevices = true
+        lastRefreshAt = now
+        let notify = changed ? onDevicesChanged : nil
+        lock.unlock()
+
+        notify?()
+        return fresh
+    }
+
+    private func fetchDevicesUncached() -> [BluetoothDeviceBattery] {
         var list: [BluetoothDeviceBattery] = []
 
         let audioInfo = Self.coreAudioOutputDevices()
@@ -556,7 +657,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
                 _ = dev.openConnection()
             }
             self.refreshGATTBatteries()
-            self.onDevicesChanged?()
+            self.refreshDevicesAsync(force: true)
         }
     }
 
@@ -568,7 +669,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
                let dev = paired.first(where: { Self.normalizeAddress($0.addressString ?? "") == target }) {
                 _ = dev.closeConnection()
             }
-            self.onDevicesChanged?()
+            self.refreshDevicesAsync(force: true)
         }
     }
 
@@ -591,7 +692,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
             mElement: kAudioObjectPropertyElementMain
         )
         AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, size, &deviceID)
-        onDevicesChanged?()
+        refreshDevicesAsync(force: true)
     }
 
     func previewHUD() {
@@ -618,7 +719,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
         registerDisconnectNotification(for: device)
 
         refreshGATTBatteries()
-        onDevicesChanged?()
+        refreshDevicesAsync(force: true)
 
         let now = CFAbsoluteTimeGetCurrent()
         guard now - bootTime > 3.0 else { return }
@@ -650,13 +751,13 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
                     isWarning: false
                 )
             }
-            self.onDevicesChanged?()
+            self.refreshDevicesAsync(force: true)
         }
     }
 
     @objc private func onBTDeviceDisconnected(_ note: IOBluetoothUserNotification?, device: IOBluetoothDevice?) {
         guard let device else {
-            onDevicesChanged?()
+            refreshDevicesAsync(force: true)
             return
         }
         let id = Self.normalizeAddress(device.addressString ?? "")
@@ -667,7 +768,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
         notifiedLowBatteryIDs.remove(id)
         disconnectNotifications.removeValue(forKey: id)?.unregister()
         lock.unlock()
-        onDevicesChanged?()
+        refreshDevicesAsync(force: true)
 
         guard !Self.isContinuityHostDevice(name: displayName, device: device) else { return }
         let now = CFAbsoluteTimeGetCurrent()
@@ -732,7 +833,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
         lock.unlock()
         guard enabled else { return }
 
-        let list = getDevices()
+        let list = performRefreshOnPollQueue()
         for dev in list {
             if hidden.contains(dev.id) || !dev.connected || dev.isCharging || dev.batteryPercent < 0 {
                 continue
@@ -835,9 +936,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
         }
         lock.unlock()
         guard shouldNotify else { return }
-        pollQueue.async { [weak self] in
-            self?.onDevicesChanged?()
-        }
+        refreshDevicesAsync(force: true)
     }
 
     private func recordGATTBattery(for peripheral: CBPeripheral, data: Data?) {
@@ -851,7 +950,7 @@ final class BluetoothDevicesController: NSObject, CBCentralManagerDelegate, CBPe
         }
         gattBatteryByUUID[pUUID] = pct
         lock.unlock()
-        onDevicesChanged?()
+        refreshDevicesAsync(force: true)
     }
 
     static func normalizeDeviceName(_ raw: String) -> String {

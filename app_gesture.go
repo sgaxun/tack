@@ -4,6 +4,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -680,6 +681,17 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 		a.runCapture("capture")
 	case "capture_action":
 		a.runCapture(ev.Extra)
+	case "open_text_history":
+		mygo.RunOnMain(func() { a.openTextHistoryTab(0) })
+	case "open_text_settings":
+		mygo.RunOnMain(func() { a.openTextHistoryTab(2) })
+	case "text_history_changed":
+		a.mu.Lock()
+		syncFn := a.settingsTextHistorySync
+		a.mu.Unlock()
+		if syncFn != nil {
+			syncFn()
+		}
 
 	case "cc_toggle_keyboard_lock", "keyboard_lock_hotkey":
 		go a.toggleKeyboardLock()
@@ -1072,16 +1084,20 @@ func (a *app) keymapLoop() {
 	if devs, err := keymap.ListKeyboards(); err == nil {
 		lastSig = keyboardListSignature(devs)
 	}
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
-	for range ticker.C {
+	var sigMu sync.Mutex
+	onHotplug := func() {
 		devs, err := keymap.ListKeyboards()
 		if err != nil {
-			continue
+			return
 		}
 		sig := keyboardListSignature(devs)
-		if sig != lastSig {
+		sigMu.Lock()
+		changed := sig != lastSig
+		if changed {
 			lastSig = sig
+		}
+		sigMu.Unlock()
+		if changed {
 			cur := a.state().cfg.Keymap
 			if cur.HasEnabledDevice() {
 				if err := keymap.ApplyAll(cur); err != nil && a.debug {
@@ -1089,6 +1105,14 @@ func (a *app) keymapLoop() {
 				}
 			}
 		}
+	}
+	if err := keymap.WatchKeyboards(nil, onHotplug); err == nil {
+		return
+	}
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		onHotplug()
 	}
 }
 

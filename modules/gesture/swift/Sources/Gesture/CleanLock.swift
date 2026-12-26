@@ -26,6 +26,7 @@ final class CleanLockController: @unchecked Sendable {
 
     private let lock = NSLock()
     private var mode: Mode = .none
+    private(set) var isKeyboardLockActiveFast: Bool = false
     private var exitKeyCode: CGKeyCode?
     private var exitFlags: CGEventFlags = []
     private var exitShortcutLabel: String = ""
@@ -161,6 +162,7 @@ final class CleanLockController: @unchecked Sendable {
 
         lock.lock()
         self.mode = targetMode
+        self.isKeyboardLockActiveFast = (targetMode == .keyboardLock)
         self.exitKeyCode = hotkeyKeyCode
         self.exitFlags = hotkeyFlags
         self.exitShortcutLabel = hotkeyLabel
@@ -223,6 +225,7 @@ final class CleanLockController: @unchecked Sendable {
         let source = runLoopSource
         let rl = tapRunLoop
         mode = .none
+        isKeyboardLockActiveFast = false
         exitKeyCode = nil
         exitFlags = []
         exitShortcutLabel = ""

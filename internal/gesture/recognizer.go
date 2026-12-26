@@ -90,18 +90,23 @@ func extractLegs(points []Point) []leg {
 		return nil
 	}
 
+	const (
+		minSampleStepSq = minSampleStepPt * minSampleStepPt
+		minEndStepSq    = 1.0
+	)
 	filtered := make([]Point, 0, len(points))
 	filtered = append(filtered, points[0])
 	last := points[0]
 	for _, p := range points[1:] {
-		if math.Hypot(p.X-last.X, p.Y-last.Y) >= minSampleStepPt {
+		dx, dy := p.X-last.X, p.Y-last.Y
+		if dx*dx+dy*dy >= minSampleStepSq {
 			filtered = append(filtered, p)
 			last = p
 		}
 	}
 	// Always preserve the final endpoint so short trailing strokes aren't clipped.
 	end := points[len(points)-1]
-	if math.Hypot(end.X-last.X, end.Y-last.Y) > 1.0 {
+	if dx, dy := end.X-last.X, end.Y-last.Y; dx*dx+dy*dy > minEndStepSq {
 		filtered = append(filtered, end)
 	}
 	if len(filtered) < 2 {
@@ -110,7 +115,9 @@ func extractLegs(points []Point) []leg {
 
 	var totalLen float64
 	for i := 1; i < len(filtered); i++ {
-		totalLen += math.Hypot(filtered[i].X-filtered[i-1].X, filtered[i].Y-filtered[i-1].Y)
+		dx := filtered[i].X - filtered[i-1].X
+		dy := filtered[i].Y - filtered[i-1].Y
+		totalLen += math.Sqrt(dx*dx + dy*dy)
 	}
 	if totalLen < minTotalLenPt {
 		return nil
@@ -126,8 +133,7 @@ func extractLegs(points []Point) []leg {
 	for i := 1; i < len(verts); i++ {
 		dx := verts[i].X - verts[i-1].X
 		dy := verts[i].Y - verts[i-1].Y
-		d := math.Hypot(dx, dy)
-		if d == 0 {
+		if dx == 0 && dy == 0 {
 			continue
 		}
 		legs = append(legs, makeLeg(dx, dy))
@@ -159,7 +165,7 @@ func makeLeg(dx, dy float64) leg {
 		dx:     dx,
 		dy:     dy,
 		angle:  deg,
-		length: math.Hypot(dx, dy),
+		length: math.Sqrt(dx*dx + dy*dy),
 	}
 }
 
@@ -172,39 +178,74 @@ func legsToDirs(legs []leg) []Dir {
 }
 
 func rdpSimplify(pts []Point, epsilon float64) []Point {
-	if len(pts) <= 2 {
+	n := len(pts)
+	if n <= 2 {
 		return pts
 	}
-	a, b := pts[0], pts[len(pts)-1]
-	maxDist := -1.0
-	idx := 0
-	for i := 1; i < len(pts)-1; i++ {
-		d := pointLineDistance(pts[i], a, b)
-		if d > maxDist {
-			maxDist = d
-			idx = i
+	var keepBuf [128]bool
+	var keep []bool
+	if n <= len(keepBuf) {
+		keep = keepBuf[:n]
+	} else {
+		keep = make([]bool, n)
+	}
+	keep[0] = true
+	keep[n-1] = true
+
+	epsSq := epsilon * epsilon
+	var stackBuf [32][2]int
+	stack := append(stackBuf[:0], [2]int{0, n - 1})
+
+	for len(stack) > 0 {
+		span := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		start, end := span[0], span[1]
+		if end-start <= 1 {
+			continue
+		}
+		a, b := pts[start], pts[end]
+		dx := b.X - a.X
+		dy := b.Y - a.Y
+		lenSq := dx*dx + dy*dy
+
+		maxScore := -1.0
+		idx := 0
+		if lenSq == 0 {
+			for i := start + 1; i < end; i++ {
+				px, py := pts[i].X-a.X, pts[i].Y-a.Y
+				dSq := px*px + py*py
+				if dSq > maxScore {
+					maxScore = dSq
+					idx = i
+				}
+			}
+			if maxScore > epsSq {
+				keep[idx] = true
+				stack = append(stack, [2]int{idx, end}, [2]int{start, idx})
+			}
+		} else {
+			for i := start + 1; i < end; i++ {
+				c := dx*(a.Y-pts[i].Y) - (a.X-pts[i].X)*dy
+				cSq := c * c
+				if cSq > maxScore {
+					maxScore = cSq
+					idx = i
+				}
+			}
+			if maxScore > epsSq*lenSq {
+				keep[idx] = true
+				stack = append(stack, [2]int{idx, end}, [2]int{start, idx})
+			}
 		}
 	}
-	if maxDist > epsilon {
-		left := rdpSimplify(pts[:idx+1], epsilon)
-		right := rdpSimplify(pts[idx:], epsilon)
-		out := make([]Point, 0, len(left)+len(right)-1)
-		out = append(out, left[:len(left)-1]...)
-		out = append(out, right...)
-		return out
-	}
-	return []Point{a, b}
-}
 
-func pointLineDistance(p, a, b Point) float64 {
-	dx := b.X - a.X
-	dy := b.Y - a.Y
-	lenSq := dx*dx + dy*dy
-	if lenSq == 0 {
-		return math.Hypot(p.X-a.X, p.Y-a.Y)
+	out := pts[:0]
+	for i := 0; i < n; i++ {
+		if keep[i] {
+			out = append(out, pts[i])
+		}
 	}
-	cross := math.Abs(dx*(a.Y-p.Y) - (a.X-p.X)*dy)
-	return cross / math.Sqrt(lenSq)
+	return out
 }
 
 func quantizeAngle(deg float64) Dir {

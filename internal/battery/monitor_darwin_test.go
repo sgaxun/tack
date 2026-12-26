@@ -50,3 +50,57 @@ func TestIsBatteryInstalled(t *testing.T) {
 		t.Fatal("expected missing BatteryInstalled to default to true")
 	}
 }
+
+func TestReadLiveInfoMatchesPlist(t *testing.T) {
+	direct, err := readLiveInfoIOKit()
+	if err != nil {
+		t.Fatalf("readLiveInfoIOKit: %v", err)
+	}
+	out, err := readBatteryPlistIOKit()
+	if err != nil {
+		t.Fatalf("readBatteryPlistIOKit: %v", err)
+	}
+	var plistInfo LiveInfo
+	if len(out) > 0 {
+		plistInfo, err = parseLiveInfoFromPlist(out)
+		if err != nil {
+			t.Fatalf("parseLiveInfoFromPlist: %v", err)
+		}
+	}
+	if direct.Present != plistInfo.Present ||
+		direct.CycleCount != plistInfo.CycleCount ||
+		direct.DesignCapacity != plistInfo.DesignCapacity ||
+		direct.MaxCapacity != plistInfo.MaxCapacity ||
+		direct.HealthPercent != plistInfo.HealthPercent ||
+		direct.AdapterWatts != plistInfo.AdapterWatts ||
+		direct.AdapterName != plistInfo.AdapterName ||
+		direct.ExternalConnected != plistInfo.ExternalConnected {
+		t.Fatalf("direct IOKit %+v != plist %+v", direct, plistInfo)
+	}
+}
+
+func BenchmarkReadLiveInfo(b *testing.B) {
+	if _, err := readLiveInfoIOKit(); err != nil {
+		b.Fatalf("readLiveInfoIOKit: %v", err)
+	}
+	b.Run("DirectIOKit", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if _, err := readLiveInfoIOKit(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("XMLPlist", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			out, err := readBatteryPlistIOKit()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if len(out) > 0 {
+				if _, err := parseLiveInfoFromPlist(out); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+}

@@ -26,6 +26,20 @@ func (a *app) openSettings() {
 	a.openSettingsTab(0, false)
 }
 
+func (a *app) openTextHistoryTab(subTab int) {
+	a.mu.Lock()
+	a.pendingTextHistorySubTab = subTab
+	existingWin := a.settingsWin
+	subTabSig := a.settingsTextHistorySubTab
+	a.mu.Unlock()
+	if existingWin != nil && subTabSig != nil {
+		existingWin.Update(func() {
+			subTabSig.Set(subTab)
+		})
+	}
+	a.openSettingsTab(12, false)
+}
+
 func (a *app) openSettingsForUpdate() {
 	a.openSettingsTab(8, true)
 }
@@ -37,7 +51,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	existingTabSig := a.settingsTabSig
 	a.mu.Unlock()
 	if existingWin != nil {
-		if triggerUpdateCheck || initialTab == 11 {
+		if triggerUpdateCheck || initialTab == 11 || initialTab == 12 {
 			existingWin.Update(func() {
 				if existingTabSig != nil {
 					existingTabSig.Set(initialTab)
@@ -148,6 +162,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		}
 	}()
 
+	textHistoryView := a.renderTextHistoryTab()
 	tabSig := ui.NewSignal(initialTab)
 	a.settingsTabSig = tabSig
 	gestureSubTabSig := ui.NewSignal(0)
@@ -1392,6 +1407,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 							{Index: 4, Label: "窗口切换", Symbol: "macwindow.on.rectangle", Color: "#14B8A6"},
 							{Index: 9, Label: "窗口布局", Symbol: "rectangle.split.2x2.fill", Color: "#6366F1"},
 							{Index: 10, Label: "截图与贴图", Symbol: "camera.viewfinder", Color: "#DB2777"},
+							{Index: 12, Label: "识别与翻译", Symbol: "text.viewfinder", Color: "#8B5CF6"},
 							{Index: 5, Label: "蓝牙", Symbol: "dot.radiowaves.left.and.right", Color: "#3B82F6"},
 							{Index: 6, Label: "显示器", Symbol: "display", Color: "#06B6D4"},
 							{Index: 7, Label: "电池", Symbol: "battery.75percent", Color: "#22C55E"},
@@ -6124,6 +6140,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 								).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
 							})
 						},
+						textHistoryView,
 					).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
 				})
 			})
@@ -6181,21 +6198,55 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 		a.settingsDisplaySync = nil
 		a.settingsBluetoothSync = nil
 		a.settingsBatterySync = nil
+		a.settingsTextHistorySync = nil
+		a.settingsTextHistorySubTab = nil
+		a.pendingTextHistorySubTab = 0
 		a.mu.Unlock()
 		mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	})
 
+	animWakeCh := make(chan struct{}, 1)
+	win.Update(func() {
+		ui.Watch(func() bool {
+			return tabSig.Get() == 2 && gestureSubTabSig.Get() == 0 && ruleTriggerIdxSig.Get() == 0 && len(rulePatternSig.Get()) > 0
+		}, func(active, _ bool) {
+			if active {
+				select {
+				case animWakeCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+	})
+
 	go func() {
 		for {
-			animating := false
+			var shouldPoll bool
+			var shouldRepaint bool
+			done := make(chan struct{})
 			win.Update(func() {
-				if tabSig.Peek() == 2 && gestureSubTabSig.Peek() == 0 && !padDrawing && ruleTriggerIdxSig.Peek() == 0 && len(rulePatternSig.Peek()) > 0 {
+				shouldPoll = tabSig.Peek() == 2 && gestureSubTabSig.Peek() == 0 && ruleTriggerIdxSig.Peek() == 0 && len(rulePatternSig.Peek()) > 0
+				if shouldPoll && !padDrawing {
 					padEl.Repaint()
-					animating = true
+					shouldRepaint = true
 				}
+				close(done)
 			})
+			select {
+			case <-stopAnim:
+				return
+			case <-done:
+			}
+			if !shouldPoll {
+				select {
+				case <-stopAnim:
+					return
+				case <-animWakeCh:
+				}
+				continue
+			}
 			delay := 120 * time.Millisecond
-			if animating {
+			if shouldRepaint {
 				delay = 16 * time.Millisecond
 			}
 			select {
@@ -6207,7 +6258,7 @@ func (a *app) openSettingsTab(initialTab int, triggerUpdateCheck bool) {
 	}()
 
 	go func() {
-		ticker := time.NewTicker(1 * time.Second)
+		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {

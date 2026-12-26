@@ -160,4 +160,43 @@ final class ScrollCaptureTests: XCTestCase {
         capture.cancel()
         XCTAssertEqual(replies, [1, 2, 3])
     }
+
+    func testThirtyFrameStitchingAndPreviewTiming() throws {
+        let frameCount = 30
+        let frameHeight = 200
+        let step = 80
+        let totalHeight = frameHeight + (frameCount - 1) * step
+
+        for direction in ScrollDirection.allCases {
+            var stitcher = ScrollStitcher(direction: direction)
+            let start = CFAbsoluteTimeGetCurrent()
+            for i in 0..<frameCount {
+                let raw = frame(i * step, height: frameHeight)
+                let input = try XCTUnwrap(direction.rotate(raw, inverse: true))
+                let res = stitcher.append(input)
+                if i == 0 {
+                    XCTAssertEqual(res, .first)
+                } else {
+                    XCTAssertEqual(res, .advanced(step))
+                }
+                let thumb = try XCTUnwrap(stitcher.preview())
+                if direction.horizontal {
+                    XCTAssertLessThanOrEqual(thumb.width, 960)
+                    XCTAssertLessThanOrEqual(thumb.height, 360)
+                } else {
+                    XCTAssertLessThanOrEqual(thumb.width, 360)
+                    XCTAssertLessThanOrEqual(thumb.height, 960)
+                }
+            }
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            XCTAssertEqual(stitcher.height, totalHeight)
+            XCTAssertLessThan(elapsedMs, 5000.0)
+
+            let finalImg = try XCTUnwrap(stitcher.image())
+            XCTAssertEqual(finalImg.width, direction.horizontal ? totalHeight : 96)
+            XCTAssertEqual(finalImg.height, direction.horizontal ? 96 : totalHeight)
+            let expected = try XCTUnwrap(direction.rotate(frame(0, height: totalHeight), inverse: true))
+            XCTAssertEqual(finalImg.dataProvider!.data! as Data, expected.dataProvider!.data! as Data)
+        }
+    }
 }

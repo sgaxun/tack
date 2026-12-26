@@ -163,4 +163,142 @@ final class BLEUnlockTests: XCTestCase {
             isScreenSaverRunning: { true }
         ))
     }
+
+    func testScanCacheIgnoresNonTargetsWhenNotScanningAndCapsAt64WhenScanning() {
+        var cache = BLEScanCache<Int>()
+        let targetID = UUID()
+        let targets: Set<UUID> = [targetID]
+
+        // 10,000 random non-target discoveries while not scanning -> 0 entries inserted.
+        for i in 0..<10_000 {
+            let randomID = UUID()
+            let inserted = cache.recordDiscovery(
+                id: randomID,
+                peripheral: i,
+                name: "Random-\(i)",
+                rssi: -70,
+                selectedDeviceID: targetID.uuidString,
+                scanning: false,
+                targetUUIDs: targets
+            )
+            XCTAssertFalse(inserted)
+        }
+        XCTAssertTrue(cache.peripherals.isEmpty)
+        XCTAssertTrue(cache.devices.isEmpty)
+
+        // Target discovery while not scanning is still recorded.
+        let targetInserted = cache.recordDiscovery(
+            id: targetID,
+            peripheral: 999_999,
+            name: "MyPhone",
+            rssi: -55,
+            selectedDeviceID: targetID.uuidString,
+            scanning: false,
+            targetUUIDs: targets
+        )
+        XCTAssertTrue(targetInserted)
+        XCTAssertEqual(cache.peripherals.count, 1)
+        XCTAssertEqual(cache.devices.count, 1)
+
+        // 10,000 random non-target discoveries while scanning -> bounded <= 64, target preserved.
+        for i in 0..<10_000 {
+            let randomID = UUID()
+            let inserted = cache.recordDiscovery(
+                id: randomID,
+                peripheral: i,
+                name: "Random-\(i)",
+                rssi: -90 + (i % 40),
+                selectedDeviceID: targetID.uuidString,
+                scanning: true,
+                targetUUIDs: targets
+            )
+            XCTAssertTrue(inserted)
+            XCTAssertLessThanOrEqual(cache.peripherals.count, BLEScanCache<Int>.maxEntries)
+            XCTAssertLessThanOrEqual(cache.devices.count, BLEScanCache<Int>.maxEntries)
+        }
+        XCTAssertEqual(cache.peripherals.count, 64)
+        XCTAssertEqual(cache.devices.count, 64)
+        XCTAssertNotNil(cache.peripherals[targetID])
+        XCTAssertNotNil(cache.devices[targetID])
+
+        // stopScan() prunes all non-target entries.
+        cache.pruneNonTargets(targetUUIDs: targets)
+        XCTAssertEqual(cache.peripherals.count, 1)
+        XCTAssertEqual(cache.devices.count, 1)
+        XCTAssertNotNil(cache.peripherals[targetID])
+    }
+
+    func testScreenLockCacheUpdatesOnLockAndUnlock() {
+        let controller = BLEUnlockController()
+        controller.handleScreenLocked()
+        XCTAssertTrue(controller.isScreenLockedCached)
+
+        controller.handleScreenUnlocked()
+        XCTAssertFalse(controller.isScreenLockedCached)
+
+        controller.handleScreenLocked()
+        XCTAssertTrue(controller.isScreenLockedCached)
+    }
+
+    func testAdaptiveRSSIPollIntervalCadence() {
+        // Unlocked, no signal yet -> 1.0s
+        XCTAssertEqual(
+            BLEUnlockController.desiredRSSIPollInterval(
+                screenLocked: false,
+                hasSignal: false,
+                rssi: 0,
+                lockRSSI: -80,
+                inSafeWiFiZone: false
+            ),
+            1.0
+        )
+
+        // Unlocked, strong signal (rssi > lockRSSI + 15) -> 3.0s
+        XCTAssertEqual(
+            BLEUnlockController.desiredRSSIPollInterval(
+                screenLocked: false,
+                hasSignal: true,
+                rssi: -60,
+                lockRSSI: -80,
+                inSafeWiFiZone: false
+            ),
+            3.0
+        )
+
+        // Unlocked, weak signal (rssi <= lockRSSI + 15) -> 1.0s
+        XCTAssertEqual(
+            BLEUnlockController.desiredRSSIPollInterval(
+                screenLocked: false,
+                hasSignal: true,
+                rssi: -65,
+                lockRSSI: -80,
+                inSafeWiFiZone: false
+            ),
+            1.0
+        )
+
+        // Unlocked, weak signal but in safe Wi-Fi zone -> 3.0s
+        XCTAssertEqual(
+            BLEUnlockController.desiredRSSIPollInterval(
+                screenLocked: false,
+                hasSignal: true,
+                rssi: -75,
+                lockRSSI: -80,
+                inSafeWiFiZone: true
+            ),
+            3.0
+        )
+
+        // Screen locked -> immediately 1.0s even with strong signal or safe Wi-Fi
+        XCTAssertEqual(
+            BLEUnlockController.desiredRSSIPollInterval(
+                screenLocked: true,
+                hasSignal: true,
+                rssi: -50,
+                lockRSSI: -80,
+                inSafeWiFiZone: true
+            ),
+            1.0
+        )
+    }
 }

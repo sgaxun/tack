@@ -54,7 +54,22 @@ struct SystemSample {
 // time never includes periods when the panel was closed.
 final class SystemSampler {
     private let host = mach_host_self()
-    deinit { mach_port_deallocate(mach_task_self_, host) }
+    private var acceleratorService: io_service_t = 0
+    private lazy var dynamicStore: SCDynamicStore? = SCDynamicStoreCreate(
+        nil,
+        "dev.sgaxun.tack.SystemSampler" as CFString,
+        nil,
+        nil
+    )
+    private var cachedPrimaryInterface: (name: String?, updatedAt: Double)?
+    private static let primaryInterfaceTTL: Double = 5.0
+
+    deinit {
+        mach_port_deallocate(mach_task_self_, host)
+        if acceleratorService != 0 {
+            IOObjectRelease(acceleratorService)
+        }
+    }
     private var sample = SystemSample()
     private var previousCPU: [UInt32] = []
     private var traffic: (name: String, rx: UInt64, tx: UInt64, time: Double)?
@@ -169,33 +184,66 @@ final class SystemSampler {
         return min(sample.total, app + wired + compressed)
     }
 
+    private func ensureAcceleratorService() -> io_service_t {
+        if acceleratorService == 0 {
+            acceleratorService = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"))
+        }
+        return acceleratorService
+    }
+
+    private func resetAcceleratorService() {
+        if acceleratorService != 0 {
+            IOObjectRelease(acceleratorService)
+            acceleratorService = 0
+        }
+    }
+
     private func gpu() {
         sample.gpu = nil
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"))
+        var service = ensureAcceleratorService()
         guard service != 0 else { return }
-        defer { IOObjectRelease(service) }
-        func property(_ name: String) -> Any? {
-            IORegistryEntryCreateCFProperty(service, name as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+
+        func property(_ svc: io_service_t, _ name: String) -> Any? {
+            IORegistryEntryCreateCFProperty(svc, name as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
         }
-        if sample.gpuCores == nil { sample.gpuCores = property("gpu-core-count") as? Int }
-        if let stats = property("PerformanceStatistics") as? NSDictionary,
+
+        var stats = property(service, "PerformanceStatistics") as? NSDictionary
+        if stats == nil {
+            resetAcceleratorService()
+            service = ensureAcceleratorService()
+            guard service != 0 else { return }
+            stats = property(service, "PerformanceStatistics") as? NSDictionary
+        }
+        if sample.gpuCores == nil { sample.gpuCores = property(service, "gpu-core-count") as? Int }
+        if let stats,
            let value = stats["Device Utilization %"] as? Int, (0...100).contains(value) {
             sample.gpu = value
         }
     }
 
+    private func resolvePrimaryInterface(_ now: Double) -> String? {
+        if let cached = cachedPrimaryInterface, now - cached.updatedAt < Self.primaryInterfaceTTL {
+            return cached.name
+        }
+        let store = dynamicStore
+        var primary = ["IPv4", "IPv6"].lazy.compactMap { family -> String? in
+            let key = "State:/Network/Global/" + family
+            let state = SCDynamicStoreCopyValue(store, key as CFString) as? NSDictionary
+            return state?["PrimaryInterface"] as? String
+        }.first
+        // A VPN may own the default route. Prefer the underlying active link
+        // so bypassed traffic counts too, without counting tunnel bytes twice.
+        if let p = primary, p.hasPrefix("utun"), let physical = activeLink() {
+            primary = physical
+        }
+        cachedPrimaryInterface = (primary, now)
+        return primary
+    }
+
     private func network(_ now: Double) {
         sample.rates = nil
         sample.network = "未连接"
-        let primary = ["IPv4", "IPv6"].lazy.compactMap { family -> String? in
-            let key = "State:/Network/Global/" + family
-            let state = SCDynamicStoreCopyValue(nil, key as CFString) as? NSDictionary
-            return state?["PrimaryInterface"] as? String
-        }.first
-        guard var name = primary else { traffic = nil; return }
-        // A VPN may own the default route. Prefer the underlying active link
-        // so bypassed traffic counts too, without counting tunnel bytes twice.
-        if name.hasPrefix("utun"), let physical = activeLink() { name = physical }
+        guard let name = resolvePrimaryInterface(now) else { traffic = nil; return }
         if interfaceTypes[name] == nil {
             interfaceTypes[name] = name
             for interface in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
@@ -210,10 +258,18 @@ final class SystemSampler {
         var mib = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, Int32(index)]
         var length = 0
         guard index != 0, sysctl(&mib, 6, nil, &length, nil, 0) == 0,
-              length >= MemoryLayout<if_msghdr2>.size else { traffic = nil; return }
+              length >= MemoryLayout<if_msghdr2>.size else {
+            cachedPrimaryInterface = nil
+            traffic = nil
+            return
+        }
         var buffer = [UInt8](repeating: 0, count: length)
         guard sysctl(&mib, 6, &buffer, &length, nil, 0) == 0,
-              length >= MemoryLayout<if_msghdr2>.size else { traffic = nil; return }
+              length >= MemoryLayout<if_msghdr2>.size else {
+            cachedPrimaryInterface = nil
+            traffic = nil
+            return
+        }
         let message = buffer.withUnsafeBytes { $0.loadUnaligned(as: if_msghdr2.self) }
         guard message.ifm_type == RTM_IFINFO2, message.ifm_index == index else { traffic = nil; return }
         let rx = message.ifm_data.ifi_ibytes, tx = message.ifm_data.ifi_obytes

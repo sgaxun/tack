@@ -140,6 +140,8 @@ final class MacGestureService: Service, @unchecked Sendable {
         pinnedApps: [],
         runningAppOrder: []
     )
+    private var precompiledConfig = PrecompiledGestureConfig.empty
+    private var frontmostAppCache = FrontmostAppCache()
     private var onEvent: (@Sendable (Event) -> Void)?
     private var auxEventHandler: (@Sendable (Event) -> Void)?
 
@@ -185,6 +187,8 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     private let switcher = WindowSwitcherController()
     private let bleController = BLEUnlockController()
+    private var lastBLEStatusKey = ""
+    private var controlCenterVisibleFlag = false
     private let btDevicesController = BluetoothDevicesController()
     private let keepAwakeController = KeepAwakeController()
     private let cleanLockController = CleanLockController()
@@ -196,6 +200,9 @@ final class MacGestureService: Service, @unchecked Sendable {
     private lazy var controlCenter = ControlCenterController()
     @MainActor private lazy var menuBarMetrics = MenuBarMetrics()
     private var captureObserver: NSObjectProtocol?
+    private var textHistoryOpenObserver: NSObjectProtocol?
+    private var textSettingsOpenObserver: NSObjectProtocol?
+    private var textHistoryChangedObserver: NSObjectProtocol?
     private var captureActive = false
 
     init() {
@@ -221,9 +228,17 @@ final class MacGestureService: Service, @unchecked Sendable {
         }
         bleController.onStatusChange = { [weak self] in
             guard let self else { return }
+            let scanning = self.bleController.isScanning
+            let stateKey = self.bleController.statusSummaryKey
             self.lock.lock()
+            let ccVisible = self.controlCenterVisibleFlag
+            let stateChanged = stateKey != self.lastBLEStatusKey
+            if stateChanged {
+                self.lastBLEStatusKey = stateKey
+            }
             let callback = self.auxEventHandler ?? self.onEvent
             self.lock.unlock()
+            guard ccVisible || scanning || stateChanged else { return }
             callback?(Event(kind: "ble_status_changed", x: 0, y: 0, bundleID: "", extra: ""))
         }
         btDevicesController.onDevicesChanged = { [weak self] in
@@ -254,8 +269,17 @@ final class MacGestureService: Service, @unchecked Sendable {
             self.lock.unlock()
             callback?(Event(kind: "displays_changed", x: 0, y: 0, bundleID: "", extra: ""))
         }
-        if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
-            currentActiveBundleID = frontID
+        precompiledConfig = PrecompiledGestureConfig.compile(from: config)
+        if let frontApp = NSWorkspace.shared.frontmostApplication {
+            let bid = frontApp.bundleIdentifier ?? ""
+            frontmostAppCache = FrontmostAppCache(
+                pid: frontApp.processIdentifier,
+                bundleID: bid,
+                isExcluded: precompiledConfig.excludedBundleIDs.contains(bid)
+            )
+            if !bid.isEmpty {
+                currentActiveBundleID = bid
+            }
         }
         appObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -264,15 +288,25 @@ final class MacGestureService: Service, @unchecked Sendable {
         ) { [weak self] note in
             guard let self else { return }
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            guard app.activationPolicy == .regular, let bid = app.bundleIdentifier, !bid.isEmpty else { return }
+            let bid = app.bundleIdentifier ?? ""
+            let pid = app.processIdentifier
             self.lock.lock()
-            if let cur = self.currentActiveBundleID, cur != bid {
-                self.previousActiveBundleID = cur
+            self.frontmostAppCache = FrontmostAppCache(
+                pid: pid,
+                bundleID: bid,
+                isExcluded: self.precompiledConfig.excludedBundleIDs.contains(bid)
+            )
+            if app.activationPolicy == .regular, !bid.isEmpty {
+                if let cur = self.currentActiveBundleID, cur != bid {
+                    self.previousActiveBundleID = cur
+                }
+                self.currentActiveBundleID = bid
+                let callback = self.auxEventHandler ?? self.onEvent
+                self.lock.unlock()
+                callback?(Event(kind: "frontmost_app_changed", x: 0, y: 0, bundleID: bid, extra: app.localizedName ?? ""))
+            } else {
+                self.lock.unlock()
             }
-            self.currentActiveBundleID = bid
-            let callback = self.auxEventHandler ?? self.onEvent
-            self.lock.unlock()
-            callback?(Event(kind: "frontmost_app_changed", x: 0, y: 0, bundleID: bid, extra: app.localizedName ?? ""))
         }
         inputSourceObserver = DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged"),
@@ -284,6 +318,42 @@ final class MacGestureService: Service, @unchecked Sendable {
             let callback = self.auxEventHandler ?? self.onEvent
             self.lock.unlock()
             callback?(Event(kind: "input_source_changed", x: 0, y: 0, bundleID: "", extra: ""))
+        }
+
+        textHistoryOpenObserver = NotificationCenter.default.addObserver(
+            forName: .init("dev.sgaxun.tack.openTextHistory"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            let callback = self.auxEventHandler ?? self.onEvent
+            self.lock.unlock()
+            callback?(Event(kind: "open_text_history", x: 0, y: 0, bundleID: "", extra: ""))
+        }
+
+        textSettingsOpenObserver = NotificationCenter.default.addObserver(
+            forName: .init("dev.sgaxun.tack.openTextSettings"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            let callback = self.auxEventHandler ?? self.onEvent
+            self.lock.unlock()
+            callback?(Event(kind: "open_text_settings", x: 0, y: 0, bundleID: "", extra: ""))
+        }
+
+        textHistoryChangedObserver = NotificationCenter.default.addObserver(
+            forName: .init("dev.sgaxun.tack.textHistoryChanged"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            let callback = self.auxEventHandler ?? self.onEvent
+            self.lock.unlock()
+            callback?(Event(kind: "text_history_changed", x: 0, y: 0, bundleID: "", extra: ""))
         }
 
         let tracker = MouseDeviceTracker { [weak self] in
@@ -299,6 +369,9 @@ final class MacGestureService: Service, @unchecked Sendable {
 
     deinit {
         if let captureObserver { NotificationCenter.default.removeObserver(captureObserver) }
+        if let textHistoryOpenObserver { NotificationCenter.default.removeObserver(textHistoryOpenObserver) }
+        if let textSettingsOpenObserver { NotificationCenter.default.removeObserver(textSettingsOpenObserver) }
+        if let textHistoryChangedObserver { NotificationCenter.default.removeObserver(textHistoryChangedObserver) }
         if let obs = appObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
@@ -761,8 +834,11 @@ final class MacGestureService: Service, @unchecked Sendable {
     }
 
     func setConfig(cfg: NativeConfig) {
+        let compiled = PrecompiledGestureConfig.compile(from: cfg)
         lock.lock()
         config = cfg
+        precompiledConfig = compiled
+        frontmostAppCache.isExcluded = compiled.excludedBundleIDs.contains(frontmostAppCache.bundleID)
         let controller = logiController
         lock.unlock()
 
@@ -1471,16 +1547,22 @@ final class MacGestureService: Service, @unchecked Sendable {
     }
 
     func isControlCenterVisible() -> Bool {
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated { controlCenter.isVisible }
-        }
-        return DispatchQueue.main.sync {
-            controlCenter.isVisible
-        }
+        lock.lock()
+        let visible = controlCenterVisibleFlag
+        lock.unlock()
+        return visible
     }
 
     @MainActor
     private func ensureControlCenterCallback() {
+        if controlCenter.onVisibilityChange == nil {
+            controlCenter.onVisibilityChange = { [weak self] visible in
+                guard let self else { return }
+                self.lock.lock()
+                self.controlCenterVisibleFlag = visible
+                self.lock.unlock()
+            }
+        }
         if controlCenter.onAction == nil {
             controlCenter.onAction = { [weak self] kind, extra in
                 guard let self else { return }
@@ -1632,12 +1714,12 @@ final class MacGestureService: Service, @unchecked Sendable {
 
         lock.lock()
         if type == .scrollWheel && usesMouseWheelPreferences(captureActive: captureActive, tracking: isTracking) {
-            let cfg = config
+            let compiled = precompiledConfig
             let tracker = mouseTracker
             let isCapture = captureActive
             lock.unlock()
             let activeProduct = tracker?.resolveActiveMouseProduct() ?? ""
-            let resolved = resolveMouseConfig(for: activeProduct, cfg: cfg)
+            let resolved = resolveMouseConfig(for: activeProduct, compiled: compiled)
             if !isCapture && resolved.smoothScroll && event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0 {
                 let d1 = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
                 let p1 = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
@@ -1663,6 +1745,8 @@ final class MacGestureService: Service, @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
         let cfg = config
+        let compiled = precompiledConfig
+        let frontCache = frontmostAppCache
         let callback = onEvent
         let tracking = isTracking
         let active = isGestureActive
@@ -1752,115 +1836,74 @@ final class MacGestureService: Service, @unchecked Sendable {
             }
         }
 
-        let front = NSWorkspace.shared.frontmostApplication
-        let frontBundleID = front?.bundleIdentifier ?? ""
-        if protection.bypass(type, local: front?.processIdentifier == getpid(), tracking: tracking) {
+        let frontBundleID = frontCache.bundleID
+        if protection.bypass(type, local: frontCache.pid == getpid(), tracking: tracking) {
             return Unmanaged.passUnretained(event)
         }
 
-        if (type == .keyDown || type == .keyUp) && !tracking && !cleanLockController.getStatus().keyboardLockActive {
+        if (type == .keyDown || type == .keyUp) && !tracking && !cleanLockController.isKeyboardLockActiveFast {
             let res = holdCombo.handleEvent(type: type, event: event, frontBundleID: frontBundleID, service: self)
             if res.handled {
                 return res.passEvent
             }
         }
 
-        if type == .keyDown && !tracking && !cfg.switcherHotkeyKey.isEmpty {
-            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-               let wantCode = Self.virtualKeyCode(for: cfg.switcherHotkeyKey),
-               CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
+        if type == .keyDown && !tracking {
+            let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            if !isRepeat {
                 let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
-                var baseFlags: CGEventFlags = []
-                if cfg.switcherHotkeyCmd { baseFlags.insert(.maskCommand) }
-                if cfg.switcherHotkeyOpt { baseFlags.insert(.maskAlternate) }
-                if cfg.switcherHotkeyCtrl { baseFlags.insert(.maskControl) }
-                var wantFlags = baseFlags
-                if cfg.switcherHotkeyShift { wantFlags.insert(.maskShift) }
 
-                if cfg.switcherShortcutMode == "compact" && !baseFlags.isEmpty {
-                    let backwardMatch = (!holdModMask.isEmpty || switcher.isVisible) && masked == baseFlags.union(.maskShift)
-                    if masked == wantFlags || backwardMatch {
-                        switcher.captureShortcut(wantCode)
-                        lock.lock()
-                        switcherHoldModMask = baseFlags
-                        lock.unlock()
-                        let backward = masked.contains(.maskShift) && !cfg.switcherHotkeyShift
-                        DispatchQueue.main.async { [weak self] in
-                            MainActor.assumeIsolated {
-                                guard let self else { return }
-                                self.switcher.beginOrStepHoldSession(
-                                    pinnedApps: cfg.pinnedApps,
-                                    runningAppOrder: cfg.runningAppOrder,
-                                    backward: backward,
-                                    holdModifiers: baseFlags,
-                                    onAutoCommit: { [weak self] in self?.clearSwitcherHoldModMask() }
-                                ) { kind, bid, extra in
-                                    callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: extra))
+                if let hk = compiled.switcherHotkey, hk.keyCode == keyCode {
+                    if cfg.switcherShortcutMode == "compact" && !hk.baseFlags.isEmpty {
+                        let backwardMatch = (!holdModMask.isEmpty || switcher.isVisible) && masked == hk.baseFlags.union(.maskShift)
+                        if masked == hk.wantFlags || backwardMatch {
+                            switcher.captureShortcut(hk.keyCode)
+                            lock.lock()
+                            switcherHoldModMask = hk.baseFlags
+                            lock.unlock()
+                            let backward = masked.contains(.maskShift) && !hk.hasShift
+                            DispatchQueue.main.async { [weak self] in
+                                MainActor.assumeIsolated {
+                                    guard let self else { return }
+                                    self.switcher.beginOrStepHoldSession(
+                                        pinnedApps: cfg.pinnedApps,
+                                        runningAppOrder: cfg.runningAppOrder,
+                                        backward: backward,
+                                        holdModifiers: hk.baseFlags,
+                                        onAutoCommit: { [weak self] in self?.clearSwitcherHoldModMask() }
+                                    ) { kind, bid, extra in
+                                        callback?(Event(kind: kind, x: 0, y: 0, bundleID: bid, extra: extra))
+                                    }
                                 }
                             }
+                            return nil
                         }
+                    } else if masked == hk.wantFlags {
+                        switcher.captureShortcut(hk.keyCode)
+                        callback?(Event(kind: "switcher_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
                         return nil
                     }
-                } else if masked == wantFlags {
-                    switcher.captureShortcut(wantCode)
-                    callback?(Event(kind: "switcher_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
-                    return nil
                 }
-            }
-        }
 
-        if type == .keyDown && !tracking && !cfg.keyboardBacklightHotkeyKey.isEmpty {
-            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-               let wantCode = Self.virtualKeyCode(for: cfg.keyboardBacklightHotkeyKey),
-               CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
-                let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
-                var wantFlags: CGEventFlags = []
-                if cfg.keyboardBacklightHotkeyCmd { wantFlags.insert(.maskCommand) }
-                if cfg.keyboardBacklightHotkeyOpt { wantFlags.insert(.maskAlternate) }
-                if cfg.keyboardBacklightHotkeyCtrl { wantFlags.insert(.maskControl) }
-                if cfg.keyboardBacklightHotkeyShift { wantFlags.insert(.maskShift) }
-                if masked == wantFlags {
+                if let hk = compiled.keyboardBacklightHotkey, hk.matches(keyCode: keyCode, maskedFlags: masked) {
                     callback?(Event(kind: "keyboard_backlight_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
                     return nil
                 }
-            }
-        }
 
-        if type == .keyDown && !tracking && !cfg.screenCleanHotkeyKey.isEmpty {
-            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-               let wantCode = Self.virtualKeyCode(for: cfg.screenCleanHotkeyKey),
-               CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
-                let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
-                var wantFlags: CGEventFlags = []
-                if cfg.screenCleanHotkeyCmd { wantFlags.insert(.maskCommand) }
-                if cfg.screenCleanHotkeyOpt { wantFlags.insert(.maskAlternate) }
-                if cfg.screenCleanHotkeyCtrl { wantFlags.insert(.maskControl) }
-                if cfg.screenCleanHotkeyShift { wantFlags.insert(.maskShift) }
-                if masked == wantFlags {
+                if let hk = compiled.screenCleanHotkey, hk.matches(keyCode: keyCode, maskedFlags: masked) {
                     callback?(Event(kind: "screen_clean_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
                     return nil
                 }
-            }
-        }
 
-        if type == .keyDown && !tracking && !cfg.keyboardLockHotkeyKey.isEmpty {
-            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-               let wantCode = Self.virtualKeyCode(for: cfg.keyboardLockHotkeyKey),
-               CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == wantCode {
-                let masked = event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
-                var wantFlags: CGEventFlags = []
-                if cfg.keyboardLockHotkeyCmd { wantFlags.insert(.maskCommand) }
-                if cfg.keyboardLockHotkeyOpt { wantFlags.insert(.maskAlternate) }
-                if cfg.keyboardLockHotkeyCtrl { wantFlags.insert(.maskControl) }
-                if cfg.keyboardLockHotkeyShift { wantFlags.insert(.maskShift) }
-                if masked == wantFlags {
+                if let hk = compiled.keyboardLockHotkey, hk.matches(keyCode: keyCode, maskedFlags: masked) {
                     callback?(Event(kind: "keyboard_lock_hotkey", x: 0, y: 0, bundleID: frontBundleID, extra: ""))
                     return nil
                 }
             }
         }
 
-        if !tracking && type != .scrollWheel && !frontBundleID.isEmpty && cfg.excludedBundleIDs.contains(frontBundleID) {
+        if !tracking && type != .scrollWheel && frontCache.isExcluded {
             return Unmanaged.passUnretained(event)
         }
 
@@ -2014,7 +2057,7 @@ final class MacGestureService: Service, @unchecked Sendable {
             let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
             if !isContinuous {
                 let activeProduct = mouseTracker?.resolveActiveMouseProduct() ?? ""
-                let resolved = resolveMouseConfig(for: activeProduct, cfg: cfg)
+                let resolved = resolveMouseConfig(for: activeProduct, compiled: compiled)
                 deltaY = resolveGestureWheelDelta(deltaY, isContinuous: false, reverseScroll: resolved.reverseScroll)
             }
 
@@ -2051,7 +2094,7 @@ final class MacGestureService: Service, @unchecked Sendable {
             let btn = event.getIntegerValueField(.mouseEventButtonNumber)
             let activeProduct = mouseTracker?.resolveActiveMouseProduct() ?? ""
 
-            let resolved = resolveMouseConfig(for: activeProduct, cfg: cfg)
+            let resolved = resolveMouseConfig(for: activeProduct, compiled: compiled)
             guard resolved.buttonsEnabled, resolved.interceptButtons.contains(btn) else {
                 return Unmanaged.passUnretained(event)
             }
@@ -2167,28 +2210,42 @@ final class MacGestureService: Service, @unchecked Sendable {
         )
     }
 
-    private func resolveMouseConfig(for product: String, cfg: NativeConfig) -> (reverseScroll: Bool, scrollSpeed: Double, smoothScroll: Bool, buttonsEnabled: Bool, interceptButtons: Set<Int64>) {
+    internal func resolveMouseConfig(for product: String, compiled: PrecompiledGestureConfig) -> ResolvedMouseConfig {
+        if compiled.mouseConfigsByProduct.isEmpty || product.isEmpty {
+            return compiled.defaultMouseConfig
+        }
         let key = product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !key.isEmpty {
-            for p in cfg.mouseProfiles {
-                if p.product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key {
-                    let btns = Set(p.interceptButtons.map { Int64($0) })
-                    return (p.reverseScroll, p.scrollSpeed, p.smoothScroll, p.buttonsEnabled, btns)
-                }
-            }
-        }
-        var defaultBtns = Set(cfg.defaultInterceptButtons.map { Int64($0) })
-        if defaultBtns.isEmpty {
-            if cfg.interceptMiddle { defaultBtns.insert(2) }
-            if cfg.interceptBack { defaultBtns.insert(3) }
-            if cfg.interceptForward { defaultBtns.insert(4) }
-        }
-        return (cfg.reverseScroll, cfg.scrollSpeed, cfg.smoothScroll, cfg.buttonsEnabled, defaultBtns)
+        return compiled.mouseConfigsByProduct[key] ?? compiled.defaultMouseConfig
+    }
+
+    internal func setFrontmostAppForTesting(pid: pid_t, bundleID: String) {
+        lock.lock()
+        frontmostAppCache = FrontmostAppCache(
+            pid: pid,
+            bundleID: bundleID,
+            isExcluded: precompiledConfig.excludedBundleIDs.contains(bundleID)
+        )
+        lock.unlock()
+    }
+
+    internal var currentPrecompiledConfig: PrecompiledGestureConfig {
+        lock.lock()
+        let c = precompiledConfig
+        lock.unlock()
+        return c
+    }
+
+    internal var currentFrontmostAppCache: FrontmostAppCache {
+        lock.lock()
+        let c = frontmostAppCache
+        lock.unlock()
+        return c
     }
 
     private func handleLogiButtonPressed(product: String, cid: UInt16) {
         lock.lock()
         let cfg = config
+        let frontCache = frontmostAppCache
         let callback = onEvent
         lock.unlock()
 
@@ -2218,10 +2275,10 @@ final class MacGestureService: Service, @unchecked Sendable {
         }
 
         guard buttonsEnabled, allowedCIDs.contains(cid) else { return }
-        let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-        if !frontBundleID.isEmpty && cfg.excludedBundleIDs.contains(frontBundleID) {
+        if frontCache.isExcluded {
             return
         }
+        let frontBundleID = frontCache.bundleID
         let btnID: String
         switch cid {
         case 0x00C4:
@@ -2788,7 +2845,7 @@ private final class OverlayCanvasView: NSView {
 
 // MARK: - Universal HID Mouse Tracker
 
-private final class MouseDeviceTracker: @unchecked Sendable {
+internal final class MouseDeviceTracker: @unchecked Sendable {
     struct ConnectedDevice {
         let product: String
         let vendorID: Int
@@ -2811,6 +2868,10 @@ private final class MouseDeviceTracker: @unchecked Sendable {
     private var thread: Thread?
 
     private var entries: [IOHIDDevice: InterfaceEntry] = [:]
+    private var connectedProducts: Set<String> = []
+    private var singleProduct: String?
+    private(set) var multiMouseActive = false
+    private(set) var lastActiveDevicePtr: UInt = 0
     private var lastConnectedProduct = ""
     private var lastActiveProduct = ""
 
@@ -2854,6 +2915,7 @@ private final class MouseDeviceTracker: @unchecked Sendable {
             IOHIDManagerRegisterInputValueCallback(mgr, { ctx, _, _, value in
                 guard let ctx else { return }
                 let tracker = Unmanaged<MouseDeviceTracker>.fromOpaque(ctx).takeUnretainedValue()
+                guard tracker.multiMouseActive else { return }
                 let element = IOHIDValueGetElement(value)
                 let usagePage = IOHIDElementGetUsagePage(element)
                 let usage = IOHIDElementGetUsage(element)
@@ -2862,7 +2924,9 @@ private final class MouseDeviceTracker: @unchecked Sendable {
                 let isButtonPress = (usagePage == 0x09) && (intVal != 0)
                 guard isPointerOrWheel || isButtonPress else { return }
                 let device = IOHIDElementGetDevice(element)
-                tracker.handleInputValue(device)
+                let devPtr = UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())
+                if devPtr == tracker.lastActiveDevicePtr { return }
+                tracker.handleInputValue(device, ptr: devPtr)
             }, ctx)
 
             IOHIDManagerScheduleWithRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
@@ -2878,13 +2942,17 @@ private final class MouseDeviceTracker: @unchecked Sendable {
 
             self.lock.lock()
             self.entries.removeAll()
+            self.connectedProducts.removeAll()
+            self.singleProduct = nil
+            self.multiMouseActive = false
+            self.lastActiveDevicePtr = 0
             self.lock.unlock()
 
             IOHIDManagerUnscheduleFromRunLoop(mgr, rl, CFRunLoopMode.defaultMode.rawValue)
             IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
         }
         t.name = "tack.gesture.mousetracker"
-        t.qualityOfService = .userInteractive
+        t.qualityOfService = QualityOfService.userInteractive
 
         lock.lock()
         self.thread = t
@@ -2936,17 +3004,16 @@ private final class MouseDeviceTracker: @unchecked Sendable {
     func resolveActiveMouseProduct() -> String {
         lock.lock()
         defer { lock.unlock() }
-        let connected = Set(entries.values.map { $0.product })
-        if !lastActiveProduct.isEmpty && connected.contains(lastActiveProduct) {
+        if let single = singleProduct {
+            return single
+        }
+        if !lastActiveProduct.isEmpty && connectedProducts.contains(lastActiveProduct) {
             return lastActiveProduct
         }
-        if connected.count == 1, let only = connected.first {
-            return only
-        }
-        if !lastConnectedProduct.isEmpty && connected.contains(lastConnectedProduct) {
+        if !lastConnectedProduct.isEmpty && connectedProducts.contains(lastConnectedProduct) {
             return lastConnectedProduct
         }
-        return connected.first ?? ""
+        return connectedProducts.first ?? ""
     }
 
     private func deviceMatched(_ device: IOHIDDevice) {
@@ -2989,6 +3056,9 @@ private final class MouseDeviceTracker: @unchecked Sendable {
         let prevProducts = Set(entries.values.map { $0.product.lowercased() })
         entries[device] = entry
         lastConnectedProduct = product
+        connectedProducts = Set(entries.values.map { $0.product })
+        singleProduct = connectedProducts.count == 1 ? connectedProducts.first : nil
+        multiMouseActive = connectedProducts.count > 1
         let nowProducts = Set(entries.values.map { $0.product.lowercased() })
         lock.unlock()
 
@@ -3002,6 +3072,14 @@ private final class MouseDeviceTracker: @unchecked Sendable {
         let prevProducts = Set(entries.values.map { $0.product.lowercased() })
         let removed = entries.removeValue(forKey: device)
         let nowProducts = Set(entries.values.map { $0.product.lowercased() })
+        if removed != nil {
+            connectedProducts = Set(entries.values.map { $0.product })
+            singleProduct = connectedProducts.count == 1 ? connectedProducts.first : nil
+            multiMouseActive = connectedProducts.count > 1
+            if UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque()) == lastActiveDevicePtr {
+                lastActiveDevicePtr = 0
+            }
+        }
         if let rem = removed, !entries.values.contains(where: { $0.product == rem.product }) {
             if lastActiveProduct == rem.product { lastActiveProduct = "" }
             if lastConnectedProduct == rem.product { lastConnectedProduct = "" }
@@ -3013,11 +3091,20 @@ private final class MouseDeviceTracker: @unchecked Sendable {
         }
     }
 
-    private func handleInputValue(_ device: IOHIDDevice) {
+    private func handleInputValue(_ device: IOHIDDevice, ptr: UInt) {
         lock.lock()
+        lastActiveDevicePtr = ptr
         if let entry = entries[device] {
             lastActiveProduct = entry.product
         }
+        lock.unlock()
+    }
+
+    internal func setConnectedProductsForTesting(_ products: [String]) {
+        lock.lock()
+        connectedProducts = Set(products)
+        singleProduct = connectedProducts.count == 1 ? connectedProducts.first : nil
+        multiMouseActive = connectedProducts.count > 1
         lock.unlock()
     }
 }
@@ -3517,5 +3604,131 @@ private final class LogiHIDPPController: @unchecked Sendable {
                 onButtonPressed(td.product, cid)
             }
         }
+    }
+}
+
+// MARK: - EventTap Fast Path Precompiled Types
+
+internal struct CompiledHotkey: Equatable {
+    let keyCode: CGKeyCode
+    let baseFlags: CGEventFlags
+    let wantFlags: CGEventFlags
+    let hasShift: Bool
+
+    static func compile(key: String, cmd: Bool, opt: Bool, ctrl: Bool, shift: Bool) -> CompiledHotkey? {
+        guard !key.isEmpty, let code = MacGestureService.virtualKeyCode(for: key) else { return nil }
+        var base: CGEventFlags = []
+        if cmd { base.insert(.maskCommand) }
+        if opt { base.insert(.maskAlternate) }
+        if ctrl { base.insert(.maskControl) }
+        var want = base
+        if shift { want.insert(.maskShift) }
+        return CompiledHotkey(keyCode: code, baseFlags: base, wantFlags: want, hasShift: shift)
+    }
+
+    func matches(keyCode: CGKeyCode, maskedFlags: CGEventFlags) -> Bool {
+        self.keyCode == keyCode && self.wantFlags == maskedFlags
+    }
+}
+
+internal struct ResolvedMouseConfig: Equatable {
+    let reverseScroll: Bool
+    let scrollSpeed: Double
+    let smoothScroll: Bool
+    let buttonsEnabled: Bool
+    let interceptButtons: Set<Int64>
+}
+
+internal struct FrontmostAppCache: Equatable {
+    var pid: pid_t = 0
+    var bundleID: String = ""
+    var isExcluded: Bool = false
+}
+
+internal struct PrecompiledGestureConfig {
+    let switcherHotkey: CompiledHotkey?
+    let keyboardBacklightHotkey: CompiledHotkey?
+    let screenCleanHotkey: CompiledHotkey?
+    let keyboardLockHotkey: CompiledHotkey?
+    let excludedBundleIDs: Set<String>
+    let mouseConfigsByProduct: [String: ResolvedMouseConfig]
+    let defaultMouseConfig: ResolvedMouseConfig
+
+    static let empty = PrecompiledGestureConfig(
+        switcherHotkey: nil,
+        keyboardBacklightHotkey: nil,
+        screenCleanHotkey: nil,
+        keyboardLockHotkey: nil,
+        excludedBundleIDs: [],
+        mouseConfigsByProduct: [:],
+        defaultMouseConfig: ResolvedMouseConfig(
+            reverseScroll: false,
+            scrollSpeed: 1.0,
+            smoothScroll: false,
+            buttonsEnabled: false,
+            interceptButtons: []
+        )
+    )
+
+    static func compile(from cfg: NativeConfig) -> PrecompiledGestureConfig {
+        var defaultBtns = Set(cfg.defaultInterceptButtons.map { Int64($0) })
+        if defaultBtns.isEmpty {
+            if cfg.interceptMiddle { defaultBtns.insert(2) }
+            if cfg.interceptBack { defaultBtns.insert(3) }
+            if cfg.interceptForward { defaultBtns.insert(4) }
+        }
+        let defaultMouse = ResolvedMouseConfig(
+            reverseScroll: cfg.reverseScroll,
+            scrollSpeed: cfg.scrollSpeed,
+            smoothScroll: cfg.smoothScroll,
+            buttonsEnabled: cfg.buttonsEnabled,
+            interceptButtons: defaultBtns
+        )
+        var byProduct: [String: ResolvedMouseConfig] = [:]
+        byProduct.reserveCapacity(cfg.mouseProfiles.count)
+        for p in cfg.mouseProfiles {
+            let key = p.product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if key.isEmpty { continue }
+            byProduct[key] = ResolvedMouseConfig(
+                reverseScroll: p.reverseScroll,
+                scrollSpeed: p.scrollSpeed,
+                smoothScroll: p.smoothScroll,
+                buttonsEnabled: p.buttonsEnabled,
+                interceptButtons: Set(p.interceptButtons.map { Int64($0) })
+            )
+        }
+        return PrecompiledGestureConfig(
+            switcherHotkey: CompiledHotkey.compile(
+                key: cfg.switcherHotkeyKey,
+                cmd: cfg.switcherHotkeyCmd,
+                opt: cfg.switcherHotkeyOpt,
+                ctrl: cfg.switcherHotkeyCtrl,
+                shift: cfg.switcherHotkeyShift
+            ),
+            keyboardBacklightHotkey: CompiledHotkey.compile(
+                key: cfg.keyboardBacklightHotkeyKey,
+                cmd: cfg.keyboardBacklightHotkeyCmd,
+                opt: cfg.keyboardBacklightHotkeyOpt,
+                ctrl: cfg.keyboardBacklightHotkeyCtrl,
+                shift: cfg.keyboardBacklightHotkeyShift
+            ),
+            screenCleanHotkey: CompiledHotkey.compile(
+                key: cfg.screenCleanHotkeyKey,
+                cmd: cfg.screenCleanHotkeyCmd,
+                opt: cfg.screenCleanHotkeyOpt,
+                ctrl: cfg.screenCleanHotkeyCtrl,
+                shift: cfg.screenCleanHotkeyShift
+            ),
+            keyboardLockHotkey: CompiledHotkey.compile(
+                key: cfg.keyboardLockHotkeyKey,
+                cmd: cfg.keyboardLockHotkeyCmd,
+                opt: cfg.keyboardLockHotkeyOpt,
+                ctrl: cfg.keyboardLockHotkeyCtrl,
+                shift: cfg.keyboardLockHotkeyShift
+            ),
+            excludedBundleIDs: Set(cfg.excludedBundleIDs),
+            mouseConfigsByProduct: byProduct,
+            defaultMouseConfig: defaultMouse
+        )
     }
 }
