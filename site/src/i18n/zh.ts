@@ -16,7 +16,7 @@ export const zhCopy: SiteCopy = {
     altLangLabel: 'English',
   },
   hero: {
-    eyebrow: 'v0.15.3 · 窗口切换现已支持按当前显示器过滤',
+    eyebrow: 'v0.16.0 · 系统级性能跃迁、全新 OCR 浮窗与统一历史记录',
     title: 'Tack',
     lede: [
       { text: '把十二项高频桌面工具，收进菜单栏的一枚图钉。' },

@@ -16,7 +16,7 @@ export const enCopy: SiteCopy = {
     altLangLabel: '中文',
   },
   hero: {
-    eyebrow: 'v0.15.3 · Now with Per-Display Window Switcher Filtering',
+    eyebrow: 'v0.16.0 · 100x Efficiency, Unified OCR Panel & History',
     title: 'Tack',
     lede: [
       { text: 'Twelve everyday Mac utilities distilled into one menu bar pin. ' },
