@@ -682,9 +682,9 @@ func (a *app) handleGestureEvent(ev gesturemod.Event) {
 	case "capture_action":
 		a.runCapture(ev.Extra)
 	case "open_text_history":
-		mygo.RunOnMain(func() { a.openTextHistoryTab(0) })
-	case "open_text_settings":
 		mygo.RunOnMain(func() { a.openTextHistoryTab(2) })
+	case "open_text_settings":
+		mygo.RunOnMain(func() { a.openTextHistoryTab(0) })
 	case "text_history_changed":
 		a.mu.Lock()
 		syncFn := a.settingsTextHistorySync

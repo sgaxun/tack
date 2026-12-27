@@ -11,7 +11,15 @@ final class CaptureService: Service {
     private let shelf = ShelfManager()
     private let pins = PinManager()
     private lazy var results = QRResults()
-    private lazy var textPanel = TextPanel()
+    private lazy var textPanel: TextPanel = {
+        let panel = TextPanel()
+        panel.onTranslateEvent = { [weak self] event in
+            self?.translateHandler?(event)
+        }
+        return panel
+    }()
+    private var translateHandler: (@Sendable (TranslateEvent) -> Void)?
+    private var pendingScreenshotTranslate = false
     private var options: Options?
     private var scanning: Task<Void, Never>?
     private var stopped = false
@@ -51,7 +59,7 @@ final class CaptureService: Service {
     func run(action: String) {
         guard let o = options, !stopped, !active else { return }
         switch action {
-        case "capture", "qr", "ocr", "captureHotkey", "qrHotkey", "ocrHotkey":
+        case "capture", "qr", "ocr", "screenshotTranslate", "captureHotkey", "qrHotkey", "ocrHotkey":
             guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
                 let alert = NSAlert()
                 alert.messageText = "截图需要屏幕录制权限"
@@ -67,6 +75,7 @@ final class CaptureService: Service {
             scanning?.cancel()
             let hotkey = action.hasSuffix("Hotkey")
             let isPlainCapture = action == "capture" || action == "captureHotkey"
+            pendingScreenshotTranslate = (action == "screenshotTranslate")
             let shouldHideResults = !isPlainCapture && !results.isPinned
             let shouldHideTextPanel = !isPlainCapture && !textPanel.isPinned
             let dismissedResult = (shouldHideResults && results.isVisible) || (shouldHideTextPanel && textPanel.isVisible)
@@ -76,7 +85,9 @@ final class CaptureService: Service {
             if shouldHideTextPanel { textPanel.hide() }
             shelf.suspend(true, untilCovered: !shelfIDs.isEmpty)
             active = true
-            let mode: SelectionSession.CaptureMode = action.hasPrefix("qr") ? .qr : (action.hasPrefix("ocr") ? .ocr : .normal)
+            let mode: SelectionSession.CaptureMode = action.hasPrefix("qr")
+                ? .qr
+                : ((action.hasPrefix("ocr") || action == "screenshotTranslate") ? .ocr : .normal)
             // A plain shortcut has no menu to dismiss. Freeze before the desktop moves.
             DispatchQueue.main.asyncAfter(deadline: .now() + (needsDismissal ? 0.12 : 0)) { [weak self] in
                 guard let self, !self.stopped, self.active else { return }
@@ -123,10 +134,18 @@ final class CaptureService: Service {
         }
         guard let output = image else {
             active = false
+            pendingScreenshotTranslate = false
             if action == "error" { report("无法获取截图，请检查屏幕录制权限和显示器连接") }
             return
         }
-        if action == "qr" || action == "ocr" { active = false; perform(action, output, anchorRect: rect.isEmpty ? nil : rect); return }
+        if action == "qr" || action == "ocr" {
+            let resolvedAction = (action == "ocr" && pendingScreenshotTranslate) ? "screenshotTranslate" : action
+            pendingScreenshotTranslate = false
+            active = false
+            perform(resolvedAction, output, anchorRect: rect.isEmpty ? nil : rect)
+            return
+        }
+        pendingScreenshotTranslate = false
         let resolved: String
         if action == "finish" {
             switch o.doubleLeftAction {
@@ -199,10 +218,14 @@ final class CaptureService: Service {
                     if !Task.isCancelled { self?.report("二维码识别失败", detail: error.localizedDescription) }
                 }
             }
-        case "ocr":
+        case "ocr", "screenshotTranslate":
+            let isScreenshotTranslate = (action == "screenshotTranslate")
             scanning?.cancel()
             textPanel.showLoading(image: image, anchorRect: anchorRect) { [weak self] src in
-                self?.perform("ocr", src, anchorRect: anchorRect)
+                self?.perform(action, src, anchorRect: anchorRect)
+            }
+            if isScreenshotTranslate {
+                textPanel.setMode(.translate)
             }
             scanning = Task { [weak self] in
                 do {
@@ -211,8 +234,34 @@ final class CaptureService: Service {
                     if result.isEmpty {
                         self.textPanel.showMessage("未识别到文字")
                     } else {
-                        _ = TextHistoryStore.shared.recordOCR(sourceText: result.paragraphText, rawText: result.rawText)
-                        self.textPanel.updateResult(result)
+                        let entry = TextHistoryStore.shared.recordOCR(
+                            sourceText: result.paragraphText,
+                            rawText: result.rawText
+                        )
+                        let historyID = entry?.id ?? ""
+                        if isScreenshotTranslate {
+                            let sessionID = UUID().uuidString
+                            self.textPanel.showScreenshotTranslate(
+                                sessionID: sessionID,
+                                result: result,
+                                historyID: historyID,
+                                sourceLang: "auto",
+                                targetLang: ""
+                            )
+                            self.translateHandler?(TranslateEvent(
+                                kind: "ocr_translate",
+                                sessionID: sessionID,
+                                text: self.textPanel.currentText,
+                                sourceLang: "auto",
+                                targetLang: "",
+                                historyID: historyID,
+                                serviceID: "",
+                                strategy: ""
+                            ))
+                        } else {
+                            self.textPanel.updateResult(result)
+                            self.textPanel.setCurrentHistoryID(historyID)
+                        }
                     }
                 } catch {
                     if !Task.isCancelled {
@@ -231,6 +280,86 @@ final class CaptureService: Service {
         alert.informativeText = detail
         alert.addButton(withTitle: "好")
         alert.runModal()
+    }
+
+    func setTranslateHandler(handler: @escaping @Sendable (TranslateEvent) -> Void) {
+        translateHandler = handler
+    }
+
+    func configureTranslatePanel(prefs: TranslatePanelPrefs) {
+        textPanel.configureTranslatePanel(prefs)
+    }
+
+    func openTranslatePanel(sessionID: String, text: String, sourceLang: String, targetLang: String, focusInput: Bool) {
+        textPanel.showTranslate(
+            sessionID: sessionID,
+            text: text,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            focusInput: focusInput
+        )
+    }
+
+    func setTranslateMeta(sessionID: String, detectedLang: String, resolvedTarget: String, historyID: String, starred: Bool) {
+        textPanel.setTranslateMeta(
+            sessionID: sessionID,
+            detectedLang: detectedLang,
+            resolvedTarget: resolvedTarget,
+            historyID: historyID,
+            starred: starred
+        )
+    }
+
+    func updateTranslateSections(sessionID: String, sections: [TranslateSection]) {
+        let mapped = sections.map {
+            TextPanelResultSection(
+                id: $0.id,
+                title: $0.title,
+                body: $0.body,
+                isStreaming: $0.isStreaming,
+                isError: $0.isError,
+                strategy: $0.strategy,
+                collapsed: $0.collapsed,
+                idle: $0.idle
+            )
+        }
+        textPanel.updateTranslateSections(sessionID: sessionID, sections: mapped)
+    }
+
+    func grabSelectedText() async throws -> String {
+        try await SelectionGrabber.grabSelectedText()
+    }
+
+    func keychainGet(account: String) throws -> String {
+        try KeychainHelper.get(account: account)
+    }
+
+    func keychainSet(account: String, value: String) throws {
+        try KeychainHelper.set(account: account, value: value)
+    }
+
+    func keychainDelete(account: String) throws {
+        try KeychainHelper.delete(account: account)
+    }
+
+    func appleTranslateAvailable() -> Bool {
+        AppleTranslator.isAvailable()
+    }
+
+    func appleTranslate(text: String, sourceLang: String, targetLang: String) async throws -> String {
+        try await AppleTranslator.translate(text: text, sourceLang: sourceLang, targetLang: targetLang)
+    }
+
+    func speakOffline(text: String, lang: String, rate: Double) {
+        SpeechPlayer.shared.speakOffline(text: text, lang: lang, rate: rate)
+    }
+
+    func playAudioData(data: Data) throws {
+        try SpeechPlayer.shared.playAudioData(data)
+    }
+
+    func stopSpeaking() {
+        SpeechPlayer.shared.stop()
     }
 
     func shutdown() {

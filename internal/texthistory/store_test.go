@@ -173,3 +173,93 @@ func TestFilter(t *testing.T) {
 		t.Fatalf("expected entry 2 for result text query, got %+v", byResult)
 	}
 }
+
+func TestRecordTranslationAndMaxEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "text_history.json")
+
+	recorded, err := RecordTranslation(path, Entry{
+		SourceText: "hello",
+		SourceLang: "en",
+		TargetLang: "zh-Hans",
+		Results: []ResultItem{
+			{ServiceID: "apple", ServiceName: "系统翻译", Text: "你好"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RecordTranslation failed: %v", err)
+	}
+	if recorded.ID == "" || recorded.CreatedAt <= 0 || recorded.Kind != "translate" {
+		t.Fatalf("unexpected recorded defaults: %+v", recorded)
+	}
+
+	// Seed 1000 entries where the oldest is starred, then record one more.
+	seed := make([]Entry, maxEntries)
+	for i := range seed {
+		seed[i] = Entry{
+			ID:        "seed-" + string(rune('a'+i%26)),
+			CreatedAt: int64(2000 - i),
+			Kind:      "ocr",
+		}
+	}
+	seed[maxEntries-1].ID = "oldest-starred"
+	seed[maxEntries-1].Starred = true
+	if err := Save(path, seed); err != nil {
+		t.Fatalf("Save seed failed: %v", err)
+	}
+
+	if _, err := RecordTranslation(path, Entry{ID: "newest", SourceText: "new"}); err != nil {
+		t.Fatalf("RecordTranslation over cap failed: %v", err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(got) != maxEntries {
+		t.Fatalf("expected %d entries, got %d", maxEntries, len(got))
+	}
+	if got[0].ID != "newest" {
+		t.Fatalf("expected newest entry first, got %s", got[0].ID)
+	}
+	foundStarred := false
+	for _, e := range got {
+		if e.ID == "oldest-starred" {
+			foundStarred = true
+			break
+		}
+	}
+	if !foundStarred {
+		t.Fatalf("expected starred entry to be preserved when trimming")
+	}
+}
+
+func TestUpgradeOCRToTranslate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "text_history.json")
+	if err := Save(path, sampleEntries()); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	if _, ok, err := UpgradeOCRToTranslate(path, "", "en", "zh-Hans", nil); err != nil || ok {
+		t.Fatalf("expected empty id to return (false, nil), got ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := UpgradeOCRToTranslate(path, "missing", "en", "zh-Hans", nil); err != nil || ok {
+		t.Fatalf("expected missing id to return (false, nil), got ok=%v err=%v", ok, err)
+	}
+
+	updated, ok, err := UpgradeOCRToTranslate(path, "1", "en", "zh-Hans", []ResultItem{
+		{ServiceID: "apple", ServiceName: "系统翻译", Text: "你好世界"},
+	})
+	if err != nil || !ok {
+		t.Fatalf("UpgradeOCRToTranslate failed: ok=%v err=%v", ok, err)
+	}
+	if updated.Kind != "ocr_translate" || updated.SourceLang != "en" || updated.TargetLang != "zh-Hans" || len(updated.Results) != 1 {
+		t.Fatalf("unexpected upgraded entry: %+v", updated)
+	}
+
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if reloaded[0].Kind != "ocr_translate" || reloaded[0].Results[0].Text != "你好世界" {
+		t.Fatalf("persisted upgrade mismatch: %+v", reloaded[0])
+	}
+}

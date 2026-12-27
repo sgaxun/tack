@@ -11,6 +11,9 @@ struct TextPanelResultSection: Identifiable, Equatable {
     var body: String
     var isStreaming: Bool
     var isError: Bool
+    var strategy: String = "normal"
+    var collapsed: Bool = false
+    var idle: Bool = false
 }
 
 private enum PanelTheme {
@@ -21,9 +24,13 @@ private enum PanelTheme {
 
 private final class UnifiedTextPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    var isTranslateMode: Bool = false
     var onCancel: (() -> Void)?
     var onCopySelectionOrAll: (() -> Void)?
     var onCopyAll: (() -> Void)?
+    var onSubmitTranslate: (() -> Void)?
+    var onAdjustFontSize: ((CGFloat) -> Void)?
+    var onResetFontSize: (() -> Void)?
 
     override func cancelOperation(_ sender: Any?) {
         onCancel?()
@@ -41,6 +48,18 @@ private final class UnifiedTextPanel: NSPanel {
                 cancelOperation(nil)
                 return
             }
+            if isTranslateMode,
+               (event.keyCode == 36 || event.keyCode == 76),
+               firstResponder is NSTextView,
+               (firstResponder as? NSTextView)?.hasMarkedText() != true {
+                if flags == .command || (!flags.contains(.shift) && !flags.contains(.control) && !flags.contains(.option)) {
+                    onSubmitTranslate?()
+                    return
+                }
+            } else if flags == .command, (event.keyCode == 36 || event.keyCode == 76) {
+                onSubmitTranslate?()
+                return
+            }
             if flags == .command, key == "w" {
                 cancelOperation(nil)
                 return
@@ -53,12 +72,28 @@ private final class UnifiedTextPanel: NSPanel {
                 onCopySelectionOrAll?()
                 return
             }
+            if isTranslateMode, (flags == .command || flags == [.command, .shift]) {
+                if key == "=" || key == "+" {
+                    onAdjustFontSize?(1)
+                    return
+                }
+                if key == "-" {
+                    onAdjustFontSize?(-1)
+                    return
+                }
+                if key == "0" {
+                    onResetFontSize?()
+                    return
+                }
+            }
         }
         super.sendEvent(event)
     }
 }
 
 private final class PanelSurfaceView: NSVisualEffectView {
+    var translateCharcoalMode: Bool = false { didSet { refreshBorder() } }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         refreshBorder()
@@ -71,13 +106,25 @@ private final class PanelSurfaceView: NSVisualEffectView {
 
     private func refreshBorder() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.borderWidth = 1
-            layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            if translateCharcoalMode {
+                state = .inactive
+                layer?.backgroundColor = isDark
+                    ? NSColor(srgbRed: 0.11, green: 0.11, blue: 0.118, alpha: 0.98).cgColor
+                    : NSColor.windowBackgroundColor.cgColor
+                layer?.borderWidth = 1
+                layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            } else {
+                state = .active
+                layer?.backgroundColor = NSColor.clear.cgColor
+                layer?.borderWidth = 1
+                layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
+            }
         }
     }
 }
 
-private final class HairlineBoxView: NSView {
+private class HairlineBoxView: NSView {
     var fillColorProvider: () -> NSColor = { .clear }
     var borderColorProvider: () -> NSColor = { NSColor.separatorColor.withAlphaComponent(0.6) }
 
@@ -94,8 +141,14 @@ private final class HairlineBoxView: NSView {
     func refreshColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = fillColorProvider().cgColor
-            layer?.borderWidth = 1
-            layer?.borderColor = borderColorProvider().cgColor
+            let border = borderColorProvider()
+            if border.alphaComponent <= 0.001 {
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
+            } else {
+                layer?.borderWidth = 1
+                layer?.borderColor = border.cgColor
+            }
         }
     }
 }
@@ -104,12 +157,14 @@ private final class PanelIconButton: NSButton {
     private var tracking: NSTrackingArea?
     private var isHovered = false { didSet { refreshAppearance() } }
     var isActiveState = false { didSet { refreshAppearance() } }
+    var useIconOnlyActive = false { didSet { refreshAppearance() } }
     var activeTint: NSColor = PanelTheme.skyBlue { didSet { refreshAppearance() } }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         isBordered = false
+        focusRingType = .none
         title = ""
         imagePosition = .imageOnly
         layer?.cornerRadius = 6
@@ -148,7 +203,11 @@ private final class PanelIconButton: NSButton {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if isActiveState {
                 contentTintColor = activeTint
-                layer?.backgroundColor = activeTint.withAlphaComponent(isHovered ? 0.22 : 0.14).cgColor
+                if useIconOnlyActive {
+                    layer?.backgroundColor = isHovered ? NSColor.labelColor.withAlphaComponent(0.08).cgColor : NSColor.clear.cgColor
+                } else {
+                    layer?.backgroundColor = activeTint.withAlphaComponent(isHovered ? 0.22 : 0.14).cgColor
+                }
             } else {
                 contentTintColor = isHovered ? .labelColor : .secondaryLabelColor
                 layer?.backgroundColor = isHovered ? NSColor.labelColor.withAlphaComponent(0.08).cgColor : NSColor.clear.cgColor
@@ -161,6 +220,7 @@ private final class PanelPillButton: NSButton {
     private var tracking: NSTrackingArea?
     private var isHovered = false { didSet { refreshAppearance() } }
     var isActiveToggle = false { didSet { refreshAppearance() } }
+    var isBorderlessLinkStyle = false { didSet { refreshAppearance() } }
 
     var symbolName: String?
     var symbolPointSize: CGFloat = 10.5
@@ -171,6 +231,7 @@ private final class PanelPillButton: NSButton {
         super.init(frame: frameRect)
         wantsLayer = true
         isBordered = false
+        focusRingType = .none
         font = .systemFont(ofSize: 12, weight: .medium)
         layer?.cornerRadius = 7
         translatesAutoresizingMaskIntoConstraints = false
@@ -237,6 +298,11 @@ private final class PanelPillButton: NSButton {
                 layer?.backgroundColor = PanelTheme.skyBlue.withAlphaComponent(isHovered ? 0.22 : 0.16).cgColor
                 layer?.borderWidth = 1
                 layer?.borderColor = PanelTheme.skyBlue.withAlphaComponent(0.32).cgColor
+            } else if isBorderlessLinkStyle {
+                textColor = isHovered ? .labelColor : .secondaryLabelColor
+                layer?.backgroundColor = isHovered ? NSColor.labelColor.withAlphaComponent(0.06).cgColor : NSColor.clear.cgColor
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
             } else {
                 textColor = isHovered ? .labelColor : .secondaryLabelColor
                 layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isHovered ? 0.12 : 0.07).cgColor
@@ -698,12 +764,472 @@ private final class PanelDropdownMenu {
     }
 }
 
+private enum ServiceBadgeStyle {
+    static func resolve(for id: String) -> (symbol: String, color: NSColor) {
+        let lower = id.lowercased()
+        if lower.contains("apple") {
+            return ("globe", .systemBlue)
+        } else if lower.contains("chatgpt") || lower.contains("openai") {
+            return ("sparkles", NSColor(srgbRed: 0.06, green: 0.64, blue: 0.50, alpha: 1.0))
+        } else if lower.contains("deepseek") {
+            return ("waveform", .systemIndigo)
+        } else if lower.contains("deepl") {
+            return ("arrow.left.arrow.right", NSColor(srgbRed: 0.06, green: 0.24, blue: 0.42, alpha: 1.0))
+        } else {
+            return ("text.bubble", NSColor.secondaryLabelColor.withAlphaComponent(0.6))
+        }
+    }
+}
+
+private final class HeaderHoverView: NSView {
+    private var tracking: NSTrackingArea?
+    var onHoverChanged: ((Bool) -> Void)?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
+}
+
+@MainActor
+private final class SectionCardView: HairlineBoxView {
+    private let headerView = HeaderHoverView()
+    private let badgeView = NSView()
+    private let badgeIcon = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let streamingLabel = NSTextField(labelWithString: "…")
+    private let headerRightStack = NSStackView()
+    private let strategyButton = PanelIconButton()
+    private let retryButton = PanelIconButton()
+    private let chevronView = NSImageView()
+    private let bodyLabel = NSTextField(wrappingLabelWithString: "")
+    private let footerStack = NSStackView()
+    private let speakButton = PanelIconButton()
+    private let copyButton = PanelIconButton()
+    private let camelButton = PanelIconButton()
+    private let snakeButton = PanelIconButton()
+
+    private var footerBottomConstraint: NSLayoutConstraint?
+    private var bodyBottomConstraint: NSLayoutConstraint?
+    private var headerBottomConstraint: NSLayoutConstraint?
+
+    private let sectionID: String
+    private var currentBody: String = ""
+    private var currentStrategy: String = "normal"
+    private var currentIdle: Bool = false
+    private var currentIsError: Bool = false
+    private(set) var isCollapsed: Bool = true
+    private var userToggledCollapse: Bool = false
+
+    var onSpeak: ((String) -> Void)?
+    var onCopy: ((String) -> Void)?
+    var onTriggerService: ((String) -> Void)?
+    var onSetStrategy: ((String, String) -> Void)?
+    var onSetCollapsed: ((String, Bool) -> Void)?
+    var onToggleCollapse: (() -> Void)?
+
+    init(
+        section: TextPanelResultSection,
+        fontSize: CGFloat,
+        onSpeak: @escaping (String) -> Void,
+        onCopy: @escaping (String) -> Void,
+        onTriggerService: @escaping (String) -> Void,
+        onSetStrategy: @escaping (String, String) -> Void,
+        onSetCollapsed: @escaping (String, Bool) -> Void,
+        onToggleCollapse: @escaping () -> Void
+    ) {
+        self.sectionID = section.id
+        self.onSpeak = onSpeak
+        self.onCopy = onCopy
+        self.onTriggerService = onTriggerService
+        self.onSetStrategy = onSetStrategy
+        self.onSetCollapsed = onSetCollapsed
+        self.onToggleCollapse = onToggleCollapse
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        translatesAutoresizingMaskIntoConstraints = false
+
+        headerView.translatesAutoresizingMaskIntoConstraints = false
+        let click = NSClickGestureRecognizer(target: self, action: #selector(headerClicked))
+        headerView.addGestureRecognizer(click)
+        headerView.onHoverChanged = { [weak self] hovered in
+            self?.strategyButton.alphaValue = hovered ? 1 : 0
+        }
+
+        badgeView.wantsLayer = true
+        badgeView.layer?.cornerRadius = 5
+        badgeView.translatesAutoresizingMaskIntoConstraints = false
+
+        badgeIcon.translatesAutoresizingMaskIntoConstraints = false
+        badgeIcon.contentTintColor = .white
+        badgeView.addSubview(badgeIcon)
+
+        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        streamingLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        streamingLabel.textColor = .secondaryLabelColor
+        streamingLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        configureActionButton(strategyButton, symbol: "slider.horizontal.3", title: "服务策略", action: #selector(strategyClicked(_:)))
+        strategyButton.alphaValue = 0
+        configureActionButton(retryButton, symbol: "arrow.clockwise", title: "重试", action: #selector(retryClicked))
+        retryButton.isHidden = true
+
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+        chevronView.contentTintColor = .tertiaryLabelColor
+
+        headerRightStack.orientation = .horizontal
+        headerRightStack.spacing = 4
+        headerRightStack.alignment = .centerY
+        headerRightStack.translatesAutoresizingMaskIntoConstraints = false
+        headerRightStack.addArrangedSubview(strategyButton)
+        headerRightStack.addArrangedSubview(retryButton)
+        headerRightStack.addArrangedSubview(chevronView)
+
+        headerView.addSubview(badgeView)
+        headerView.addSubview(titleLabel)
+        headerView.addSubview(streamingLabel)
+        headerView.addSubview(headerRightStack)
+
+        bodyLabel.font = .systemFont(ofSize: fontSize)
+        bodyLabel.isSelectable = true
+        bodyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        configureActionButton(speakButton, symbol: "speaker.wave.2", title: "朗读译文", action: #selector(speakClicked))
+        configureActionButton(copyButton, symbol: "doc.on.doc", title: "复制译文", action: #selector(copyClicked))
+        configureBadgedCopyButton(camelButton, letter: "C", title: "复制为 camelCase", action: #selector(camelClicked))
+        configureBadgedCopyButton(snakeButton, letter: "S", title: "复制为 snake_case", action: #selector(snakeClicked))
+
+        footerStack.orientation = .horizontal
+        footerStack.spacing = 4
+        footerStack.alignment = .centerY
+        footerStack.translatesAutoresizingMaskIntoConstraints = false
+        for view in [speakButton, copyButton, camelButton, snakeButton] {
+            footerStack.addArrangedSubview(view)
+        }
+
+        addSubview(headerView)
+        addSubview(bodyLabel)
+        addSubview(footerStack)
+
+        NSLayoutConstraint.activate([
+            headerView.topAnchor.constraint(equalTo: topAnchor),
+            headerView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerView.heightAnchor.constraint(equalToConstant: 36),
+
+            badgeView.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 10),
+            badgeView.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            badgeView.widthAnchor.constraint(equalToConstant: 20),
+            badgeView.heightAnchor.constraint(equalToConstant: 20),
+
+            badgeIcon.centerXAnchor.constraint(equalTo: badgeView.centerXAnchor),
+            badgeIcon.centerYAnchor.constraint(equalTo: badgeView.centerYAnchor),
+            badgeIcon.widthAnchor.constraint(equalToConstant: 12),
+            badgeIcon.heightAnchor.constraint(equalToConstant: 12),
+
+            titleLabel.leadingAnchor.constraint(equalTo: badgeView.trailingAnchor, constant: 8),
+            titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            streamingLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 4),
+            streamingLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            streamingLabel.trailingAnchor.constraint(lessThanOrEqualTo: headerRightStack.leadingAnchor, constant: -6),
+
+            chevronView.widthAnchor.constraint(equalToConstant: 12),
+            chevronView.heightAnchor.constraint(equalToConstant: 12),
+
+            headerRightStack.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -10),
+            headerRightStack.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            bodyLabel.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 2),
+            bodyLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            bodyLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+
+            footerStack.topAnchor.constraint(equalTo: bodyLabel.bottomAnchor, constant: 6),
+            footerStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            footerStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -10),
+            footerStack.heightAnchor.constraint(equalToConstant: 22)
+        ])
+
+        headerBottomConstraint = headerView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        footerBottomConstraint = footerStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8)
+        bodyBottomConstraint = bodyLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10)
+
+        configureBadge(for: section.id)
+        update(section, fontSize: fontSize)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func configureActionButton(_ button: PanelIconButton, symbol: String, title: String, action: Selector) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .regular)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?.withSymbolConfiguration(cfg)
+        button.setAccessibilityLabel(title)
+        button.toolTip = title
+        button.target = self
+        button.action = action
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 22),
+            button.heightAnchor.constraint(equalToConstant: 22)
+        ])
+    }
+
+    private func configureBadgedCopyButton(_ button: PanelIconButton, letter: String, title: String, action: Selector) {
+        button.imagePosition = .imageOnly
+        button.image = Self.makeCopyBadgedIcon(letter: letter)
+        button.setAccessibilityLabel(title)
+        button.toolTip = title
+        button.target = self
+        button.action = action
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 22),
+            button.heightAnchor.constraint(equalToConstant: 22)
+        ])
+    }
+
+    private static func makeCopyBadgedIcon(letter: String) -> NSImage {
+        let size = NSSize(width: 15, height: 15)
+        let img = NSImage(size: size, flipped: false) { _ in
+            NSColor.black.setStroke()
+
+            // Back offset sheet (top-left L-shape matching doc.on.doc)
+            let back = NSBezierPath()
+            back.lineWidth = 1.25
+            back.lineCapStyle = .round
+            back.lineJoinStyle = .round
+            back.move(to: NSPoint(x: 2.3, y: 4.5))
+            back.line(to: NSPoint(x: 2.3, y: 11.7))
+            back.curve(
+                to: NSPoint(x: 3.9, y: 13.3),
+                controlPoint1: NSPoint(x: 2.3, y: 12.6),
+                controlPoint2: NSPoint(x: 3.0, y: 13.3)
+            )
+            back.line(to: NSPoint(x: 9.8, y: 13.3))
+            back.stroke()
+
+            // Front rounded sheet
+            let frontRect = NSRect(x: 4.6, y: 1.7, width: 8.2, height: 9.6)
+            let front = NSBezierPath(roundedRect: frontRect, xRadius: 1.7, yRadius: 1.7)
+            front.lineWidth = 1.25
+            front.lineCapStyle = .round
+            front.lineJoinStyle = .round
+            front.stroke()
+
+            // Centered letter inside front sheet
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 7.0, weight: .semibold),
+                .foregroundColor: NSColor.black
+            ]
+            let str = letter as NSString
+            let textSize = str.size(withAttributes: attrs)
+            let textOrigin = NSPoint(
+                x: frontRect.midX - textSize.width / 2,
+                y: frontRect.midY - textSize.height / 2 + 0.2
+            )
+            str.draw(at: textOrigin, withAttributes: attrs)
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
+    private func configureBadge(for id: String) {
+        let style = ServiceBadgeStyle.resolve(for: id)
+        badgeView.layer?.backgroundColor = style.color.cgColor
+        let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        badgeIcon.image = NSImage(systemSymbolName: style.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }
+
+    func setFontSize(_ fontSize: CGFloat) {
+        bodyLabel.font = .systemFont(ofSize: fontSize)
+    }
+
+    func update(_ section: TextPanelResultSection, fontSize: CGFloat) {
+        currentBody = section.body
+        currentStrategy = section.strategy.isEmpty ? "normal" : section.strategy
+        currentIdle = section.idle
+        let isError = section.isError
+        currentIsError = isError
+        fillColorProvider = {
+            if isError {
+                return NSColor.systemRed.withAlphaComponent(0.10)
+            }
+            let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark ? NSColor.white.withAlphaComponent(0.065) : NSColor.black.withAlphaComponent(0.045)
+        }
+        borderColorProvider = {
+            isError ? NSColor.systemRed.withAlphaComponent(0.22) : .clear
+        }
+
+        titleLabel.stringValue = section.title
+        titleLabel.textColor = isError ? .systemRed : .labelColor
+        bodyLabel.stringValue = section.body
+        bodyLabel.textColor = isError ? .systemRed : .labelColor
+        bodyLabel.font = .systemFont(ofSize: fontSize)
+
+        let hasBody = !section.body.isEmpty
+        let readySuccess = hasBody && !isError && !section.isStreaming
+        let isIdentifier = readySuccess && TextPanel.isShortEnglishIdentifierCandidate(section.body)
+
+        retryButton.isHidden = !isError
+        camelButton.isHidden = !isIdentifier
+        snakeButton.isHidden = !isIdentifier
+        speakButton.isHidden = !hasBody || isError
+        copyButton.isHidden = !hasBody
+
+        let isIdle = section.idle || (section.body.isEmpty && !section.isStreaming && !section.isError)
+        if !userToggledCollapse {
+            isCollapsed = section.collapsed || isIdle
+        }
+        applyCollapseState(isStreaming: section.isStreaming)
+        refreshColors()
+    }
+
+    private func applyCollapseState(isStreaming: Bool = false) {
+        bodyLabel.isHidden = isCollapsed
+        let showFooter = !isCollapsed && !currentBody.isEmpty && !currentIsError
+        footerStack.isHidden = !showFooter
+        streamingLabel.isHidden = !isStreaming
+        streamingLabel.stringValue = isCollapsed ? "•••••" : "…"
+        if isCollapsed {
+            footerBottomConstraint?.isActive = false
+            bodyBottomConstraint?.isActive = false
+            headerBottomConstraint?.isActive = true
+        } else if showFooter {
+            headerBottomConstraint?.isActive = false
+            bodyBottomConstraint?.isActive = false
+            footerBottomConstraint?.isActive = true
+        } else {
+            headerBottomConstraint?.isActive = false
+            footerBottomConstraint?.isActive = false
+            bodyBottomConstraint?.isActive = true
+        }
+        let cfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        let symbol = isCollapsed ? "chevron.left" : "chevron.down"
+        chevronView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }
+
+    @objc private func headerClicked() {
+        userToggledCollapse = true
+        isCollapsed.toggle()
+        applyCollapseState()
+        if !isCollapsed && currentIdle {
+            onTriggerService?(sectionID)
+        } else if currentStrategy == "remember_collapse" {
+            onSetCollapsed?(sectionID, isCollapsed)
+        }
+        onToggleCollapse?()
+    }
+
+    @objc private func strategyClicked(_ sender: NSButton) {
+        let menu = NSMenu()
+        let options: [(title: String, strategy: String)] = [
+            ("普通模式（每次都翻译）", "normal"),
+            ("记住折叠状态（折叠后不会自动翻译，点击展开触发翻译并消耗用量）", "remember_collapse"),
+            ("总是折叠（不会自动翻译，点击展开触发一次翻译并消耗用量）", "always_collapse"),
+            ("隐藏并钉到语言切换栏（不会自动翻译，点击图标触发一次翻译并消耗用量）", "pin_to_bar")
+        ]
+        for opt in options {
+            let item = NSMenuItem(title: opt.title, action: #selector(strategyMenuSelected(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = opt.strategy
+            item.state = (currentStrategy == opt.strategy) ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let disableItem = NSMenuItem(title: "彻底关闭", action: #selector(strategyMenuSelected(_:)), keyEquivalent: "")
+        disableItem.target = self
+        disableItem.representedObject = "disabled"
+        disableItem.state = (currentStrategy == "disabled") ? .on : .off
+        menu.addItem(disableItem)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+    }
+
+    @objc private func strategyMenuSelected(_ sender: NSMenuItem) {
+        guard let strategy = sender.representedObject as? String else { return }
+        currentStrategy = strategy
+        onSetStrategy?(sectionID, strategy)
+    }
+
+    @objc private func retryClicked() {
+        onTriggerService?(sectionID)
+    }
+
+    @objc private func camelClicked() {
+        guard !currentBody.isEmpty else { return }
+        onCopy?(TextPanel.toCamelCase(currentBody))
+    }
+
+    @objc private func snakeClicked() {
+        guard !currentBody.isEmpty else { return }
+        onCopy?(TextPanel.toSnakeCase(currentBody))
+    }
+
+    @objc private func speakClicked() {
+        guard !currentBody.isEmpty else { return }
+        onSpeak?(currentBody)
+    }
+
+    @objc private func copyClicked() {
+        guard !currentBody.isEmpty else { return }
+        onCopy?(currentBody)
+    }
+}
+
 @MainActor
 final class TextPanel: NSObject, NSTextViewDelegate {
     static let autoCopyKey = "tack.capture.qr.autoCopy"
     static let formatKey = "tack.capture.qr.format"
     static let showImageKey = "tack.capture.ocr.showImage"
     static let smartParagraphKey = "tack.capture.ocr.smartParagraph"
+    static let targetLangKey = "tack.capture.translate.targetLang"
+
+    static let sourceLanguages: [(code: String, name: String)] = [
+        ("auto", "自动检测"),
+        ("zh-Hans", "简体中文"),
+        ("zh-Hant", "繁體中文"),
+        ("en", "English"),
+        ("ja", "日本語"),
+        ("ko", "한국어"),
+        ("fr", "Français"),
+        ("de", "Deutsch"),
+        ("es", "Español"),
+        ("ru", "Русский")
+    ]
+
+    static let targetLanguages: [(code: String, name: String)] = [
+        ("auto", "自动选择"),
+        ("zh-Hans", "简体中文"),
+        ("zh-Hant", "繁體中文"),
+        ("en", "English"),
+        ("ja", "日本語"),
+        ("ko", "한국어"),
+        ("fr", "Français"),
+        ("de", "Deutsch"),
+        ("es", "Español"),
+        ("ru", "Русский")
+    ]
 
     private let panel = UnifiedTextPanel(
         contentRect: NSRect(x: 0, y: 0, width: 500, height: 240),
@@ -715,11 +1241,22 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     private let heading = NSTextField(labelWithString: "文字识别")
     private let ocrBadgeView = HairlineBoxView()
     private let ocrBadgeLabel = NSTextField(labelWithString: "OCR")
+    private let titleGroup = NSStackView()
+    private let translatePinButton = PanelIconButton()
+    private let starButton = PanelIconButton()
     private let historyButton = PanelIconButton()
+    private let screenshotTranslateButton = PanelIconButton()
     private let imageToggleButton = PanelIconButton()
     private let pinButton = PanelIconButton()
     private let settingsButton = PanelIconButton()
     private let closeButton = PanelIconButton()
+
+    private let headerBar = NSView()
+    private let languageBar = HairlineBoxView()
+    private let sourceLangButton = PanelPillButton()
+    private let swapLangButton = PanelIconButton()
+    private let targetLangButton = PanelPillButton()
+    private let pinnedBarStack = NSStackView()
 
     private let sourceSplitStack = NSStackView()
     private let imageContainer = HairlineBoxView()
@@ -727,15 +1264,30 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     private let textContainer = HairlineBoxView()
     private let scroll = NSScrollView()
     private let textView = NSTextView()
+    private let inputPlaceholderLabel = NSTextField(labelWithString: "输入要翻译的文本，按 Enter 翻译…")
+    private let inputInlineBar = NSView()
+    private let inputSpeakButton = PanelIconButton()
+    private let inputCopyButton = PanelIconButton()
+    private let inlineProcessButton = PanelIconButton()
+    private let inlineOCRPill = HairlineBoxView()
+    private let inlineOCRPillLabel = NSTextField(labelWithString: "OCR")
+    private let inputClearButton = PanelIconButton()
+    private let detectedLangPill = HairlineBoxView()
+    private let detectedLangLabel = NSTextField(labelWithString: "")
+    private let inlineStatusLabel = NSTextField(labelWithString: "")
+    private let inlineMetaLabel = NSTextField(labelWithString: "0 字 · 0 行")
+    private let inlineTranslateButton = PanelPillButton()
     private let loadingOverlay = NSView()
     private let loadingSpinner = NSProgressIndicator()
     private let loadingLabel = NSTextField(labelWithString: "正在识别文字…")
 
+    private let toolbar = NSView()
     private let statsLabel = NSTextField(labelWithString: "0 字 · 0 行")
     private let statusLabel = NSTextField(labelWithString: "")
     private let linkButton = PanelPillButton()
     private let smartParagraphButton = PanelPillButton()
     private let processButton = PanelPillButton()
+    private let translateButton = PanelPillButton()
     private let rescanButton = PanelIconButton()
     private let copySplitView = PrimarySplitCopyView()
 
@@ -743,6 +1295,13 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     private let resultDivider = NSBox()
     private let resultStack = NSStackView()
 
+    private var scrollBottomToContainer: NSLayoutConstraint?
+    private var scrollBottomToInlineBar: NSLayoutConstraint?
+    private var sourceBottomToContent: NSLayoutConstraint?
+    private var sourceBottomToToolbar: NSLayoutConstraint?
+    private var sourceBottomToLangBar: NSLayoutConstraint?
+    private var langBarBottomToContent: NSLayoutConstraint?
+    private var langBarBottomToResult: NSLayoutConstraint?
     private var toolbarBottomToContent: NSLayoutConstraint?
     private var toolbarBottomToResult: NSLayoutConstraint?
 
@@ -756,7 +1315,24 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     private(set) var isLoading: Bool = false
     private(set) var isPinned: Bool = false
     private(set) var resultSections: [TextPanelResultSection] = []
+    private(set) var currentSessionID: String = ""
+    private(set) var currentHistoryID: String = ""
+    private(set) var currentSourceLang: String = "auto"
+    private(set) var currentTargetLang: String = "auto"
+    private(set) var isStarred: Bool = false
+    private(set) var detectedLang: String = ""
+    private(set) var fontSize: CGFloat = 13.5
 
+    private var selectionWindowLocation: String = "cursor"
+    private var inputWindowLocation: String = "center"
+    private var pinStaysInSpace: Bool = false
+    private var lastTranslateOrigin: NSPoint?
+    private var isInputTranslateSession: Bool = false
+    private var lastShownAt: Date = .distantPast
+
+    var onTranslateEvent: ((TranslateEvent) -> Void)?
+
+    private var sectionCardMap: [String: SectionCardView] = [:]
     private var image: CGImage?
     private var lastResult: OCRRecognitionResult?
     private var retry: ((CGImage) -> Void)?
@@ -784,11 +1360,14 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         self.historyStore = historyStore
         self.showImage = defaults.bool(forKey: Self.showImageKey)
         self.smartParagraph = defaults.object(forKey: Self.smartParagraphKey) as? Bool ?? true
+        self.currentTargetLang = defaults.string(forKey: Self.targetLangKey) ?? "auto"
         super.init()
         configurePanel()
         configureLayout()
         applyImagePaneVisibility(resizePanel: false)
         applySmartParagraphAppearance()
+        applyLanguageTitles()
+        applyModeVisibility()
         applyResultSectionsVisibility()
     }
 
@@ -816,6 +1395,9 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         panel.onCancel = { [weak self] in self?.hide() }
         panel.onCopyAll = { [weak self] in self?.copyFullText() }
         panel.onCopySelectionOrAll = { [weak self] in self?.copySelectionOrAll() }
+        panel.onSubmitTranslate = { [weak self] in self?.submitTranslateFromKeyboard() }
+        panel.onAdjustFontSize = { [weak self] delta in self?.adjustFontSize(delta: delta) }
+        panel.onResetFontSize = { [weak self] in self?.resetFontSize() }
 
         let visualEffect = PanelSurfaceView(frame: panel.contentRect(forFrameRect: panel.frame))
         visualEffect.material = .menu
@@ -832,7 +1414,6 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         guard let content = panel.contentView else { return }
 
         // 1. Header Bar
-        let headerBar = NSView()
         headerBar.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(headerBar)
 
@@ -858,32 +1439,44 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             ocrBadgeLabel.bottomAnchor.constraint(equalTo: ocrBadgeView.bottomAnchor, constant: -2)
         ])
 
-        let titleGroup = NSStackView(views: [heading, ocrBadgeView])
+        titleGroup.addArrangedSubview(heading)
+        titleGroup.addArrangedSubview(ocrBadgeView)
         titleGroup.orientation = .horizontal
         titleGroup.spacing = 6
         titleGroup.alignment = .centerY
         titleGroup.translatesAutoresizingMaskIntoConstraints = false
         headerBar.addSubview(titleGroup)
 
+        configureIconButton(translatePinButton, symbol: "pin", title: "固定窗口", action: #selector(togglePinAction(_:)))
+        translatePinButton.useIconOnlyActive = true
+        translatePinButton.activeTint = .controlAccentColor
+        headerBar.addSubview(translatePinButton)
+
+        configureIconButton(starButton, symbol: "star", title: "收藏", action: #selector(toggleStarAction))
+        starButton.useIconOnlyActive = true
+        starButton.activeTint = .systemOrange
         configureIconButton(historyButton, symbol: "clock.arrow.circlepath", title: "历史记录", action: #selector(historyAction(_:)))
+        configureIconButton(screenshotTranslateButton, symbol: "viewfinder", title: "截图翻译", action: #selector(screenshotTranslateAction))
         configureIconButton(imageToggleButton, symbol: "photo", title: "显示/隐藏原图", action: #selector(toggleImageAction))
         configureIconButton(pinButton, symbol: "pin", title: "固定窗口", action: #selector(togglePinAction(_:)))
         configureIconButton(settingsButton, symbol: "gearshape", title: "设置", action: #selector(settingsAction(_:)))
         configureIconButton(closeButton, symbol: "xmark", title: "关闭", action: #selector(closeAction))
 
-        let headerButtons = NSStackView(views: [historyButton, imageToggleButton, pinButton, settingsButton, closeButton])
+        let headerButtons = NSStackView(views: [imageToggleButton, rescanButton, starButton, historyButton, screenshotTranslateButton, settingsButton, closeButton])
         headerButtons.orientation = .horizontal
         headerButtons.spacing = 4
         headerButtons.translatesAutoresizingMaskIntoConstraints = false
         headerBar.addSubview(headerButtons)
 
         NSLayoutConstraint.activate([
-            headerBar.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            headerBar.topAnchor.constraint(equalTo: content.topAnchor, constant: 10),
             headerBar.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
             headerBar.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
             headerBar.heightAnchor.constraint(equalToConstant: 28),
             titleGroup.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor),
             titleGroup.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+            translatePinButton.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor),
+            translatePinButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
             headerButtons.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor),
             headerButtons.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
             titleGroup.trailingAnchor.constraint(lessThanOrEqualTo: headerButtons.leadingAnchor, constant: -8)
@@ -899,8 +1492,11 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         // Image pane
         imageContainer.wantsLayer = true
         imageContainer.layer?.cornerRadius = 10
-        imageContainer.fillColorProvider = { NSColor.labelColor.withAlphaComponent(0.05) }
-        imageContainer.borderColorProvider = { NSColor.separatorColor.withAlphaComponent(0.6) }
+        imageContainer.fillColorProvider = {
+            let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark ? NSColor.white.withAlphaComponent(0.065) : NSColor.black.withAlphaComponent(0.045)
+        }
+        imageContainer.borderColorProvider = { .clear }
         imageContainer.translatesAutoresizingMaskIntoConstraints = false
 
         preview.imageScaling = .scaleProportionallyUpOrDown
@@ -958,6 +1554,112 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         scroll.documentView = textView
         textContainer.addSubview(scroll)
 
+        inputPlaceholderLabel.font = .systemFont(ofSize: fontSize, weight: .regular)
+        inputPlaceholderLabel.textColor = .placeholderTextColor
+        inputPlaceholderLabel.isHidden = true
+        inputPlaceholderLabel.translatesAutoresizingMaskIntoConstraints = false
+        textContainer.addSubview(inputPlaceholderLabel)
+
+        // Compact inline bar inside bottom of input card (unified .ocr & .translate)
+        inputInlineBar.translatesAutoresizingMaskIntoConstraints = false
+        textContainer.addSubview(inputInlineBar)
+
+        configureIconButton(inputSpeakButton, symbol: "speaker.wave.2", title: "朗读原文", action: #selector(speakSourceTextAction), pointSize: 12)
+        configureIconButton(inputCopyButton, symbol: "doc.on.doc", title: "拷贝原文", action: #selector(copySourceTextAction), pointSize: 12)
+        configureIconButton(inlineProcessButton, symbol: "line.3.horizontal.decrease", title: "文本处理", action: #selector(processAction(_:)), pointSize: 12)
+        configureIconButton(inputClearButton, symbol: "xmark.circle", title: "清空文本", action: #selector(clearSourceTextAction), pointSize: 12)
+        inputSpeakButton.isHidden = true
+        inputCopyButton.isHidden = true
+        inputClearButton.isHidden = true
+
+        inlineOCRPill.wantsLayer = true
+        inlineOCRPill.layer?.cornerRadius = 10
+        inlineOCRPill.fillColorProvider = { NSColor.labelColor.withAlphaComponent(0.06) }
+        inlineOCRPill.borderColorProvider = { .clear }
+        inlineOCRPill.translatesAutoresizingMaskIntoConstraints = false
+
+        inlineOCRPillLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        inlineOCRPillLabel.textColor = .systemBlue
+        inlineOCRPillLabel.translatesAutoresizingMaskIntoConstraints = false
+        inlineOCRPill.addSubview(inlineOCRPillLabel)
+
+        NSLayoutConstraint.activate([
+            inlineOCRPillLabel.leadingAnchor.constraint(equalTo: inlineOCRPill.leadingAnchor, constant: 7),
+            inlineOCRPillLabel.trailingAnchor.constraint(equalTo: inlineOCRPill.trailingAnchor, constant: -7),
+            inlineOCRPillLabel.topAnchor.constraint(equalTo: inlineOCRPill.topAnchor, constant: 2),
+            inlineOCRPillLabel.bottomAnchor.constraint(equalTo: inlineOCRPill.bottomAnchor, constant: -2)
+        ])
+
+        detectedLangPill.wantsLayer = true
+        detectedLangPill.layer?.cornerRadius = 10
+        detectedLangPill.fillColorProvider = { NSColor.labelColor.withAlphaComponent(0.06) }
+        detectedLangPill.borderColorProvider = { .clear }
+        detectedLangPill.isHidden = true
+        detectedLangPill.translatesAutoresizingMaskIntoConstraints = false
+
+        detectedLangLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        detectedLangLabel.textColor = .secondaryLabelColor
+        detectedLangLabel.translatesAutoresizingMaskIntoConstraints = false
+        detectedLangPill.addSubview(detectedLangLabel)
+
+        NSLayoutConstraint.activate([
+            detectedLangLabel.leadingAnchor.constraint(equalTo: detectedLangPill.leadingAnchor, constant: 6),
+            detectedLangLabel.trailingAnchor.constraint(equalTo: detectedLangPill.trailingAnchor, constant: -6),
+            detectedLangLabel.topAnchor.constraint(equalTo: detectedLangPill.topAnchor, constant: 2),
+            detectedLangLabel.bottomAnchor.constraint(equalTo: detectedLangPill.bottomAnchor, constant: -2)
+        ])
+
+        let inlineStack = NSStackView(views: [
+            inputSpeakButton,
+            inputCopyButton,
+            inlineProcessButton,
+            inlineOCRPill,
+            inputClearButton,
+            detectedLangPill
+        ])
+        inlineStack.orientation = .horizontal
+        inlineStack.spacing = 4
+        inlineStack.alignment = .centerY
+        inlineStack.translatesAutoresizingMaskIntoConstraints = false
+        inputInlineBar.addSubview(inlineStack)
+
+        inlineStatusLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        inlineStatusLabel.textColor = .systemGreen
+        inlineStatusLabel.isHidden = true
+        inlineStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        inlineMetaLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        inlineMetaLabel.textColor = .secondaryLabelColor
+        inlineMetaLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        inlineTranslateButton.configure(title: "翻译", symbol: "character.book.closed", trailing: false, symbolSize: 10.5, weight: .medium)
+        inlineTranslateButton.target = self
+        inlineTranslateButton.action = #selector(translateButtonAction)
+        inlineTranslateButton.toolTip = "原地翻译当前文本 (⌘↩)"
+
+        let inlineRightStack = NSStackView(views: [inlineStatusLabel, inlineMetaLabel, inlineTranslateButton])
+        inlineRightStack.orientation = .horizontal
+        inlineRightStack.spacing = 6
+        inlineRightStack.alignment = .centerY
+        inlineRightStack.translatesAutoresizingMaskIntoConstraints = false
+        inputInlineBar.addSubview(inlineRightStack)
+
+        NSLayoutConstraint.activate([
+            inputPlaceholderLabel.topAnchor.constraint(equalTo: textContainer.topAnchor, constant: 10),
+            inputPlaceholderLabel.leadingAnchor.constraint(equalTo: textContainer.leadingAnchor, constant: 15),
+            inputPlaceholderLabel.trailingAnchor.constraint(lessThanOrEqualTo: textContainer.trailingAnchor, constant: -15),
+
+            inputInlineBar.leadingAnchor.constraint(equalTo: textContainer.leadingAnchor, constant: 8),
+            inputInlineBar.trailingAnchor.constraint(equalTo: textContainer.trailingAnchor, constant: -8),
+            inputInlineBar.bottomAnchor.constraint(equalTo: textContainer.bottomAnchor, constant: -6),
+            inputInlineBar.heightAnchor.constraint(equalToConstant: 26),
+            inlineStack.leadingAnchor.constraint(equalTo: inputInlineBar.leadingAnchor),
+            inlineStack.centerYAnchor.constraint(equalTo: inputInlineBar.centerYAnchor),
+            inlineRightStack.trailingAnchor.constraint(equalTo: inputInlineBar.trailingAnchor),
+            inlineRightStack.centerYAnchor.constraint(equalTo: inputInlineBar.centerYAnchor),
+            inlineStack.trailingAnchor.constraint(lessThanOrEqualTo: inlineRightStack.leadingAnchor, constant: -6)
+        ])
+
         // Loading overlay
         loadingOverlay.wantsLayer = true
         loadingOverlay.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.75).cgColor
@@ -984,7 +1686,6 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             scroll.topAnchor.constraint(equalTo: textContainer.topAnchor),
             scroll.leadingAnchor.constraint(equalTo: textContainer.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: textContainer.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: textContainer.bottomAnchor),
 
             loadingOverlay.topAnchor.constraint(equalTo: textContainer.topAnchor),
             loadingOverlay.leadingAnchor.constraint(equalTo: textContainer.leadingAnchor),
@@ -993,6 +1694,10 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             loadingStack.centerXAnchor.constraint(equalTo: loadingOverlay.centerXAnchor),
             loadingStack.centerYAnchor.constraint(equalTo: loadingOverlay.centerYAnchor)
         ])
+
+        scrollBottomToContainer = scroll.bottomAnchor.constraint(equalTo: textContainer.bottomAnchor)
+        scrollBottomToInlineBar = scroll.bottomAnchor.constraint(equalTo: inputInlineBar.topAnchor, constant: -2)
+        scrollBottomToContainer?.isActive = true
 
         sourceSplitStack.addArrangedSubview(imageContainer)
         sourceSplitStack.addArrangedSubview(textContainer)
@@ -1003,8 +1708,7 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             textContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 96)
         ])
 
-        // 3. Source Toolbar
-        let toolbar = NSView()
+        // 3. Source Toolbar (.ocr mode)
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(toolbar)
 
@@ -1037,6 +1741,11 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         processButton.target = self
         processButton.action = #selector(processAction(_:))
 
+        translateButton.configure(title: "翻译", symbol: "character.book.closed", trailing: false, symbolSize: 10.5, weight: .medium)
+        translateButton.target = self
+        translateButton.action = #selector(translateButtonAction)
+        translateButton.toolTip = "翻译当前文本 (⌘↩)"
+
         configureIconButton(rescanButton, symbol: "arrow.clockwise", title: "重新识别", action: #selector(rescanAction), pointSize: 12)
 
         copySplitView.copyButton.target = self
@@ -1044,7 +1753,7 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         copySplitView.formatButton.target = self
         copySplitView.formatButton.action = #selector(formatsAction(_:))
 
-        let rightToolbar = NSStackView(views: [smartParagraphButton, processButton, rescanButton, copySplitView])
+        let rightToolbar = NSStackView(views: [smartParagraphButton, processButton, translateButton, rescanButton, copySplitView])
         rightToolbar.orientation = .horizontal
         rightToolbar.spacing = 6
         rightToolbar.alignment = .centerY
@@ -1060,6 +1769,73 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             rightToolbar.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor),
             rightToolbar.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
             leftToolbar.trailingAnchor.constraint(lessThanOrEqualTo: rightToolbar.leadingAnchor, constant: -8)
+        ])
+
+        // 3b. Full-width rounded Language Bar (.translate mode, between input card and result cards)
+        languageBar.wantsLayer = true
+        languageBar.layer?.cornerRadius = 10
+        languageBar.fillColorProvider = {
+            let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark ? NSColor.white.withAlphaComponent(0.065) : NSColor.black.withAlphaComponent(0.045)
+        }
+        languageBar.borderColorProvider = { .clear }
+        languageBar.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(languageBar)
+
+        sourceLangButton.isBorderlessLinkStyle = true
+        sourceLangButton.configure(title: "自动检测", symbol: "chevron.down", trailing: true, symbolSize: 8.5, weight: .semibold)
+        sourceLangButton.target = self
+        sourceLangButton.action = #selector(sourceLangAction(_:))
+
+        configureIconButton(swapLangButton, symbol: "arrow.left.arrow.right", title: "交换语言", action: #selector(swapLanguagesAction), pointSize: 11)
+
+        targetLangButton.isBorderlessLinkStyle = true
+        targetLangButton.configure(title: "自动选择", symbol: "chevron.down", trailing: true, symbolSize: 8.5, weight: .semibold)
+        targetLangButton.target = self
+        targetLangButton.action = #selector(targetLangAction(_:))
+
+        pinnedBarStack.orientation = .horizontal
+        pinnedBarStack.spacing = 4
+        pinnedBarStack.alignment = .centerY
+        pinnedBarStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let leftLangZone = NSView()
+        leftLangZone.translatesAutoresizingMaskIntoConstraints = false
+        let rightLangZone = NSView()
+        rightLangZone.translatesAutoresizingMaskIntoConstraints = false
+        languageBar.addSubview(leftLangZone)
+        languageBar.addSubview(swapLangButton)
+        languageBar.addSubview(rightLangZone)
+        languageBar.addSubview(pinnedBarStack)
+        leftLangZone.addSubview(sourceLangButton)
+        rightLangZone.addSubview(targetLangButton)
+
+        NSLayoutConstraint.activate([
+            languageBar.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            languageBar.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            languageBar.heightAnchor.constraint(equalToConstant: 34),
+
+            swapLangButton.centerXAnchor.constraint(equalTo: languageBar.centerXAnchor),
+            swapLangButton.centerYAnchor.constraint(equalTo: languageBar.centerYAnchor),
+
+            leftLangZone.leadingAnchor.constraint(equalTo: languageBar.leadingAnchor, constant: 6),
+            leftLangZone.trailingAnchor.constraint(equalTo: swapLangButton.leadingAnchor, constant: -6),
+            leftLangZone.topAnchor.constraint(equalTo: languageBar.topAnchor),
+            leftLangZone.bottomAnchor.constraint(equalTo: languageBar.bottomAnchor),
+
+            pinnedBarStack.trailingAnchor.constraint(equalTo: languageBar.trailingAnchor, constant: -6),
+            pinnedBarStack.centerYAnchor.constraint(equalTo: languageBar.centerYAnchor),
+
+            rightLangZone.leadingAnchor.constraint(equalTo: swapLangButton.trailingAnchor, constant: 6),
+            rightLangZone.trailingAnchor.constraint(equalTo: pinnedBarStack.leadingAnchor, constant: -4),
+            rightLangZone.topAnchor.constraint(equalTo: languageBar.topAnchor),
+            rightLangZone.bottomAnchor.constraint(equalTo: languageBar.bottomAnchor),
+
+            sourceLangButton.centerXAnchor.constraint(equalTo: leftLangZone.centerXAnchor),
+            sourceLangButton.centerYAnchor.constraint(equalTo: leftLangZone.centerYAnchor),
+
+            targetLangButton.centerXAnchor.constraint(equalTo: rightLangZone.centerXAnchor),
+            targetLangButton.centerYAnchor.constraint(equalTo: rightLangZone.centerYAnchor)
         ])
 
         // 4. Reserved Extension Slot (Translation cards)
@@ -1081,7 +1857,7 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             resultDivider.leadingAnchor.constraint(equalTo: resultSlotContainer.leadingAnchor),
             resultDivider.trailingAnchor.constraint(equalTo: resultSlotContainer.trailingAnchor),
 
-            resultStack.topAnchor.constraint(equalTo: resultDivider.bottomAnchor, constant: 10),
+            resultStack.topAnchor.constraint(equalTo: resultDivider.bottomAnchor, constant: 8),
             resultStack.leadingAnchor.constraint(equalTo: resultSlotContainer.leadingAnchor),
             resultStack.trailingAnchor.constraint(equalTo: resultSlotContainer.trailingAnchor),
             resultStack.bottomAnchor.constraint(equalTo: resultSlotContainer.bottomAnchor),
@@ -1090,11 +1866,18 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             resultSlotContainer.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
             resultSlotContainer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
 
-            sourceSplitStack.topAnchor.constraint(equalTo: headerBar.bottomAnchor, constant: 10),
+            sourceSplitStack.topAnchor.constraint(equalTo: headerBar.bottomAnchor, constant: 8),
             sourceSplitStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
-            sourceSplitStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
-            sourceSplitStack.bottomAnchor.constraint(equalTo: toolbar.topAnchor, constant: -10)
+            sourceSplitStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14)
         ])
+
+        sourceBottomToContent = sourceSplitStack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12)
+        sourceBottomToToolbar = sourceSplitStack.bottomAnchor.constraint(equalTo: toolbar.topAnchor, constant: -10)
+        sourceBottomToLangBar = sourceSplitStack.bottomAnchor.constraint(equalTo: languageBar.topAnchor, constant: -8)
+        sourceBottomToContent?.isActive = true
+
+        langBarBottomToContent = languageBar.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12)
+        langBarBottomToResult = languageBar.bottomAnchor.constraint(equalTo: resultSlotContainer.topAnchor, constant: -8)
 
         toolbarBottomToContent = toolbar.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12)
         toolbarBottomToResult = toolbar.bottomAnchor.constraint(equalTo: resultSlotContainer.topAnchor, constant: -10)
@@ -1126,14 +1909,59 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     func setMode(_ newMode: TextPanelMode) {
         mode = newMode
         let isOCR = newMode == .ocr
+        panel.isTranslateMode = !isOCR
         panel.title = isOCR ? "文字识别 (OCR)" : "翻译"
         heading.stringValue = isOCR ? "文字识别" : "翻译"
         ocrBadgeView.isHidden = !isOCR
+        applyModeVisibility()
         applyResultSectionsVisibility()
+    }
+
+    func setCurrentHistoryID(_ id: String) {
+        currentHistoryID = id
+    }
+
+    func configureTranslatePanel(_ prefs: TranslatePanelPrefs) {
+        if !prefs.selectionWindowLocation.isEmpty {
+            selectionWindowLocation = prefs.selectionWindowLocation
+        }
+        if !prefs.inputWindowLocation.isEmpty {
+            inputWindowLocation = prefs.inputWindowLocation
+        }
+        pinStaysInSpace = prefs.pinStaysInSpace
+        if prefs.fontSize >= 11 && prefs.fontSize <= 20 {
+            fontSize = CGFloat(prefs.fontSize)
+            applyFontSize()
+        }
+        if isPinned {
+            panel.collectionBehavior = pinStaysInSpace ? [.fullScreenAuxiliary] : [.canJoinAllSpaces, .fullScreenAuxiliary]
+        }
+    }
+
+    func setTranslateMeta(
+        sessionID: String,
+        detectedLang: String,
+        resolvedTarget: String,
+        historyID: String,
+        starred: Bool
+    ) {
+        guard sessionID.isEmpty || sessionID == currentSessionID else { return }
+        if !historyID.isEmpty {
+            currentHistoryID = historyID
+        }
+        self.detectedLang = detectedLang
+        self.isStarred = starred
+        applyStarAppearance()
+        applyDetectedLangPill()
+        if !resolvedTarget.isEmpty && currentTargetLang == "auto" {
+            // Keep popup showing "自动选择" while meta is updated
+        }
     }
 
     func showLoading(image: CGImage, anchorRect: CGRect? = nil, retry: @escaping (CGImage) -> Void) {
         dropdown.dismiss()
+        currentSessionID = ""
+        currentHistoryID = ""
         self.image = image
         self.retry = retry
         self.lastResult = nil
@@ -1142,6 +1970,8 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         textView.textColor = .labelColor
         statusLabel.stringValue = ""
         clearStatus?.cancel()
+        setMode(.ocr)
+        setResultSections([])
         updateStatsAndLink()
 
         isLoading = true
@@ -1152,6 +1982,85 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(textView)
         installDismissMonitors()
+    }
+
+    func showTranslate(
+        sessionID: String,
+        text: String,
+        sourceLang: String,
+        targetLang: String,
+        focusInput: Bool
+    ) {
+        dropdown.dismiss()
+        isLoading = false
+        loadingSpinner.stopAnimation(nil)
+        loadingOverlay.isHidden = true
+        image = nil
+        preview.image = nil
+        lastResult = nil
+        retry = nil
+        clearStatus?.cancel()
+        clearStatus = nil
+        statusLabel.stringValue = ""
+
+        currentSessionID = sessionID
+        currentHistoryID = ""
+        isStarred = false
+        detectedLang = ""
+        isInputTranslateSession = focusInput
+        lastShownAt = Date()
+        applyStarAppearance()
+        applyDetectedLangPill()
+        currentSourceLang = sourceLang.isEmpty ? "auto" : sourceLang
+        currentTargetLang = targetLang.isEmpty ? "auto" : targetLang
+        defaults.set(currentTargetLang, forKey: Self.targetLangKey)
+        applyLanguageTitles()
+        setMode(.translate)
+        setResultSections([])
+
+        textView.string = text
+        textView.textColor = .labelColor
+        textView.scrollToBeginningOfDocument(nil)
+        updateStatsAndLink()
+
+        if !panel.isVisible {
+            positionPanel(anchorRect: nil, textForSizing: text)
+        } else {
+            resizeHeightForContent(text)
+        }
+        if focusInput {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(textView)
+            textView.setSelectedRange(NSRange(location: textView.string.utf16.count, length: 0))
+        } else {
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(nil)
+        }
+        installDismissMonitors()
+    }
+
+    func showScreenshotTranslate(
+        sessionID: String,
+        result: OCRRecognitionResult,
+        historyID: String,
+        sourceLang: String = "auto",
+        targetLang: String = "auto"
+    ) {
+        currentSessionID = sessionID
+        currentHistoryID = historyID
+        isInputTranslateSession = false
+        currentSourceLang = sourceLang.isEmpty ? "auto" : sourceLang
+        currentTargetLang = targetLang.isEmpty ? "auto" : targetLang
+        defaults.set(currentTargetLang, forKey: Self.targetLangKey)
+        applyLanguageTitles()
+        setMode(.translate)
+        updateResult(result)
+    }
+
+    func updateTranslateSections(sessionID: String, sections: [TextPanelResultSection]) {
+        guard !sessionID.isEmpty, sessionID == currentSessionID else { return }
+        setResultSections(sections)
     }
 
     func updateResult(_ result: OCRRecognitionResult) {
@@ -1232,6 +2141,7 @@ final class TextPanel: NSObject, NSTextViewDelegate {
 
     func handleExternalDismiss() {
         guard isVisible, !isPinned, !isLoading else { return }
+        if Date().timeIntervalSince(lastShownAt) < 0.35 { return }
         hide()
     }
 
@@ -1249,17 +2159,85 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     }
 
     func setResultSections(_ sections: [TextPanelResultSection]) {
-        resultSections = sections
+        let pinnedSections = sections.filter { $0.strategy == "pin_to_bar" && $0.idle }
+        let visibleSections = sections.filter { !($0.strategy == "pin_to_bar" && $0.idle) }
+
+        rebuildPinnedBarIcons(pinnedSections)
+
+        let oldIDs = resultSections.map(\.id)
+        let newIDs = visibleSections.map(\.id)
+        resultSections = visibleSections
+
+        if oldIDs == newIDs, newIDs.allSatisfy({ sectionCardMap[$0] != nil }) {
+            for section in visibleSections {
+                sectionCardMap[section.id]?.update(section, fontSize: fontSize)
+            }
+            applyResultSectionsVisibility()
+            resizePanelForCurrentContent()
+            return
+        }
+
+        let newIDSet = Set(newIDs)
+        for (id, card) in sectionCardMap where !newIDSet.contains(id) {
+            resultStack.removeArrangedSubview(card)
+            card.removeFromSuperview()
+            sectionCardMap.removeValue(forKey: id)
+        }
         for view in resultStack.arrangedSubviews {
             resultStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
         }
-        for section in sections {
-            let card = makeSectionCard(section)
+
+        for section in visibleSections {
+            let card: SectionCardView
+            if let existing = sectionCardMap[section.id] {
+                existing.update(section, fontSize: fontSize)
+                card = existing
+            } else {
+                let created = SectionCardView(
+                    section: section,
+                    fontSize: fontSize,
+                    onSpeak: { [weak self] text in
+                        guard let self else { return }
+                        self.emitTranslateEvent(kind: "speak", text: text, sourceLang: self.currentTargetLang, targetLang: "")
+                    },
+                    onCopy: { [weak self] text in
+                        self?.copyPlainText(text)
+                    },
+                    onTriggerService: { [weak self] serviceID in
+                        guard let self else { return }
+                        self.emitTranslateEvent(
+                            kind: "trigger_service",
+                            text: self.textView.string,
+                            sourceLang: self.currentSourceLang,
+                            targetLang: self.currentTargetLang,
+                            serviceID: serviceID
+                        )
+                    },
+                    onSetStrategy: { [weak self] serviceID, strategy in
+                        self?.emitTranslateEvent(kind: "set_service_strategy", text: "", sourceLang: "", targetLang: "", serviceID: serviceID, strategy: strategy)
+                    },
+                    onSetCollapsed: { [weak self] serviceID, collapsed in
+                        self?.emitTranslateEvent(
+                            kind: "set_service_collapsed",
+                            text: "",
+                            sourceLang: "",
+                            targetLang: "",
+                            serviceID: serviceID,
+                            strategy: collapsed ? "collapsed" : "expanded"
+                        )
+                    },
+                    onToggleCollapse: { [weak self] in
+                        self?.resizePanelForCurrentContent()
+                    }
+                )
+                sectionCardMap[section.id] = created
+                card = created
+            }
             resultStack.addArrangedSubview(card)
             card.widthAnchor.constraint(equalTo: resultStack.widthAnchor).isActive = true
         }
         applyResultSectionsVisibility()
+        resizePanelForCurrentContent()
     }
 
     func toggleImage() {
@@ -1280,9 +2258,20 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     }
 
     func hide() {
+        SpeechPlayer.shared.stop()
+        let wasVisible = panel.isVisible
+        let closingSessionID = currentSessionID
         removeDismissMonitors()
         dropdown.dismiss()
         panel.orderOut(nil)
+        currentSessionID = ""
+        currentHistoryID = ""
+        currentSessionID = ""
+        currentHistoryID = ""
+        isStarred = false
+        detectedLang = ""
+        applyStarAppearance()
+        applyDetectedLangPill()
         isLoading = false
         loadingSpinner.stopAnimation(nil)
         loadingOverlay.isHidden = true
@@ -1297,43 +2286,209 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         statusLabel.stringValue = ""
         updateStatsAndLink()
         setResultSections([])
+        applyModeVisibility()
+        if wasVisible && !closingSessionID.isEmpty {
+            onTranslateEvent?(TranslateEvent(
+                kind: "panel_closed",
+                sessionID: closingSessionID,
+                text: "",
+                sourceLang: "",
+                targetLang: "",
+                historyID: "",
+                serviceID: "",
+                strategy: ""
+            ))
+        }
     }
 
     // MARK: - Private Helpers
 
-    private func makeSectionCard(_ section: TextPanelResultSection) -> NSView {
-        let card = HairlineBoxView()
-        card.wantsLayer = true
-        card.layer?.cornerRadius = 8
-        card.fillColorProvider = {
-            section.isError ? NSColor.systemRed.withAlphaComponent(0.08) : NSColor.labelColor.withAlphaComponent(0.05)
+    private func emitTranslateEvent(
+        kind: String,
+        text: String,
+        sourceLang: String,
+        targetLang: String,
+        serviceID: String = "",
+        strategy: String = ""
+    ) {
+        onTranslateEvent?(TranslateEvent(
+            kind: kind,
+            sessionID: currentSessionID,
+            text: text,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            historyID: currentHistoryID,
+            serviceID: serviceID,
+            strategy: strategy
+        ))
+    }
+
+    private func rebuildPinnedBarIcons(_ pinnedSections: [TextPanelResultSection]) {
+        for view in pinnedBarStack.arrangedSubviews {
+            pinnedBarStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
         }
-        card.borderColorProvider = { NSColor.separatorColor.withAlphaComponent(0.5) }
-        card.translatesAutoresizingMaskIntoConstraints = false
+        pinnedBarStack.isHidden = pinnedSections.isEmpty
+        for section in pinnedSections {
+            let style = ServiceBadgeStyle.resolve(for: section.id)
+            let btn = PanelIconButton()
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            btn.image = NSImage(systemSymbolName: style.symbol, accessibilityDescription: section.title)?.withSymbolConfiguration(cfg)
+            btn.useIconOnlyActive = true
+            btn.isActiveState = true
+            btn.activeTint = style.color
+            btn.toolTip = "点击使用 \(section.title) 翻译"
+            btn.setAccessibilityLabel(section.title)
+            btn.identifier = NSUserInterfaceItemIdentifier(section.id)
+            btn.target = self
+            btn.action = #selector(pinnedBarIconClicked(_:))
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                btn.widthAnchor.constraint(equalToConstant: 24),
+                btn.heightAnchor.constraint(equalToConstant: 24)
+            ])
+            pinnedBarStack.addArrangedSubview(btn)
+        }
+    }
 
-        let title = NSTextField(labelWithString: section.title + (section.isStreaming ? " …" : ""))
-        title.font = .systemFont(ofSize: 12, weight: .semibold)
-        title.textColor = section.isError ? .systemRed : .secondaryLabelColor
-        title.translatesAutoresizingMaskIntoConstraints = false
+    @objc private func pinnedBarIconClicked(_ sender: NSButton) {
+        guard let serviceID = sender.identifier?.rawValue, !serviceID.isEmpty else { return }
+        emitTranslateEvent(
+            kind: "trigger_service",
+            text: textView.string,
+            sourceLang: currentSourceLang,
+            targetLang: currentTargetLang,
+            serviceID: serviceID
+        )
+    }
 
-        let body = NSTextField(wrappingLabelWithString: section.body)
-        body.font = .systemFont(ofSize: 13)
-        body.textColor = section.isError ? .systemRed : .labelColor
-        body.isSelectable = true
-        body.translatesAutoresizingMaskIntoConstraints = false
+    private func applyStarAppearance() {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+        starButton.image = NSImage(systemSymbolName: isStarred ? "star.fill" : "star", accessibilityDescription: "收藏")?.withSymbolConfiguration(cfg)
+        starButton.isActiveState = isStarred
+        starButton.setAccessibilityValue(isStarred)
+    }
 
-        card.addSubview(title)
-        card.addSubview(body)
-        NSLayoutConstraint.activate([
-            title.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
-            title.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
-            title.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
-            body.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 4),
-            body.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
-            body.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
-            body.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8)
-        ])
-        return card
+    private func applyDetectedLangPill() {
+        let trimmed = detectedLang.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.lowercased() == "auto" {
+            detectedLangPill.isHidden = true
+            detectedLangLabel.stringValue = ""
+        } else {
+            let attr = NSMutableAttributedString(
+                string: "识别为 ",
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 11, weight: .regular),
+                    .foregroundColor: NSColor.secondaryLabelColor
+                ]
+            )
+            attr.append(NSAttributedString(
+                string: Self.languageDisplayName(for: trimmed),
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                    .foregroundColor: NSColor.systemBlue
+                ]
+            ))
+            detectedLangLabel.attributedStringValue = attr
+            detectedLangPill.isHidden = false
+        }
+    }
+
+    private func adjustFontSize(delta: CGFloat) {
+        let next = min(20, max(11, fontSize + delta))
+        guard next != fontSize else { return }
+        fontSize = next
+        applyFontSize()
+        emitTranslateEvent(kind: "font_size_changed", text: "", sourceLang: "", targetLang: "", strategy: "\(Int(fontSize))")
+    }
+
+    private func resetFontSize() {
+        guard fontSize != 13 else { return }
+        fontSize = 13
+        applyFontSize()
+        emitTranslateEvent(kind: "font_size_changed", text: "", sourceLang: "", targetLang: "", strategy: "13")
+    }
+
+    private func applyFontSize() {
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = 4
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        textView.font = font
+        textView.typingAttributes = [
+            .font: font,
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraphStyle
+        ]
+        inputPlaceholderLabel.font = font
+        for card in sectionCardMap.values {
+            card.setFontSize(fontSize)
+        }
+        resizePanelForCurrentContent()
+    }
+
+    private func applyModeVisibility() {
+        let isOCR = (mode == .ocr)
+        (panel.contentView as? PanelSurfaceView)?.translateCharcoalMode = true
+        titleGroup.isHidden = true
+        translatePinButton.isHidden = false
+        starButton.isHidden = false
+        pinButton.isHidden = true
+        screenshotTranslateButton.isHidden = isOCR
+
+        toolbar.isHidden = true
+        languageBar.isHidden = isOCR
+        inputInlineBar.isHidden = false
+        resultDivider.isHidden = true
+        inputPlaceholderLabel.isHidden = !(!isOCR && textView.string.isEmpty)
+
+        inlineProcessButton.isHidden = !isOCR
+        inlineOCRPill.isHidden = !isOCR
+        inlineMetaLabel.isHidden = !isOCR
+        inlineTranslateButton.isHidden = !isOCR
+        inputClearButton.isHidden = isOCR || textView.string.isEmpty
+        if isOCR {
+            detectedLangPill.isHidden = true
+        } else {
+            applyDetectedLangPill()
+        }
+
+        scrollBottomToContainer?.isActive = false
+        scrollBottomToInlineBar?.isActive = true
+
+        sourceBottomToToolbar?.isActive = false
+        if isOCR {
+            sourceBottomToLangBar?.isActive = false
+            sourceBottomToContent?.isActive = true
+        } else {
+            sourceBottomToContent?.isActive = false
+            sourceBottomToLangBar?.isActive = true
+        }
+
+        textContainer.fillColorProvider = {
+            let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark ? NSColor.white.withAlphaComponent(0.065) : NSColor.black.withAlphaComponent(0.045)
+        }
+        textContainer.borderColorProvider = { .clear }
+        textContainer.refreshColors()
+        languageBar.refreshColors()
+
+        let hasImage = (image != nil)
+        imageToggleButton.isHidden = !(isOCR && hasImage)
+        rescanButton.isHidden = !(isOCR && hasImage)
+        smartParagraphButton.isHidden = (lastResult == nil)
+    }
+
+    private func applyLanguageTitles() {
+        let srcName = Self.sourceLanguages.first(where: { $0.code == currentSourceLang })?.name ?? currentSourceLang
+        let tgtName = Self.targetLanguages.first(where: { $0.code == currentTargetLang })?.name ?? currentTargetLang
+        sourceLangButton.configure(title: srcName, symbol: "chevron.down", trailing: true, symbolSize: 8.5, weight: .semibold)
+        targetLangButton.configure(title: tgtName, symbol: "chevron.down", trailing: true, symbolSize: 8.5, weight: .semibold)
+    }
+
+    private func copyPlainText(_ text: String) {
+        board.clearContents()
+        let ok = board.setString(text, forType: .string)
+        showTransientStatus(ok ? "已拷贝" : "拷贝失败", isError: !ok)
     }
 
     private func applyImagePaneVisibility(resizePanel: Bool) {
@@ -1355,30 +2510,81 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     }
 
     private func applyResultSectionsVisibility() {
+        let isOCR = (mode == .ocr)
+        toolbarBottomToResult?.isActive = false
+        toolbarBottomToContent?.isActive = false
+        if isOCR {
+            langBarBottomToResult?.isActive = false
+            langBarBottomToContent?.isActive = false
+            resultSlotContainer.isHidden = true
+            return
+        }
         let hidden = resultSections.isEmpty
         resultSlotContainer.isHidden = hidden
         if hidden {
-            toolbarBottomToResult?.isActive = false
-            toolbarBottomToContent?.isActive = true
+            langBarBottomToResult?.isActive = false
+            langBarBottomToContent?.isActive = true
         } else {
-            toolbarBottomToContent?.isActive = false
-            toolbarBottomToResult?.isActive = true
+            langBarBottomToContent?.isActive = false
+            langBarBottomToResult?.isActive = true
         }
+    }
+
+    private func resizePanelForCurrentContent() {
+        guard panel.isVisible else { return }
+        resizeHeightForContent(textView.string)
     }
 
     private func targetWidth() -> CGFloat {
         showImage ? 760 : 500
     }
 
-    private func targetHeight(for text: String) -> CGFloat {
+    private func targetHeight(for text: String, on screen: NSScreen? = nil) -> CGFloat {
         let lines = text.isEmpty ? 0 : text.components(separatedBy: .newlines).count
         let wrappedEstimate = text.isEmpty ? 0 : max(lines, Int(ceil(Double(text.count) / 48.0)))
-        let h = CGFloat(132 + wrappedEstimate * 22)
+        var h = CGFloat(132 + wrappedEstimate * 22)
+        if mode == .translate {
+            h += 38 // languageBar + spacing
+            if !resultSections.isEmpty {
+                for section in resultSections {
+                    let collapsed = sectionCardMap[section.id]?.isCollapsed ?? (section.collapsed || section.idle || (section.body.isEmpty && !section.isStreaming && !section.isError))
+                    if collapsed {
+                        h += 44
+                    } else {
+                        let bodyLines = section.body.isEmpty ? 1 : max(
+                            section.body.components(separatedBy: .newlines).count,
+                            Int(ceil(Double(section.body.count) / 46.0))
+                        )
+                        h += CGFloat(70 + bodyLines * 20)
+                    }
+                }
+                h += 8
+            }
+            let maxVisible = (screen ?? activeScreen())?.visibleFrame.height ?? 900
+            let maxAllowed = max(220, min(680, maxVisible * 0.90))
+            return min(maxAllowed, max(220, h))
+        }
         return min(460, max(210, h))
     }
 
+    private func activeScreen() -> NSScreen? {
+        panel.screen
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(panel.frame) })
+            ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+    }
+
     private func positionPanel(anchorRect: CGRect?, textForSizing: String) {
-        let size = NSSize(width: targetWidth(), height: targetHeight(for: textForSizing))
+        let mouse = NSEvent.mouseLocation
+        let screen: NSScreen?
+        if let rect = anchorRect, !rect.isEmpty {
+            screen = NSScreen.screens.first(where: { $0.frame.intersects(rect) }) ?? NSScreen.main ?? NSScreen.screens.first
+        } else {
+            screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens.first
+        }
+
+        let size = NSSize(width: targetWidth(), height: targetHeight(for: textForSizing, on: screen))
         if panel.isVisible {
             let topLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
             panel.setContentSize(size)
@@ -1387,11 +2593,8 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             return
         }
 
-        let mouse = NSEvent.mouseLocation
-        let screen: NSScreen?
         let desiredTopLeft: NSPoint
         if let rect = anchorRect, !rect.isEmpty {
-            screen = NSScreen.screens.first(where: { $0.frame.intersects(rect) }) ?? NSScreen.main ?? NSScreen.screens.first
             let x = rect.midX - size.width / 2
             let visibleMinY = screen?.visibleFrame.minY ?? 0
             let belowTopY = rect.minY - 8
@@ -1400,14 +2603,28 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             } else {
                 desiredTopLeft = NSPoint(x: x, y: rect.maxY + 8 + size.height)
             }
+        } else if mode == .translate {
+            let loc = isInputTranslateSession ? inputWindowLocation : selectionWindowLocation
+            let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            switch loc {
+            case "last":
+                if let saved = lastTranslateOrigin {
+                    desiredTopLeft = NSPoint(x: saved.x, y: saved.y + size.height)
+                } else {
+                    desiredTopLeft = NSPoint(x: visible.midX - size.width / 2, y: visible.midY + size.height / 2)
+                }
+            case "center":
+                desiredTopLeft = NSPoint(x: visible.midX - size.width / 2, y: visible.midY + size.height / 2)
+            default:
+                desiredTopLeft = NSPoint(x: mouse.x - size.width / 2, y: mouse.y - 24)
+            }
         } else {
-            screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens.first
             desiredTopLeft = NSPoint(x: mouse.x - size.width / 2, y: mouse.y - 24)
         }
 
         panel.setContentSize(size)
         if let visible = screen?.visibleFrame {
-            let clamped = clampTopLeft(desiredTopLeft, size: size, inside: visible)
+            let clamped = Self.clampedFrameTopLeft(desiredTopLeft, size: size, inside: visible)
             panel.setFrameTopLeftPoint(clamped)
         } else {
             panel.setFrameTopLeftPoint(desiredTopLeft)
@@ -1415,26 +2632,31 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     }
 
     private func resizeHeightForContent(_ text: String) {
+        let screen = activeScreen()
         let topLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
-        let size = NSSize(width: max(panel.frame.width, targetWidth()), height: targetHeight(for: text))
+        let size = NSSize(width: max(panel.frame.width, targetWidth()), height: targetHeight(for: text, on: screen))
         panel.setContentSize(size)
-        panel.setFrameTopLeftPoint(topLeft)
-        clampPanelToActiveScreen()
+        if let visible = screen?.visibleFrame {
+            panel.setFrameTopLeftPoint(Self.clampedFrameTopLeft(topLeft, size: size, inside: visible))
+        } else {
+            panel.setFrameTopLeftPoint(topLeft)
+        }
     }
 
     private func clampPanelToActiveScreen() {
-        guard let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
+        guard let visible = activeScreen()?.visibleFrame else { return }
         let topLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
-        panel.setFrameTopLeftPoint(clampTopLeft(topLeft, size: panel.frame.size, inside: visible))
+        panel.setFrameTopLeftPoint(Self.clampedFrameTopLeft(topLeft, size: panel.frame.size, inside: visible))
     }
 
-    private func clampTopLeft(_ point: NSPoint, size: NSSize, inside visible: NSRect) -> NSPoint {
-        let minX = visible.minX + 8
-        let maxX = max(minX, visible.maxX - size.width - 8)
+    nonisolated static func clampedFrameTopLeft(_ point: NSPoint, size: NSSize, inside visible: NSRect) -> NSPoint {
+        let margin: CGFloat = 12
+        let minX = visible.minX + margin
+        let maxX = max(minX, visible.maxX - size.width - margin)
         let x = min(max(point.x, minX), maxX)
 
-        let minTopY = min(visible.maxY - 8, visible.minY + size.height + 8)
-        let maxTopY = visible.maxY - 8
+        let minTopY = min(visible.maxY - margin, visible.minY + size.height + margin)
+        let maxTopY = visible.maxY - margin
         let y = min(max(point.y, minTopY), maxTopY)
         return NSPoint(x: x, y: y)
     }
@@ -1443,19 +2665,31 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         let s = textView.string
         let charCount = s.count
         let lineCount = s.isEmpty ? 0 : s.components(separatedBy: .newlines).count
-        statsLabel.stringValue = "\(charCount) 字 · \(lineCount) 行"
+        let stats = "\(charCount) 字 · \(lineCount) 行"
+        statsLabel.stringValue = stats
+        inlineMetaLabel.stringValue = stats
         let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
         linkButton.isHidden = QRCode.webURL(trimmed) == nil
+        inputClearButton.isHidden = (mode == .ocr || s.isEmpty)
+        inputCopyButton.isHidden = s.isEmpty
+        inputSpeakButton.isHidden = s.isEmpty
+        inputPlaceholderLabel.isHidden = !(mode == .translate && s.isEmpty)
     }
 
     private func showTransientStatus(_ text: String, isError: Bool = false) {
-        statusLabel.textColor = isError ? .systemRed : .systemGreen
+        let color: NSColor = isError ? .systemRed : .systemGreen
+        statusLabel.textColor = color
         statusLabel.stringValue = text
+        inlineStatusLabel.textColor = color
+        inlineStatusLabel.stringValue = text
+        inlineStatusLabel.isHidden = text.isEmpty
         clearStatus?.cancel()
         clearStatus = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             if !Task.isCancelled {
                 self?.statusLabel.stringValue = ""
+                self?.inlineStatusLabel.stringValue = ""
+                self?.inlineStatusLabel.isHidden = true
             }
         }
     }
@@ -1480,10 +2714,61 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     func togglePin() {
         isPinned.toggle()
         panel.level = isPinned ? .popUpMenu : .floating
+        if isPinned {
+            panel.collectionBehavior = pinStaysInSpace ? [.fullScreenAuxiliary] : [.canJoinAllSpaces, .fullScreenAuxiliary]
+        } else {
+            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        }
         let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-        pinButton.image = NSImage(systemSymbolName: isPinned ? "pin.fill" : "pin", accessibilityDescription: "固定窗口")?.withSymbolConfiguration(cfg)
-        pinButton.isActiveState = isPinned
-        pinButton.setAccessibilityValue(isPinned)
+        let img = NSImage(systemSymbolName: isPinned ? "pin.fill" : "pin", accessibilityDescription: "固定窗口")?.withSymbolConfiguration(cfg)
+        for btn in [pinButton, translatePinButton] {
+            btn.image = img
+            btn.isActiveState = isPinned
+            btn.setAccessibilityValue(isPinned)
+        }
+    }
+
+    @objc private func toggleStarAction() {
+        isStarred.toggle()
+        applyStarAppearance()
+        emitTranslateEvent(kind: "toggle_star", text: "", sourceLang: "", targetLang: "")
+    }
+
+    @objc private func screenshotTranslateAction() {
+        let sid = currentSessionID
+        if !isPinned {
+            hide()
+        }
+        onTranslateEvent?(TranslateEvent(
+            kind: "screenshot_translate",
+            sessionID: sid,
+            text: "",
+            sourceLang: currentSourceLang,
+            targetLang: currentTargetLang,
+            historyID: currentHistoryID,
+            serviceID: "",
+            strategy: ""
+        ))
+    }
+
+    @objc private func speakSourceTextAction() {
+        guard !textView.string.isEmpty else { return }
+        emitTranslateEvent(kind: "speak", text: textView.string, sourceLang: currentSourceLang, targetLang: "")
+    }
+
+    @objc private func copySourceTextAction() {
+        guard !textView.string.isEmpty else { return }
+        if mode == .ocr {
+            copyFullText()
+        } else {
+            copyPlainText(textView.string)
+        }
+    }
+
+    @objc private func clearSourceTextAction() {
+        textView.string = ""
+        textView.didChangeText()
+        setResultSections([])
     }
 
     @objc private func togglePinAction(_ sender: PanelIconButton) {
@@ -1571,7 +2856,18 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             }
         }
 
-        windowObservers = [resignKey, resignActive]
+        let moved = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.panel.isVisible, self.mode == .translate else { return }
+                self.lastTranslateOrigin = self.panel.frame.origin
+            }
+        }
+
+        windowObservers = [resignKey, resignActive, moved]
     }
 
     private func removeDismissMonitors() {
@@ -1625,11 +2921,18 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             "去除换行符", "去除空白行", "去除空格", "首字母大写", "转成大写", "转成小写",
             "转成全角", "转成半角", "URL 编码", "URL 解码", "空格替换换行"
         ]
-        let entries: [PanelDropdownMenu.Entry] = transforms.map { name in
+        var entries: [PanelDropdownMenu.Entry] = []
+        if lastResult != nil {
+            entries.append(.item(title: "智能分段", checked: smartParagraph) { [weak self] in
+                self?.toggleSmartParagraph()
+            })
+            entries.append(.separator)
+        }
+        entries.append(contentsOf: transforms.map { name in
             .item(title: name) { [weak self] in
                 self?.applyTransform(name)
             }
-        }
+        })
         dropdown.toggle(entries: entries, anchor: sender)
     }
 
@@ -1670,6 +2973,98 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         if let image {
             retry?(image)
         }
+    }
+
+    @objc private func sourceLangAction(_ sender: NSButton) {
+        let entries: [PanelDropdownMenu.Entry] = Self.sourceLanguages.map { lang in
+            .item(title: lang.name, checked: currentSourceLang == lang.code) { [weak self] in
+                guard let self, self.currentSourceLang != lang.code else { return }
+                self.currentSourceLang = lang.code
+                self.applyLanguageTitles()
+                self.triggerTranslateRequestIfNonEmpty()
+            }
+        }
+        dropdown.toggle(entries: entries, anchor: sender)
+    }
+
+    @objc private func targetLangAction(_ sender: NSButton) {
+        let entries: [PanelDropdownMenu.Entry] = Self.targetLanguages.map { lang in
+            .item(title: lang.name, checked: currentTargetLang == lang.code) { [weak self] in
+                guard let self, self.currentTargetLang != lang.code else { return }
+                self.currentTargetLang = lang.code
+                self.defaults.set(lang.code, forKey: Self.targetLangKey)
+                self.applyLanguageTitles()
+                self.triggerTranslateRequestIfNonEmpty()
+            }
+        }
+        dropdown.toggle(entries: entries, anchor: sender)
+    }
+
+    @objc private func swapLanguagesAction() {
+        let oldSource = currentSourceLang
+        let oldTarget = currentTargetLang
+        if oldSource == "auto" {
+            currentSourceLang = oldTarget == "auto" ? "en" : oldTarget
+            currentTargetLang = oldTarget == "en" ? "zh-Hans" : "en"
+        } else if oldTarget == "auto" {
+            currentSourceLang = "auto"
+            currentTargetLang = oldSource
+        } else {
+            currentSourceLang = oldTarget
+            currentTargetLang = oldSource
+        }
+        defaults.set(currentTargetLang, forKey: Self.targetLangKey)
+        applyLanguageTitles()
+        triggerTranslateRequestIfNonEmpty()
+    }
+
+    @objc private func translateButtonAction() {
+        let text = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            showTransientStatus("请输入要翻译的文本", isError: true)
+            return
+        }
+        if mode == .ocr {
+            let newSessionID = UUID().uuidString
+            currentSessionID = newSessionID
+            currentSourceLang = "auto"
+            applyLanguageTitles()
+            setMode(.translate)
+            emitTranslateEvent(
+                kind: "ocr_translate",
+                text: textView.string,
+                sourceLang: "auto",
+                targetLang: currentTargetLang
+            )
+        } else {
+            if currentSessionID.isEmpty {
+                currentSessionID = UUID().uuidString
+            }
+            emitTranslateEvent(
+                kind: "translate_request",
+                text: textView.string,
+                sourceLang: currentSourceLang,
+                targetLang: currentTargetLang
+            )
+        }
+    }
+
+    private func submitTranslateFromKeyboard() {
+        translateButtonAction()
+    }
+
+    private func triggerTranslateRequestIfNonEmpty() {
+        let text = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if currentSessionID.isEmpty {
+            currentSessionID = UUID().uuidString
+        }
+        emitTranslateEvent(
+            kind: "translate_request",
+            text: textView.string,
+            sourceLang: currentSourceLang,
+            targetLang: currentTargetLang
+        )
     }
 
     @objc private func copyFullText() {
@@ -1766,5 +3161,58 @@ final class TextPanel: NSObject, NSTextViewDelegate {
                 return false
             }
         }
+    }
+
+    // MARK: - Language & Identifier Helpers
+
+    nonisolated static func languageDisplayName(for code: String) -> String {
+        switch code {
+        case "zh-Hans": return "简体中文"
+        case "zh-Hant": return "繁體中文"
+        case "en": return "英语"
+        case "ja": return "日语"
+        case "ko": return "韩语"
+        case "fr": return "法语"
+        case "de": return "德语"
+        case "es": return "西班牙语"
+        case "ru": return "俄语"
+        default: return code
+        }
+    }
+
+    nonisolated static func isShortEnglishIdentifierCandidate(_ body: String) -> Bool {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 60 else { return false }
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            let isASCIIAlpha = (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+            let isSep = (v == 32 || v == 45 || v == 95) // space, '-', '_'
+            if !isASCIIAlpha && !isSep {
+                return false
+            }
+        }
+        let words = identifierWords(trimmed)
+        return words.count >= 1 && words.count <= 6
+    }
+
+    nonisolated static func toCamelCase(_ body: String) -> String {
+        let words = identifierWords(body)
+        guard let first = words.first else { return "" }
+        let head = first.lowercased()
+        let tail = words.dropFirst().map { word -> String in
+            let lower = word.lowercased()
+            return lower.prefix(1).uppercased() + lower.dropFirst()
+        }
+        return ([head] + tail).joined()
+    }
+
+    nonisolated static func toSnakeCase(_ body: String) -> String {
+        identifierWords(body).map { $0.lowercased() }.joined(separator: "_")
+    }
+
+    nonisolated private static func identifierWords(_ body: String) -> [String] {
+        body
+            .components(separatedBy: CharacterSet(charactersIn: " -_\t\r\n"))
+            .filter { !$0.isEmpty }
     }
 }

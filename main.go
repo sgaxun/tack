@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -24,6 +26,7 @@ import (
 	"tack/internal/gesture"
 	"tack/internal/keymap"
 	"tack/internal/tis"
+	"tack/internal/translate"
 	"tack/internal/updater"
 	capturemod "tack/modules/capture"
 	gesturemod "tack/modules/gesture"
@@ -80,6 +83,29 @@ type config struct {
 	SystemMonitorDisabled bool                `json:"systemMonitorDisabled"`
 	MenuBar               menuBarConfig       `json:"menuBar"`
 	ControlCenter         controlCenterConfig `json:"controlCenter,omitempty"`
+
+	TranslateSelectionShortcut  string                    `json:"translateSelectionShortcut,omitempty"`
+	TranslateScreenshotShortcut string                    `json:"translateScreenshotShortcut,omitempty"`
+	TranslateInputShortcut      string                    `json:"translateInputShortcut,omitempty"`
+	TranslateDefaultTarget      string                    `json:"translateDefaultTarget,omitempty"`
+	TranslateSecondaryTarget    string                    `json:"translateSecondaryTarget,omitempty"`
+	TranslateServices           []translate.ServiceConfig `json:"translateServices,omitempty"`
+	TranslateTTS                translate.TTSConfig       `json:"translateTTS,omitempty"`
+	TranslatePrefs              translate.TranslatePrefs  `json:"translatePrefs,omitempty"`
+}
+
+func (c *config) normalizeTranslate() {
+	if strings.TrimSpace(c.TranslateDefaultTarget) == "" {
+		c.TranslateDefaultTarget = "zh-Hans"
+	}
+	if strings.TrimSpace(c.TranslateSecondaryTarget) == "" {
+		c.TranslateSecondaryTarget = "en"
+	}
+	if len(c.TranslateServices) == 0 {
+		c.TranslateServices = translate.DefaultServices()
+	}
+	c.TranslateTTS = translate.NormalizeTTSConfig(c.TranslateTTS)
+	c.TranslatePrefs = translate.NormalizeTranslatePrefs(c.TranslatePrefs)
 }
 
 func (c config) autoCheckUpdateEnabled() bool {
@@ -99,6 +125,7 @@ func exportFullConfigJSON(c config) ([]byte, error) {
 	c.BLE = ble.NormalizeConfig(c.BLE)
 	c.Battery = battery.NormalizeConfig(c.Battery)
 	c.Keymap = keymap.NormalizeConfig(c.Keymap)
+	c.normalizeTranslate()
 	return json.MarshalIndent(c, "", "  ")
 }
 
@@ -134,6 +161,7 @@ func importFullConfigJSON(data []byte, fallback config) (config, error) {
 		next.ControlCenter = next.ControlCenter.normalized()
 		next.Keymap = keymap.NormalizeConfig(next.Keymap)
 		next.normalizeInput()
+		next.normalizeTranslate()
 		return next, nil
 	}
 	gcfg, err := gesture.ImportConfigJSON(data)
@@ -159,6 +187,22 @@ type app struct {
 	captureSvc  capturemod.Service
 	captureKeys map[string]string
 	layoutKeys  map[string]string
+
+	translateMgr                *translate.Manager
+	translateMu                 sync.Mutex
+	translateCancel             context.CancelFunc
+	translateSessionID          string
+	lastTranslateText           string
+	lastTranslateSource         string
+	lastTranslateTarget         string
+	lastTranslateSections       []capturemod.TranslateSection
+	lastTranslateHistoryID      string
+	lastTranslateStarred        bool
+	lastTranslateDetectedLang   string
+	lastTranslateResolvedTarget string
+
+	ttsMu     sync.Mutex
+	ttsCancel context.CancelFunc
 	mu       sync.Mutex
 	cfg      config
 	sources  []tis.Source
@@ -255,6 +299,9 @@ func configPath() string {
 }
 
 func (a *app) load() {
+	if testing.Testing() && os.Getenv("TACK_CONFIG") == "" {
+		panic("refusing to access real Tack config.json during go test without TACK_CONFIG")
+	}
 	a.mu.Lock()
 	a.cfg.Capture = capture.DefaultConfig()
 	data, err := os.ReadFile(configPath())
@@ -273,6 +320,7 @@ func (a *app) load() {
 		a.cfg.Battery = battery.NormalizeConfig(a.cfg.Battery)
 		a.cfg.Keymap = keymap.NormalizeConfig(a.cfg.Keymap)
 		a.cfg.normalizeInput()
+		a.cfg.normalizeTranslate()
 		a.cfg.KeepAwakeMode = "both"
 		a.mu.Unlock()
 		return
@@ -287,6 +335,7 @@ func (a *app) load() {
 	a.cfg.Battery = battery.NormalizeConfig(a.cfg.Battery)
 	a.cfg.Keymap = keymap.NormalizeConfig(a.cfg.Keymap)
 	a.cfg.normalizeInput()
+	a.cfg.normalizeTranslate()
 	if a.cfg.KeepAwakeMode == "" {
 		a.cfg.KeepAwakeMode = "both"
 	}
@@ -298,6 +347,9 @@ func (a *app) load() {
 }
 
 func (a *app) save() {
+	if testing.Testing() && os.Getenv("TACK_CONFIG") == "" {
+		panic("refusing to write real Tack config.json during go test without TACK_CONFIG")
+	}
 	a.mu.Lock()
 	data, _ := json.MarshalIndent(a.cfg, "", "  ")
 	a.mu.Unlock()
@@ -309,6 +361,9 @@ func (a *app) save() {
 	// config that loads empty and forgets the lock.
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err == nil {
+		if prev, rerr := os.ReadFile(path); rerr == nil && len(prev) > 2 {
+			_ = os.WriteFile(path+".bak", prev, 0o644)
+		}
 		_ = os.Rename(tmp, path)
 	}
 }

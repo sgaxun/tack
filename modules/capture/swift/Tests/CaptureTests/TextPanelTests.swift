@@ -299,4 +299,67 @@ final class TextPanelTests: XCTestCase {
         panel.handleExternalDismiss()
         XCTAssertFalse(panel.isVisible)
     }
+
+    @MainActor
+    func testTranslateModeDualAutoDefaultAndInPlaceStreamingUpdate() throws {
+        let (panel, board, defaults, suite) = try makePanel()
+        defer {
+            panel.hide()
+            board.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        panel.showTranslate(sessionID: "sess-1", text: "", sourceLang: "", targetLang: "", focusInput: true)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.mode, .translate)
+        XCTAssertEqual(panel.currentSourceLang, "auto")
+        XCTAssertEqual(panel.currentTargetLang, "auto")
+
+        let idle = [
+            TextPanelResultSection(id: "apple", title: "系统翻译", body: "", isStreaming: false, isError: false),
+            TextPanelResultSection(id: "chatgpt", title: "OpenAI", body: "", isStreaming: false, isError: false)
+        ]
+        panel.updateTranslateSections(sessionID: "sess-1", sections: idle)
+        XCTAssertTrue(panel.isResultSlotVisible)
+        XCTAssertEqual(panel.resultSections.count, 2)
+
+        // Mismatched sessionID is ignored
+        panel.updateTranslateSections(
+            sessionID: "other",
+            sections: [TextPanelResultSection(id: "apple", title: "系统翻译", body: "ignored", isStreaming: false, isError: false)]
+        )
+        XCTAssertEqual(panel.resultSections[0].body, "")
+
+        // Streaming update for matching sessionID updates in place
+        let streaming = [
+            TextPanelResultSection(id: "apple", title: "系统翻译", body: "你好", isStreaming: true, isError: false),
+            TextPanelResultSection(id: "chatgpt", title: "OpenAI", body: "", isStreaming: true, isError: false)
+        ]
+        panel.updateTranslateSections(sessionID: "sess-1", sections: streaming)
+        XCTAssertEqual(panel.resultSections[0].body, "你好")
+        XCTAssertTrue(panel.resultSections[0].isStreaming)
+    }
+
+    func testClampedFrameTopLeftNeverClipsBelowVisibleFrameMinY() {
+        let visible = NSRect(x: 0, y: 40, width: 1440, height: 860)
+        let size = NSSize(width: 500, height: 420)
+        // Top-left placed near the bottom of the screen so bottom edge would clip below visible.minY
+        let rawTopLeft = NSPoint(x: 100, y: 200)
+        let clamped = TextPanel.clampedFrameTopLeft(rawTopLeft, size: size, inside: visible)
+        let bottomY = clamped.y - size.height
+        XCTAssertGreaterThanOrEqual(bottomY, visible.minY + 12)
+        XCTAssertLessThanOrEqual(clamped.y, visible.maxY - 12)
+    }
+
+    func testShortEnglishIdentifierDetectionAndCaseConversion() {
+        XCTAssertTrue(TextPanel.isShortEnglishIdentifierCandidate("hello world"))
+        XCTAssertTrue(TextPanel.isShortEnglishIdentifierCandidate("user-profile-name"))
+        XCTAssertFalse(TextPanel.isShortEnglishIdentifierCandidate("你好世界"))
+        XCTAssertFalse(TextPanel.isShortEnglishIdentifierCandidate("this is a sentence with more than six words here"))
+
+        XCTAssertEqual(TextPanel.toCamelCase("hello world"), "helloWorld")
+        XCTAssertEqual(TextPanel.toSnakeCase("hello world"), "hello_world")
+        XCTAssertEqual(TextPanel.toCamelCase("User-Profile Name"), "userProfileName")
+        XCTAssertEqual(TextPanel.toSnakeCase("User-Profile Name"), "user_profile_name")
+    }
 }

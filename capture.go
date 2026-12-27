@@ -2,11 +2,14 @@ package main
 
 import (
 	"log"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	"tack/internal/capture"
 	"tack/internal/gesture"
+	"tack/internal/translate"
 	capturemod "tack/modules/capture"
 )
 
@@ -31,9 +34,16 @@ func (a *app) initCapture() {
 	}
 	a.mu.Lock()
 	a.captureSvc = svc
+	a.translateMgr = &translate.Manager{
+		Secrets: captureSecretStore{svc: svc},
+		Apple:   captureAppleTranslator{svc: svc},
+		Client:  &http.Client{Timeout: 90 * time.Second},
+	}
 	cfg := a.cfg.Capture
 	a.mu.Unlock()
 	svc.Configure(captureOptions(cfg))
+	svc.SetTranslateHandler(a.handleTranslateEvent)
+	a.syncTranslatePanelPrefs()
 	a.syncCaptureKeys(cfg)
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { svc.Shutdown() })
 }
@@ -117,7 +127,18 @@ func captureOptions(c capture.Config) capturemod.Options {
 // The menu and settings run on the UI thread. Keep shortcuts independent of the
 // gesture event tap so taking a screenshot doesn't require Accessibility access.
 func (a *app) syncCaptureKeys(c capture.Config) {
-	keys := map[string]string{"capture": c.Shortcut, "pin": c.PinShortcut, "toggle": c.ToggleShortcut, "shelf": c.ShelfShortcut, "qr": c.QRShortcut, "ocr": c.OCRShortcut}
+	cfg := a.state().cfg
+	keys := map[string]string{
+		"capture":             c.Shortcut,
+		"pin":                 c.PinShortcut,
+		"toggle":              c.ToggleShortcut,
+		"shelf":               c.ShelfShortcut,
+		"qr":                  c.QRShortcut,
+		"ocr":                 c.OCRShortcut,
+		"translateSelection":  cfg.TranslateSelectionShortcut,
+		"translateScreenshot": cfg.TranslateScreenshotShortcut,
+		"translateInput":      cfg.TranslateInputShortcut,
+	}
 	if a.captureKeys == nil {
 		a.captureKeys = map[string]string{}
 	}
@@ -128,19 +149,25 @@ func (a *app) syncCaptureKeys(c capture.Config) {
 		}
 	}
 	var failed []string
-	cfg := a.state().cfg
-	for _, action := range []string{"capture", "pin", "toggle", "shelf", "qr", "ocr"} {
+	for _, action := range []string{"capture", "pin", "toggle", "shelf", "qr", "ocr", "translateSelection", "translateScreenshot", "translateInput"} {
 		key := keys[action]
 		if key == "" || a.captureKeys[action] == key {
 			continue
 		}
 		if validCaptureKey(key, cfg) {
 			if err := mygo.GlobalShortcut.Register(key, func() {
-				if action == "capture" || action == "qr" || action == "ocr" {
+				switch action {
+				case "capture", "qr", "ocr":
 					a.runCapture(action + "Hotkey")
-					return
+				case "translateSelection":
+					a.runSelectionTranslate()
+				case "translateScreenshot":
+					a.runScreenshotTranslate()
+				case "translateInput":
+					a.runInputTranslate()
+				default:
+					a.runCapture(action)
 				}
-				a.runCapture(action)
 			}); err == nil {
 				a.captureKeys[action] = key
 				continue
