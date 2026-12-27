@@ -16,7 +16,7 @@ export const zhCopy: SiteCopy = {
     altLangLabel: 'English',
   },
   hero: {
-    eyebrow: 'v0.16.0 · 系统级性能跃迁、全新 OCR 浮窗与统一历史记录',
+    eyebrow: 'v0.17.0 · Bob 风格多引擎翻译、语音合成与统一浮窗',
     title: 'Tack',
     lede: [
       { text: '把十二项高频桌面工具，收进菜单栏的一枚图钉。' },
