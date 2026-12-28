@@ -16,7 +16,7 @@ export const enCopy: SiteCopy = {
     altLangLabel: '中文',
   },
   hero: {
-    eyebrow: 'v0.17.0 · Bob-Style Translation, TTS Speech & Unified Panel',
+    eyebrow: 'v0.18.0 · SHM OCR, Apple Translation Pool & O(1) History',
     title: 'Tack',
     lede: [
       { text: 'Twelve everyday Mac utilities distilled into one menu bar pin. ' },
