@@ -2,9 +2,7 @@ package main
 
 import (
 	"log"
-	"net/http"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo"
 	"tack/internal/capture"
@@ -35,9 +33,10 @@ func (a *app) initCapture() {
 	a.mu.Lock()
 	a.captureSvc = svc
 	a.translateMgr = &translate.Manager{
-		Secrets: captureSecretStore{svc: svc},
-		Apple:   captureAppleTranslator{svc: svc},
-		Client:  &http.Client{Timeout: 90 * time.Second},
+		Secrets:    newCaptureSecretStore(svc),
+		Apple:      captureAppleTranslator{svc: svc},
+		Client:     translate.NewOptimizedHTTPClient(),
+		DetectLang: svc.DetectLanguage,
 	}
 	cfg := a.cfg.Capture
 	a.mu.Unlock()
@@ -56,7 +55,7 @@ func (a *app) runCapture(action string) {
 		return
 	}
 	// Keep the panel key until the screenshot overlay covers the frozen desktop.
-	if gs != nil && (action == "capture" || action == "qr" || action == "qrHotkey" || action == "ocr" || action == "ocrHotkey") && gs.IsControlCenterVisible() {
+	if gs != nil && (action == "capture" || action == "qr" || action == "qrHotkey" || action == "ocr" || action == "ocrHotkey" || action == "screenshotTranslate" || action == "screenshotTranslateHotkey") && gs.IsControlCenterVisible() {
 		_ = gs.HideControlCenter()
 		action = strings.TrimSuffix(action, "Hotkey")
 	}
@@ -162,7 +161,7 @@ func (a *app) syncCaptureKeys(c capture.Config) {
 				case "translateSelection":
 					a.runSelectionTranslate()
 				case "translateScreenshot":
-					a.runScreenshotTranslate()
+					a.runCapture("screenshotTranslateHotkey")
 				case "translateInput":
 					a.runInputTranslate()
 				default:

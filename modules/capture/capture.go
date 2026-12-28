@@ -86,4 +86,7 @@ type Service interface {
 	SpeakOffline(text, lang string, rate float64)
 	PlayAudioData(data []byte) error
 	StopSpeaking()
+	DetectLanguage(text string) string
+	LookupDictionary(text string) string
+	CopyText(text string)
 }

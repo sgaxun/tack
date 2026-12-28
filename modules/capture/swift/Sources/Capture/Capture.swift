@@ -59,7 +59,7 @@ final class CaptureService: Service {
     func run(action: String) {
         guard let o = options, !stopped, !active else { return }
         switch action {
-        case "capture", "qr", "ocr", "screenshotTranslate", "captureHotkey", "qrHotkey", "ocrHotkey":
+        case "capture", "qr", "ocr", "screenshotTranslate", "captureHotkey", "qrHotkey", "ocrHotkey", "screenshotTranslateHotkey":
             guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
                 let alert = NSAlert()
                 alert.messageText = "截图需要屏幕录制权限"
@@ -75,7 +75,7 @@ final class CaptureService: Service {
             scanning?.cancel()
             let hotkey = action.hasSuffix("Hotkey")
             let isPlainCapture = action == "capture" || action == "captureHotkey"
-            pendingScreenshotTranslate = (action == "screenshotTranslate")
+            pendingScreenshotTranslate = (action == "screenshotTranslate" || action == "screenshotTranslateHotkey")
             let shouldHideResults = !isPlainCapture && !results.isPinned
             let shouldHideTextPanel = !isPlainCapture && !textPanel.isPinned
             let dismissedResult = (shouldHideResults && results.isVisible) || (shouldHideTextPanel && textPanel.isVisible)
@@ -87,7 +87,13 @@ final class CaptureService: Service {
             active = true
             let mode: SelectionSession.CaptureMode = action.hasPrefix("qr")
                 ? .qr
-                : ((action.hasPrefix("ocr") || action == "screenshotTranslate") ? .ocr : .normal)
+                : ((action.hasPrefix("ocr") || action.hasPrefix("screenshotTranslate")) ? .ocr : .normal)
+            if mode == .ocr {
+                OCRWorkerClient.shared.warmup()
+                if pendingScreenshotTranslate {
+                    AppleTranslator.warmup(sourceLang: "en", targetLang: "zh-Hans")
+                }
+            }
             // A plain shortcut has no menu to dismiss. Freeze before the desktop moves.
             DispatchQueue.main.asyncAfter(deadline: .now() + (needsDismissal ? 0.12 : 0)) { [weak self] in
                 guard let self, !self.stopped, self.active else { return }
@@ -177,7 +183,7 @@ final class CaptureService: Service {
         }
     }
 
-    private func perform(_ action: String, _ image: CGImage, _ document: AnnotationDocument? = nil, anchorRect: CGRect? = nil) {
+    private func perform(_ action: String, _ image: CGImage, _ document: AnnotationDocument? = nil, anchorRect: CGRect? = nil, bypassCache: Bool = false) {
         guard let o = options, !stopped, !active else { return }
         switch action {
         case "copy":
@@ -222,46 +228,48 @@ final class CaptureService: Service {
             let isScreenshotTranslate = (action == "screenshotTranslate")
             scanning?.cancel()
             textPanel.showLoading(image: image, anchorRect: anchorRect) { [weak self] src in
-                self?.perform(action, src, anchorRect: anchorRect)
+                self?.perform(action, src, anchorRect: anchorRect, bypassCache: true)
             }
             if isScreenshotTranslate {
                 textPanel.setMode(.translate)
             }
             scanning = Task { [weak self] in
                 do {
-                    let result = try await Task.detached { try OCR.recognizeStructured(image) }.value
+                    let result = try await Task.detached { try OCR.recognizeStructured(image, bypassCache: bypassCache) }.value
                     guard let self, !Task.isCancelled else { return }
                     if result.isEmpty {
                         self.textPanel.showMessage("未识别到文字")
-                    } else {
-                        let entry = TextHistoryStore.shared.recordOCR(
-                            sourceText: result.paragraphText,
-                            rawText: result.rawText
+                    } else if isScreenshotTranslate {
+                        let sessionID = UUID().uuidString
+                        self.textPanel.showScreenshotTranslate(
+                            sessionID: sessionID,
+                            result: result,
+                            historyID: "",
+                            sourceLang: "auto",
+                            targetLang: ""
                         )
-                        let historyID = entry?.id ?? ""
-                        if isScreenshotTranslate {
-                            let sessionID = UUID().uuidString
-                            self.textPanel.showScreenshotTranslate(
-                                sessionID: sessionID,
-                                result: result,
-                                historyID: historyID,
-                                sourceLang: "auto",
-                                targetLang: ""
-                            )
-                            self.translateHandler?(TranslateEvent(
-                                kind: "ocr_translate",
-                                sessionID: sessionID,
-                                text: self.textPanel.currentText,
-                                sourceLang: "auto",
-                                targetLang: "",
-                                historyID: historyID,
-                                serviceID: "",
-                                strategy: ""
-                            ))
-                        } else {
-                            self.textPanel.updateResult(result)
-                            self.textPanel.setCurrentHistoryID(historyID)
-                        }
+                        self.translateHandler?(TranslateEvent(
+                            kind: "ocr_translate",
+                            sessionID: sessionID,
+                            text: self.textPanel.currentText,
+                            sourceLang: "auto",
+                            targetLang: "",
+                            historyID: "",
+                            serviceID: "",
+                            strategy: result.rawText
+                        ))
+                    } else {
+                        self.textPanel.updateResult(result)
+                        self.translateHandler?(TranslateEvent(
+                            kind: "ocr_record",
+                            sessionID: "",
+                            text: result.paragraphText,
+                            sourceLang: "",
+                            targetLang: "",
+                            historyID: "",
+                            serviceID: "",
+                            strategy: result.rawText
+                        ))
                     }
                 } catch {
                     if !Task.isCancelled {
@@ -347,7 +355,12 @@ final class CaptureService: Service {
     }
 
     func appleTranslate(text: String, sourceLang: String, targetLang: String) async throws -> String {
-        try await AppleTranslator.translate(text: text, sourceLang: sourceLang, targetLang: targetLang)
+        try await AppleTranslator.translate(
+            text: text,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            hostWindow: { [weak self] in self?.textPanel.activeWindow }
+        )
     }
 
     func speakOffline(text: String, lang: String, rate: Double) {
@@ -360,6 +373,21 @@ final class CaptureService: Service {
 
     func stopSpeaking() {
         SpeechPlayer.shared.stop()
+    }
+
+    func detectLanguage(text: String) -> String {
+        LanguageDetector.detect(text)
+    }
+
+    func lookupDictionary(text: String) -> String {
+        LanguageDetector.lookupDictionary(text) ?? ""
+    }
+
+    func copyText(text: String) {
+        guard !text.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
     }
 
     func shutdown() {

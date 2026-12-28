@@ -4,6 +4,44 @@ enum OCRParagraphProcessor {
     static func sortReadingOrder(_ lines: [OCRLine]) -> [OCRLine] {
         guard lines.count > 1 else { return lines }
 
+        if let (leftColumn, rightColumn) = splitTwoColumns(lines) {
+            return sortSingleColumnReadingOrder(leftColumn) + sortSingleColumnReadingOrder(rightColumn)
+        }
+        return sortSingleColumnReadingOrder(lines)
+    }
+
+    private static func splitTwoColumns(_ lines: [OCRLine]) -> ([OCRLine], [OCRLine])? {
+        guard lines.count >= 4 else { return nil }
+
+        let sortedByMinX = lines.sorted {
+            if $0.minX != $1.minX { return $0.minX < $1.minX }
+            return $0.maxX < $1.maxX
+        }
+
+        var runningMaxX = sortedByMinX[0].maxX
+        var bestSplitIndex: Int?
+        var bestGutter: Double = 0
+
+        for i in 1..<sortedByMinX.count {
+            let gutter = sortedByMinX[i].minX - runningMaxX
+            let leftCount = i
+            let rightCount = sortedByMinX.count - i
+            if gutter >= 0.06, leftCount >= 2, rightCount >= 2, gutter > bestGutter {
+                bestGutter = gutter
+                bestSplitIndex = i
+            }
+            if sortedByMinX[i].maxX > runningMaxX {
+                runningMaxX = sortedByMinX[i].maxX
+            }
+        }
+
+        guard let split = bestSplitIndex else { return nil }
+        return (Array(sortedByMinX[..<split]), Array(sortedByMinX[split...]))
+    }
+
+    private static func sortSingleColumnReadingOrder(_ lines: [OCRLine]) -> [OCRLine] {
+        guard lines.count > 1 else { return lines }
+
         // Sort top-to-bottom (descending midY in Vision's bottom-up coordinates),
         // then left-to-right (ascending minX) as a deterministic tie-breaker.
         let byVertical = lines.sorted {
@@ -46,6 +84,7 @@ enum OCRParagraphProcessor {
 
         var paragraphs: [String] = []
         var current = sorted[0].text
+        var inCodeBlock = isCodeLikeLine(sorted[0].text)
 
         for idx in 1..<sorted.count {
             let prev = sorted[idx - 1]
@@ -56,11 +95,23 @@ enum OCRParagraphProcessor {
                 continue
             }
 
+            let verticalGap = prev.minY - next.maxY
+            let nextIsCode = isCodeLikeLine(next.text)
+            let normalLineSpacing = verticalGap <= 0.55 * medianHeight
+
+            if normalLineSpacing && ((inCodeBlock && nextIsCode) || (isCodeLikeLine(prev.text) && nextIsCode) || (inCodeBlock && abs(next.minX - prev.minX) > 0.5 * medianHeight)) {
+                current += "\n" + next.text
+                inCodeBlock = true
+                continue
+            }
+
             if shouldBreakParagraph(prev: prev, next: next, medianHeight: medianHeight, typicalWidth: typicalWidth) {
                 paragraphs.append(current)
                 current = next.text
+                inCodeBlock = nextIsCode
             } else {
                 current = joinLines(current, next.text)
+                inCodeBlock = false
             }
         }
         paragraphs.append(current)
@@ -129,10 +180,10 @@ enum OCRParagraphProcessor {
     }
 
     static func joinLines(_ lhs: String, _ rhs: String) -> String {
-        let left = lhs.replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression)
-        let right = rhs.replacingOccurrences(of: #"^\s+"#, with: "", options: .regularExpression)
-        guard !left.isEmpty else { return right }
-        guard !right.isEmpty else { return left }
+        let left = trimTrailingWhitespace(lhs)
+        let right = trimLeadingWhitespace(rhs)
+        guard !left.isEmpty else { return String(right) }
+        guard !right.isEmpty else { return String(left) }
 
         // Remove trailing soft hyphen before an ASCII letter (e.g., "infor-" + "mation" -> "information").
         if left.hasSuffix("\u{00AD}"), let firstRight = right.first, isASCIILetter(firstRight) {
@@ -145,18 +196,67 @@ enum OCRParagraphProcessor {
         }
 
         guard let lastChar = left.last, let firstChar = right.first else {
-            return left + right
+            return String(left) + right
         }
 
         // CJK-to-CJK or CJK punctuation boundary: join with no space.
         if isCJKPunctuation(lastChar) || isCJKPunctuation(firstChar) {
-            return left + right
+            return String(left) + right
         }
         if isCJKCharacter(lastChar) && isCJKCharacter(firstChar) {
-            return left + right
+            return String(left) + right
         }
 
-        return left + " " + right
+        return String(left) + " " + right
+    }
+
+    private static func trimTrailingWhitespace(_ s: String) -> Substring {
+        var end = s.endIndex
+        while end > s.startIndex {
+            let prev = s.index(before: end)
+            if s[prev].isWhitespace {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return s[..<end]
+    }
+
+    private static func trimLeadingWhitespace(_ s: String) -> Substring {
+        s.drop(while: \.isWhitespace)
+    }
+
+    private static func isCodeLikeLine(_ text: String) -> Bool {
+        let trimmed = text.drop(while: \.isWhitespace)
+        guard !trimmed.isEmpty else { return false }
+
+        if text.hasPrefix("  ") || text.hasPrefix("\t") {
+            return true
+        }
+        if trimmed.hasSuffix("{") || trimmed.hasSuffix("}") || trimmed.hasSuffix(";") || trimmed == "{" || trimmed == "}" {
+            return true
+        }
+
+        let codePrefixes = [
+            "func ", "let ", "var ", "const ", "def ", "class ", "struct ", "enum ",
+            "protocol ", "import ", "return ", "if ", "else ", "for ", "while ",
+            "switch ", "case ", "guard ", "private ", "public ", "static ", "//", "/*"
+        ]
+        for prefix in codePrefixes where trimmed.hasPrefix(prefix) {
+            return true
+        }
+
+        let codeTokens = ["->", "=>", ":=", "==", "!=", "<=", ">=", "&&", "||", " = "]
+        for token in codeTokens where trimmed.contains(token) {
+            return true
+        }
+
+        if trimmed.contains("(") && trimmed.contains(")") && !trimmed.contains("。") && !trimmed.hasSuffix(".") {
+            return true
+        }
+
+        return false
     }
 
     private static func isASCIILetter(_ ch: Character) -> Bool {

@@ -362,4 +362,117 @@ final class TextPanelTests: XCTestCase {
         XCTAssertEqual(TextPanel.toCamelCase("User-Profile Name"), "userProfileName")
         XCTAssertEqual(TextPanel.toSnakeCase("User-Profile Name"), "user_profile_name")
     }
+
+    @MainActor
+    func testShowTranslateFocusInputDoesNotActivateApp() throws {
+        let (panel, board, defaults, suite) = try makePanel()
+        defer {
+            panel.hide()
+            board.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let wasActive = NSRunningApplication.current.isActive
+        panel.showTranslate(
+            sessionID: "input-1",
+            text: "",
+            sourceLang: "auto",
+            targetLang: "auto",
+            focusInput: true
+        )
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(NSRunningApplication.current.isActive, wasActive)
+        XCTAssertEqual(panel.mode, .translate)
+    }
+
+    @MainActor
+    func testInputPlaceholderHidesDuringIMEMarkedText() throws {
+        let (panel, board, defaults, suite) = try makePanel()
+        defer {
+            panel.hide()
+            board.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        panel.showTranslate(
+            sessionID: "ime-1",
+            text: "",
+            sourceLang: "auto",
+            targetLang: "auto",
+            focusInput: true
+        )
+        XCTAssertTrue(panel.isInputPlaceholderVisible)
+
+        panel.inputTextView.setMarkedText(
+            "ce'u",
+            selectedRange: NSRange(location: 4, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertFalse(panel.isInputPlaceholderVisible)
+
+        panel.inputTextView.setMarkedText(
+            "",
+            selectedRange: NSRange(location: 0, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(panel.isInputPlaceholderVisible)
+    }
+
+    @MainActor
+    func testAppleDownloadButtonVisibilityBySectionState() throws {
+        let (panel, board, defaults, suite) = try makePanel()
+        defer {
+            panel.hide()
+            board.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        panel.showTranslate(sessionID: "dl-1", text: "Hello", sourceLang: "en", targetLang: "zh-Hans", focusInput: false)
+
+        // Apple missing language pack error -> download button visible
+        panel.updateTranslateSections(sessionID: "dl-1", sections: [
+            TextPanelResultSection(
+                id: "apple",
+                title: "系统翻译",
+                body: "离线语言包尚未下载（需要「英语」与「简体中文」），下载一次后即可免费离线使用。",
+                isStreaming: false,
+                isError: true
+            ),
+            TextPanelResultSection(
+                id: "deepl",
+                title: "DeepL",
+                body: "离线语言包尚未下载",
+                isStreaming: false,
+                isError: true
+            )
+        ])
+        XCTAssertTrue(panel.isDownloadButtonVisible(forServiceID: "apple"))
+        XCTAssertFalse(panel.isDownloadButtonVisible(forServiceID: "deepl"))
+
+        // Apple normal result -> download button hidden
+        panel.updateTranslateSections(sessionID: "dl-1", sections: [
+            TextPanelResultSection(
+                id: "apple",
+                title: "系统翻译",
+                body: "你好",
+                isStreaming: false,
+                isError: false
+            )
+        ])
+        XCTAssertFalse(panel.isDownloadButtonVisible(forServiceID: "apple"))
+
+        // Apple other error -> download button hidden
+        panel.updateTranslateSections(sessionID: "dl-1", sections: [
+            TextPanelResultSection(
+                id: "apple",
+                title: "系统翻译",
+                body: "Apple 离线翻译超时，请检查离线语言包或重试。",
+                isStreaming: false,
+                isError: true
+            )
+        ])
+        XCTAssertFalse(panel.isDownloadButtonVisible(forServiceID: "apple"))
+    }
 }

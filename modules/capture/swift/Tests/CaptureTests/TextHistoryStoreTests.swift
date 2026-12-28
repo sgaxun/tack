@@ -161,4 +161,44 @@ final class TextHistoryStoreTests: XCTestCase {
         _ = store.recordOCR(sourceText: "Notify me", rawText: "Notify me")
         wait(for: [exp], timeout: 2.0)
     }
+
+    func testLoadReplaysNDJSONJournalOps() throws {
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let base = TextHistoryEntry(
+            id: "base-1",
+            createdAt: 1700000000000,
+            kind: "ocr",
+            starred: false,
+            sourceText: "Old",
+            rawText: "Old",
+            sourceLang: "",
+            targetLang: "",
+            results: []
+        )
+        store.save([base])
+
+        let journalURL = URL(fileURLWithPath: store.fileURL.path + ".journal")
+        let lines = [
+            #"{"op":"prepend","entry":{"id":"ocr-2","createdAt":1700000001000,"kind":"ocr","starred":false,"sourceText":"Hello","rawText":"Hello","sourceLang":"","targetLang":"","results":[]}}"#,
+            #"{"op":"replace_first","entry":{"id":"ocr-2","createdAt":1700000002000,"kind":"ocr","starred":false,"sourceText":"Hello","rawText":"Hello\n","sourceLang":"","targetLang":"","results":[]}}"#,
+            #"{"op":"upgrade_ocr","id":"ocr-2","sourceLang":"en","targetLang":"zh-Hans","results":[{"serviceID":"apple","serviceName":"系统翻译","text":"你好","isError":false}]}"#,
+            #"{"op":"upsert_result","id":"ocr-2","result":{"serviceID":"openai","serviceName":"OpenAI","text":"您好","isError":false}}"#,
+            #"{"op":"toggle_star","id":"ocr-2"}"#
+        ].joined(separator: "\n") + "\n"
+        try lines.write(to: journalURL, atomically: true, encoding: .utf8)
+
+        let loaded = store.load()
+        XCTAssertEqual(loaded.count, 2)
+        XCTAssertEqual(loaded[0].id, "ocr-2")
+        XCTAssertEqual(loaded[0].kind, "ocr_translate")
+        XCTAssertEqual(loaded[0].rawText, "Hello\n")
+        XCTAssertEqual(loaded[0].sourceLang, "en")
+        XCTAssertEqual(loaded[0].targetLang, "zh-Hans")
+        XCTAssertTrue(loaded[0].starred)
+        XCTAssertEqual(loaded[0].results.count, 2)
+        XCTAssertEqual(loaded[0].results[1].text, "您好")
+        XCTAssertEqual(loaded[1].id, "base-1")
+    }
 }

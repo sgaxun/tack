@@ -32,6 +32,10 @@ type mockCaptureService struct {
 	audioCh      chan []byte
 	panelPrefs   []capturemod.TranslatePanelPrefs
 	metas        []string
+	detectedLang string
+	dictLookup   string
+	copied       []string
+	keychainGets int
 }
 
 func newMockCaptureService() *mockCaptureService {
@@ -85,6 +89,7 @@ func (m *mockCaptureService) GrabSelectedText(context.Context) (string, error) {
 func (m *mockCaptureService) KeychainGet(account string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.keychainGets++
 	return m.secrets[account], nil
 }
 func (m *mockCaptureService) KeychainSet(account, value string) error {
@@ -127,6 +132,21 @@ func (m *mockCaptureService) PlayAudioData(data []byte) error {
 func (m *mockCaptureService) StopSpeaking() {
 	m.mu.Lock()
 	m.stoppedSpeak++
+	m.mu.Unlock()
+}
+func (m *mockCaptureService) DetectLanguage(string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.detectedLang
+}
+func (m *mockCaptureService) LookupDictionary(string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.dictLookup
+}
+func (m *mockCaptureService) CopyText(text string) {
+	m.mu.Lock()
+	m.copied = append(m.copied, text)
 	m.mu.Unlock()
 }
 
@@ -445,5 +465,94 @@ func TestTriggerServiceSetStrategyToggleStarAndCleanSelection(t *testing.T) {
 	cleaned := translate.CleanSelectionText("multi-\nline\ntext", true, true)
 	if cleaned != "multiline text" {
 		t.Fatalf("expected 'multiline text', got %q", cleaned)
+	}
+}
+
+func TestSecretStoreCacheAndCopyTextAndOCRRecordAndDictionary(t *testing.T) {
+	t.Setenv("TACK_CONFIG", t.TempDir()+"/config.json")
+
+	mockSvc := newMockCaptureService()
+	store := newCaptureSecretStore(mockSvc)
+	if err := store.Set("acct-1", "secret-v1"); err != nil {
+		t.Fatalf("Set failed: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		got, err := store.Get("acct-1")
+		if err != nil || got != "secret-v1" {
+			t.Fatalf("Get(%d) = %q, %v", i, got, err)
+		}
+	}
+	mockSvc.mu.Lock()
+	gets := mockSvc.keychainGets
+	mockSvc.mu.Unlock()
+	if gets != 0 {
+		t.Fatalf("expected 0 KeychainGet calls after write-through Set, got %d", gets)
+	}
+	if err := store.Delete("acct-1"); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	got, _ := store.Get("acct-1")
+	if got != "" {
+		t.Fatalf("expected empty after Delete, got %q", got)
+	}
+	mockSvc.mu.Lock()
+	getsAfterDelete := mockSvc.keychainGets
+	mockSvc.mu.Unlock()
+	if getsAfterDelete != 1 {
+		t.Fatalf("expected 1 KeychainGet call after Delete, got %d", getsAfterDelete)
+	}
+
+	// copyText uses svc.CopyText
+	a := &app{captureSvc: mockSvc}
+	a.copyText("hello clipboard")
+	mockSvc.mu.Lock()
+	copied := append([]string(nil), mockSvc.copied...)
+	mockSvc.mu.Unlock()
+	if len(copied) != 1 || copied[0] != "hello clipboard" {
+		t.Fatalf("expected CopyText('hello clipboard'), got %v", copied)
+	}
+
+	// ocr_record event writes to texthistory and pushes historyID via SetTranslateMeta
+	a.handleTranslateEvent(capturemod.TranslateEvent{
+		Kind:     "ocr_record",
+		Text:     "Recognized paragraph",
+		Strategy: "Recognized\nparagraph",
+	})
+	deadline := time.After(2 * time.Second)
+	for {
+		entries, err := texthistory.Load(textHistoryPath())
+		if err == nil && len(entries) == 1 && entries[0].Kind == "ocr" {
+			if entries[0].SourceText != "Recognized paragraph" || entries[0].RawText != "Recognized\nparagraph" {
+				t.Fatalf("unexpected ocr_record entry: %+v", entries[0])
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for ocr_record")
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+
+	// Single-word translate prepends system-dictionary section when LookupDictionary returns non-empty
+	mockSvc.mu.Lock()
+	mockSvc.dictLookup = "n. 测试；试验"
+	mockSvc.mu.Unlock()
+	a.translateMgr = &translate.Manager{
+		Secrets: store,
+		Apple:   captureAppleTranslator{svc: mockSvc},
+		Client:  translate.NewOptimizedHTTPClient(),
+	}
+	a.cfg.normalizeTranslate()
+	a.cfg.TranslateServices = nil
+	a.startTranslation("sess-dict", "translate", "", "test", "", "en", "zh-Hans")
+
+	select {
+	case secs := <-mockSvc.updateCh:
+		if len(secs) < 1 || secs[0].ID != "system-dictionary" || secs[0].Title != "系统词典" || secs[0].Body != "n. 测试；试验" {
+			t.Fatalf("unexpected dictionary sections: %+v", secs)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for system-dictionary section")
 	}
 }

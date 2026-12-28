@@ -45,10 +45,11 @@ enum SelectionGrabber {
 
         postCmdC()
 
+        let backoffMillis: [UInt64] = [2, 3, 5, 8, 12, 15, 15, 15, 15, 15, 15, 15, 15, 15]
         var copied = ""
-        for _ in 0..<14 {
+        for delayMs in backoffMillis {
             try Task.checkCancellation()
-            try await Task.sleep(nanoseconds: 15_000_000)
+            try await Task.sleep(nanoseconds: delayMs * 1_000_000)
             if board.changeCount != initialChangeCount {
                 copied = board.string(forType: .string) ?? ""
                 break
@@ -76,10 +77,16 @@ enum SelectionGrabber {
     @MainActor
     private static func snapshotPasteboard(_ board: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]] {
         guard let items = board.pasteboardItems else { return [] }
+        let maxBytes = 16 * 1024 * 1024
+        var totalBytes = 0
         return items.map { item in
             var dict: [NSPasteboard.PasteboardType: Data] = [:]
             for type in item.types {
                 if let data = item.data(forType: type) {
+                    guard data.count <= maxBytes, totalBytes + data.count <= maxBytes else {
+                        continue
+                    }
+                    totalBytes += data.count
                     dict[type] = data
                 }
             }

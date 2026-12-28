@@ -10,13 +10,13 @@ struct TextHistoryResultItem: Codable, Equatable, Sendable {
 struct TextHistoryEntry: Codable, Equatable, Identifiable, Sendable {
     let id: String
     let createdAt: Int64
-    let kind: String
+    var kind: String
     var starred: Bool
     let sourceText: String
     let rawText: String
-    let sourceLang: String
-    let targetLang: String
-    let results: [TextHistoryResultItem]
+    var sourceLang: String
+    var targetLang: String
+    var results: [TextHistoryResultItem]
 }
 
 final class TextHistoryStore: @unchecked Sendable {
@@ -70,7 +70,7 @@ final class TextHistoryStore: @unchecked Sendable {
         guard !trimmedSource.isEmpty else { return nil }
         let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveRaw = trimmedRaw.isEmpty ? trimmedSource : trimmedRaw
-        let now = Int64(Date().timeIntervalSince1970)
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
 
         let recorded: TextHistoryEntry? = lock.withLock {
             var entries = loadUnlocked()
@@ -168,11 +168,81 @@ final class TextHistoryStore: @unchecked Sendable {
 
     // MARK: - Private Helpers
 
+    private struct JournalOp: Decodable {
+        let op: String
+        let entry: TextHistoryEntry?
+        let id: String?
+        let sourceLang: String?
+        let targetLang: String?
+        let results: [TextHistoryResultItem]?
+        let result: TextHistoryResultItem?
+    }
+
+    private var journalURL: URL {
+        URL(fileURLWithPath: fileURL.path + ".journal")
+    }
+
     private func loadUnlocked() -> [TextHistoryEntry] {
-        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
-            return []
+        var entries: [TextHistoryEntry]
+        if let data = try? Data(contentsOf: fileURL), !data.isEmpty {
+            entries = (try? decoder.decode([TextHistoryEntry].self, from: data)) ?? []
+        } else {
+            entries = []
         }
-        return (try? decoder.decode([TextHistoryEntry].self, from: data)) ?? []
+
+        if let journalData = try? Data(contentsOf: journalURL),
+           !journalData.isEmpty,
+           let text = String(data: journalData, encoding: .utf8) {
+            for line in text.split(whereSeparator: \.isNewline) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty,
+                      let lineData = trimmed.data(using: .utf8),
+                      let op = try? decoder.decode(JournalOp.self, from: lineData) else {
+                    continue
+                }
+                applyJournalOp(op, to: &entries)
+            }
+        }
+        return entries
+    }
+
+    private func applyJournalOp(_ op: JournalOp, to entries: inout [TextHistoryEntry]) {
+        switch op.op {
+        case "prepend":
+            guard let entry = op.entry else { return }
+            entries.insert(entry, at: 0)
+            pruneUnlocked(&entries)
+        case "replace_first":
+            guard let entry = op.entry else { return }
+            if let first = entries.first, first.kind == "ocr", first.sourceText == entry.sourceText {
+                entries[0] = entry
+            } else {
+                entries.insert(entry, at: 0)
+                pruneUnlocked(&entries)
+            }
+        case "upgrade_ocr":
+            guard let id = op.id,
+                  let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+            entries[idx].kind = "ocr_translate"
+            if let sourceLang = op.sourceLang { entries[idx].sourceLang = sourceLang }
+            if let targetLang = op.targetLang { entries[idx].targetLang = targetLang }
+            entries[idx].results = op.results ?? []
+        case "upsert_result":
+            guard let id = op.id,
+                  let item = op.result,
+                  let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+            if let rIdx = entries[idx].results.firstIndex(where: { $0.serviceID == item.serviceID }) {
+                entries[idx].results[rIdx] = item
+            } else {
+                entries[idx].results.append(item)
+            }
+        case "toggle_star":
+            guard let id = op.id,
+                  let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+            entries[idx].starred.toggle()
+        default:
+            break
+        }
     }
 
     private func saveUnlocked(_ entries: [TextHistoryEntry]) -> Bool {
@@ -181,6 +251,7 @@ final class TextHistoryStore: @unchecked Sendable {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let data = try encoder.encode(entries)
             try data.write(to: fileURL, options: .atomic)
+            try? FileManager.default.removeItem(at: journalURL)
             return true
         } catch {
             return false

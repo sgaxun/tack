@@ -24,6 +24,7 @@ private enum PanelTheme {
 
 private final class UnifiedTextPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
     var isTranslateMode: Bool = false
     var onCancel: (() -> Void)?
     var onCopySelectionOrAll: (() -> Void)?
@@ -88,6 +89,20 @@ private final class UnifiedTextPanel: NSPanel {
             }
         }
         super.sendEvent(event)
+    }
+}
+
+private final class TranslateInputTextView: NSTextView {
+    var onMarkedTextChange: (() -> Void)?
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        onMarkedTextChange?()
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        onMarkedTextChange?()
     }
 }
 
@@ -808,6 +823,36 @@ private final class HeaderHoverView: NSView {
 }
 
 @MainActor
+private final class AccentActionButton: NSButton {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        imagePosition = .imageLeading
+        imageHugsTitle = true
+        contentTintColor = .white
+        setButtonType(.momentaryPushIn)
+        updateLayerColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        return NSSize(width: base.width + 22, height: 28)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLayerColors()
+    }
+
+    func updateLayerColors() {
+        layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+    }
+}
+
 private final class SectionCardView: HairlineBoxView {
     private let headerView = HeaderHoverView()
     private let badgeView = NSView()
@@ -819,6 +864,7 @@ private final class SectionCardView: HairlineBoxView {
     private let retryButton = PanelIconButton()
     private let chevronView = NSImageView()
     private let bodyLabel = NSTextField(wrappingLabelWithString: "")
+    private let downloadButton = AccentActionButton()
     private let footerStack = NSStackView()
     private let speakButton = PanelIconButton()
     private let copyButton = PanelIconButton()
@@ -826,20 +872,28 @@ private final class SectionCardView: HairlineBoxView {
     private let snakeButton = PanelIconButton()
 
     private var footerBottomConstraint: NSLayoutConstraint?
+    private var downloadBottomConstraint: NSLayoutConstraint?
     private var bodyBottomConstraint: NSLayoutConstraint?
     private var headerBottomConstraint: NSLayoutConstraint?
 
     private let sectionID: String
     private var currentBody: String = ""
+    private var currentTitle: String = ""
+    private var currentFontSize: CGFloat = 0
     private var currentStrategy: String = "normal"
     private var currentIdle: Bool = false
     private var currentIsError: Bool = false
+    private var currentIsStreaming: Bool = false
+    private var shouldShowDownloadButton: Bool = false
     private(set) var isCollapsed: Bool = true
     private var userToggledCollapse: Bool = false
+
+    var isDownloadButtonVisible: Bool { !downloadButton.isHidden }
 
     var onSpeak: ((String) -> Void)?
     var onCopy: ((String) -> Void)?
     var onTriggerService: ((String) -> Void)?
+    var onDownloadLanguagePack: ((String) -> Void)?
     var onSetStrategy: ((String, String) -> Void)?
     var onSetCollapsed: ((String, Bool) -> Void)?
     var onToggleCollapse: (() -> Void)?
@@ -850,6 +904,7 @@ private final class SectionCardView: HairlineBoxView {
         onSpeak: @escaping (String) -> Void,
         onCopy: @escaping (String) -> Void,
         onTriggerService: @escaping (String) -> Void,
+        onDownloadLanguagePack: @escaping (String) -> Void,
         onSetStrategy: @escaping (String, String) -> Void,
         onSetCollapsed: @escaping (String, Bool) -> Void,
         onToggleCollapse: @escaping () -> Void
@@ -858,6 +913,7 @@ private final class SectionCardView: HairlineBoxView {
         self.onSpeak = onSpeak
         self.onCopy = onCopy
         self.onTriggerService = onTriggerService
+        self.onDownloadLanguagePack = onDownloadLanguagePack
         self.onSetStrategy = onSetStrategy
         self.onSetCollapsed = onSetCollapsed
         self.onToggleCollapse = onToggleCollapse
@@ -913,6 +969,21 @@ private final class SectionCardView: HairlineBoxView {
         bodyLabel.isSelectable = true
         bodyLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        let downloadCfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        downloadButton.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "下载离线语言包")?.withSymbolConfiguration(downloadCfg)
+        downloadButton.attributedTitle = NSAttributedString(
+            string: "下载离线语言包",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: NSColor.white
+            ]
+        )
+        downloadButton.setAccessibilityLabel("下载离线语言包")
+        downloadButton.target = self
+        downloadButton.action = #selector(downloadLanguagePackClicked)
+        downloadButton.translatesAutoresizingMaskIntoConstraints = false
+        downloadButton.isHidden = true
+
         configureActionButton(speakButton, symbol: "speaker.wave.2", title: "朗读译文", action: #selector(speakClicked))
         configureActionButton(copyButton, symbol: "doc.on.doc", title: "复制译文", action: #selector(copyClicked))
         configureBadgedCopyButton(camelButton, letter: "C", title: "复制为 camelCase", action: #selector(camelClicked))
@@ -928,6 +999,7 @@ private final class SectionCardView: HairlineBoxView {
 
         addSubview(headerView)
         addSubview(bodyLabel)
+        addSubview(downloadButton)
         addSubview(footerStack)
 
         NSLayoutConstraint.activate([
@@ -963,6 +1035,11 @@ private final class SectionCardView: HairlineBoxView {
             bodyLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             bodyLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
 
+            downloadButton.topAnchor.constraint(equalTo: bodyLabel.bottomAnchor, constant: 8),
+            downloadButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            downloadButton.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
+            downloadButton.heightAnchor.constraint(equalToConstant: 28),
+
             footerStack.topAnchor.constraint(equalTo: bodyLabel.bottomAnchor, constant: 6),
             footerStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             footerStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -10),
@@ -971,6 +1048,7 @@ private final class SectionCardView: HairlineBoxView {
 
         headerBottomConstraint = headerView.bottomAnchor.constraint(equalTo: bottomAnchor)
         footerBottomConstraint = footerStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8)
+        downloadBottomConstraint = downloadButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10)
         bodyBottomConstraint = bodyLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10)
 
         configureBadge(for: section.id)
@@ -1065,11 +1143,33 @@ private final class SectionCardView: HairlineBoxView {
     }
 
     func update(_ section: TextPanelResultSection, fontSize: CGFloat) {
+        let normalizedStrategy = section.strategy.isEmpty ? "normal" : section.strategy
+        let isIdle = section.idle || (section.body.isEmpty && !section.isStreaming && !section.isError)
+        let effectiveCollapsed = userToggledCollapse ? isCollapsed : (section.collapsed || isIdle)
+
+        if section.isStreaming && currentIsStreaming &&
+            section.isError == currentIsError &&
+            effectiveCollapsed == isCollapsed &&
+            isIdle == currentIdle &&
+            normalizedStrategy == currentStrategy &&
+            section.title == currentTitle &&
+            fontSize == currentFontSize &&
+            section.body.isEmpty == currentBody.isEmpty {
+            if section.body != currentBody {
+                currentBody = section.body
+                bodyLabel.stringValue = section.body
+            }
+            return
+        }
+
         currentBody = section.body
-        currentStrategy = section.strategy.isEmpty ? "normal" : section.strategy
-        currentIdle = section.idle
+        currentTitle = section.title
+        currentFontSize = fontSize
+        currentStrategy = normalizedStrategy
+        currentIdle = isIdle
         let isError = section.isError
         currentIsError = isError
+        currentIsStreaming = section.isStreaming
         fillColorProvider = {
             if isError {
                 return NSColor.systemRed.withAlphaComponent(0.10)
@@ -1097,36 +1197,45 @@ private final class SectionCardView: HairlineBoxView {
         speakButton.isHidden = !hasBody || isError
         copyButton.isHidden = !hasBody
 
-        let isIdle = section.idle || (section.body.isEmpty && !section.isStreaming && !section.isError)
+        shouldShowDownloadButton = sectionID == "apple" && isError && !section.isStreaming && section.body.contains("离线语言包尚未下载")
         if !userToggledCollapse {
-            isCollapsed = section.collapsed || isIdle
+            isCollapsed = effectiveCollapsed
         }
         applyCollapseState(isStreaming: section.isStreaming)
+        downloadButton.updateLayerColors()
         refreshColors()
     }
 
     private func applyCollapseState(isStreaming: Bool = false) {
         bodyLabel.isHidden = isCollapsed
         let showFooter = !isCollapsed && !currentBody.isEmpty && !currentIsError
+        let showDownload = !isCollapsed && shouldShowDownloadButton
         footerStack.isHidden = !showFooter
+        downloadButton.isHidden = !showDownload
         streamingLabel.isHidden = !isStreaming
         streamingLabel.stringValue = isCollapsed ? "•••••" : "…"
+
+        headerBottomConstraint?.isActive = false
+        footerBottomConstraint?.isActive = false
+        downloadBottomConstraint?.isActive = false
+        bodyBottomConstraint?.isActive = false
+
         if isCollapsed {
-            footerBottomConstraint?.isActive = false
-            bodyBottomConstraint?.isActive = false
             headerBottomConstraint?.isActive = true
         } else if showFooter {
-            headerBottomConstraint?.isActive = false
-            bodyBottomConstraint?.isActive = false
             footerBottomConstraint?.isActive = true
+        } else if showDownload {
+            downloadBottomConstraint?.isActive = true
         } else {
-            headerBottomConstraint?.isActive = false
-            footerBottomConstraint?.isActive = false
             bodyBottomConstraint?.isActive = true
         }
         let cfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
         let symbol = isCollapsed ? "chevron.left" : "chevron.down"
         chevronView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }
+
+    @objc private func downloadLanguagePackClicked() {
+        onDownloadLanguagePack?(sectionID)
     }
 
     @objc private func headerClicked() {
@@ -1263,7 +1372,7 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     private let preview = ClickableImageView()
     private let textContainer = HairlineBoxView()
     private let scroll = NSScrollView()
-    private let textView = NSTextView()
+    private let textView = TranslateInputTextView()
     private let inputPlaceholderLabel = NSTextField(labelWithString: "输入要翻译的文本，按 Enter 翻译…")
     private let inputInlineBar = NSView()
     private let inputSpeakButton = PanelIconButton()
@@ -1333,6 +1442,8 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     var onTranslateEvent: ((TranslateEvent) -> Void)?
 
     private var sectionCardMap: [String: SectionCardView] = [:]
+    private var lastPinnedIDs: [String] = []
+    private var lastAppliedContentSize: NSSize?
     private var image: CGImage?
     private var lastResult: OCRRecognitionResult?
     private var retry: ((CGImage) -> Void)?
@@ -1343,12 +1454,18 @@ final class TextPanel: NSObject, NSTextViewDelegate {
     private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
 
     var isVisible: Bool { panel.isVisible }
+    var activeWindow: NSWindow? { panel.isVisible ? panel : nil }
     var currentText: String { textView.string }
     var statsText: String { statsLabel.stringValue }
     var statusText: String { statusLabel.stringValue }
     var hasImageReference: Bool { image != nil || preview.image != nil }
     var isResultSlotVisible: Bool { !resultSlotContainer.isHidden }
+    func isDownloadButtonVisible(forServiceID serviceID: String) -> Bool {
+        sectionCardMap[serviceID]?.isDownloadButtonVisible ?? false
+    }
     var panelFrame: NSRect { panel.frame }
+    var isInputPlaceholderVisible: Bool { !inputPlaceholderLabel.isHidden }
+    var inputTextView: NSTextView { textView }
 
     init(
         board: NSPasteboard = .general,
@@ -1551,6 +1668,9 @@ final class TextPanel: NSObject, NSTextViewDelegate {
             .paragraphStyle: paragraphStyle
         ]
         textView.delegate = self
+        textView.onMarkedTextChange = { [weak self] in
+            self?.updateInputPlaceholderVisibility()
+        }
         scroll.documentView = textView
         textContainer.addSubview(scroll)
 
@@ -1797,6 +1917,7 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         pinnedBarStack.orientation = .horizontal
         pinnedBarStack.spacing = 4
         pinnedBarStack.alignment = .centerY
+        pinnedBarStack.isHidden = true
         pinnedBarStack.translatesAutoresizingMaskIntoConstraints = false
 
         let leftLangZone = NSView()
@@ -1958,6 +2079,11 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         }
     }
 
+    private func presentPanelWithoutActivatingApp() {
+        panel.orderFrontRegardless()
+        panel.makeKey()
+    }
+
     func showLoading(image: CGImage, anchorRect: CGRect? = nil, retry: @escaping (CGImage) -> Void) {
         dropdown.dismiss()
         currentSessionID = ""
@@ -1979,7 +2105,7 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         loadingSpinner.startAnimation(nil)
 
         positionPanel(anchorRect: anchorRect, textForSizing: "")
-        panel.makeKeyAndOrderFront(nil)
+        presentPanelWithoutActivatingApp()
         panel.makeFirstResponder(textView)
         installDismissMonitors()
     }
@@ -2028,13 +2154,11 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         } else {
             resizeHeightForContent(text)
         }
+        presentPanelWithoutActivatingApp()
         if focusInput {
-            NSApp.activate(ignoringOtherApps: true)
-            panel.makeKeyAndOrderFront(nil)
             panel.makeFirstResponder(textView)
             textView.setSelectedRange(NSRange(location: textView.string.utf16.count, length: 0))
         } else {
-            panel.makeKeyAndOrderFront(nil)
             panel.makeFirstResponder(nil)
         }
         installDismissMonitors()
@@ -2077,7 +2201,7 @@ final class TextPanel: NSObject, NSTextViewDelegate {
 
         if !panel.isVisible {
             positionPanel(anchorRect: nil, textForSizing: resolved)
-            panel.makeKeyAndOrderFront(nil)
+            presentPanelWithoutActivatingApp()
         } else {
             resizeHeightForContent(resolved)
         }
@@ -2130,7 +2254,7 @@ final class TextPanel: NSObject, NSTextViewDelegate {
 
         if !panel.isVisible {
             positionPanel(anchorRect: nil, textForSizing: resolved)
-            panel.makeKeyAndOrderFront(nil)
+            presentPanelWithoutActivatingApp()
         } else {
             resizeHeightForContent(resolved)
         }
@@ -2141,6 +2265,7 @@ final class TextPanel: NSObject, NSTextViewDelegate {
 
     func handleExternalDismiss() {
         guard isVisible, !isPinned, !isLoading else { return }
+        if panel.attachedSheet != nil || AppleTranslator.isDownloadPromptActive { return }
         if Date().timeIntervalSince(lastShownAt) < 0.35 { return }
         hide()
     }
@@ -2162,7 +2287,11 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         let pinnedSections = sections.filter { $0.strategy == "pin_to_bar" && $0.idle }
         let visibleSections = sections.filter { !($0.strategy == "pin_to_bar" && $0.idle) }
 
-        rebuildPinnedBarIcons(pinnedSections)
+        let pinnedIDs = pinnedSections.map(\.id)
+        if pinnedIDs != lastPinnedIDs {
+            lastPinnedIDs = pinnedIDs
+            rebuildPinnedBarIcons(pinnedSections)
+        }
 
         let oldIDs = resultSections.map(\.id)
         let newIDs = visibleSections.map(\.id)
@@ -2205,6 +2334,17 @@ final class TextPanel: NSObject, NSTextViewDelegate {
                     },
                     onTriggerService: { [weak self] serviceID in
                         guard let self else { return }
+                        self.emitTranslateEvent(
+                            kind: "trigger_service",
+                            text: self.textView.string,
+                            sourceLang: self.currentSourceLang,
+                            targetLang: self.currentTargetLang,
+                            serviceID: serviceID
+                        )
+                    },
+                    onDownloadLanguagePack: { [weak self] serviceID in
+                        guard let self else { return }
+                        AppleTranslator.requestDownloadPromptOnNextTranslate()
                         self.emitTranslateEvent(
                             kind: "trigger_service",
                             text: self.textView.string,
@@ -2439,7 +2579,7 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         languageBar.isHidden = isOCR
         inputInlineBar.isHidden = false
         resultDivider.isHidden = true
-        inputPlaceholderLabel.isHidden = !(!isOCR && textView.string.isEmpty)
+        updateInputPlaceholderVisibility()
 
         inlineProcessButton.isHidden = !isOCR
         inlineOCRPill.isHidden = !isOCR
@@ -2635,6 +2775,15 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         let screen = activeScreen()
         let topLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
         let size = NSSize(width: max(panel.frame.width, targetWidth()), height: targetHeight(for: text, on: screen))
+        if abs(size.height - panel.contentLayoutRect.height) < 1 && abs(size.width - panel.contentLayoutRect.width) < 1 {
+            return
+        }
+        if let last = lastAppliedContentSize,
+           abs(size.height - last.height) < 1 && abs(size.width - last.width) < 1,
+           abs(size.height - panel.contentLayoutRect.height) < 1 && abs(size.width - panel.contentLayoutRect.width) < 1 {
+            return
+        }
+        lastAppliedContentSize = size
         panel.setContentSize(size)
         if let visible = screen?.visibleFrame {
             panel.setFrameTopLeftPoint(Self.clampedFrameTopLeft(topLeft, size: size, inside: visible))
@@ -2673,7 +2822,12 @@ final class TextPanel: NSObject, NSTextViewDelegate {
         inputClearButton.isHidden = (mode == .ocr || s.isEmpty)
         inputCopyButton.isHidden = s.isEmpty
         inputSpeakButton.isHidden = s.isEmpty
-        inputPlaceholderLabel.isHidden = !(mode == .translate && s.isEmpty)
+        updateInputPlaceholderVisibility()
+    }
+
+    private func updateInputPlaceholderVisibility() {
+        let hasInput = !textView.string.isEmpty || textView.hasMarkedText()
+        inputPlaceholderLabel.isHidden = !(mode == .translate && !hasInput)
     }
 
     private func showTransientStatus(_ text: String, isError: Bool = false) {

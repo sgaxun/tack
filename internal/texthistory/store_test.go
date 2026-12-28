@@ -1,6 +1,7 @@
 package texthistory
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -261,5 +262,156 @@ func TestUpgradeOCRToTranslate(t *testing.T) {
 	}
 	if reloaded[0].Kind != "ocr_translate" || reloaded[0].Results[0].Text != "你好世界" {
 		t.Fatalf("persisted upgrade mismatch: %+v", reloaded[0])
+	}
+}
+
+func TestRecordOCRDedupAndEmpty(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "text_history.json")
+
+	// Whitespace-only is ignored.
+	empty, err := RecordOCR(path, "  \n\t ", "  ")
+	if err != nil {
+		t.Fatalf("RecordOCR empty returned error: %v", err)
+	}
+	if empty.ID != "" {
+		t.Fatalf("expected empty Entry for whitespace-only OCR, got %+v", empty)
+	}
+
+	first, err := RecordOCR(path, "  First OCR  ", "First\nOCR")
+	if err != nil {
+		t.Fatalf("RecordOCR 1 failed: %v", err)
+	}
+	if first.Kind != "ocr" || first.SourceText != "First OCR" || first.RawText != "First\nOCR" || first.CreatedAt < millisThreshold {
+		t.Fatalf("unexpected first OCR entry: %+v", first)
+	}
+
+	// Consecutive identical sourceText deduplicates, preserving ID.
+	deduped, err := RecordOCR(path, "First OCR", "")
+	if err != nil {
+		t.Fatalf("RecordOCR dedup failed: %v", err)
+	}
+	if deduped.ID != first.ID || deduped.RawText != "First OCR" {
+		t.Fatalf("expected deduped ID %q and fallback rawText, got %+v", first.ID, deduped)
+	}
+
+	second, err := RecordOCR(path, "Second OCR", "Second OCR")
+	if err != nil {
+		t.Fatalf("RecordOCR 2 failed: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Fatal("expected distinct ID for different OCR text")
+	}
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(loaded) != 2 || loaded[0].ID != second.ID || loaded[1].ID != first.ID {
+		t.Fatalf("unexpected loaded entries after RecordOCR: %+v", loaded)
+	}
+}
+
+func TestJournalReplayAndCompaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "text_history.json")
+	jPath := journalPath(path)
+
+	// Record 10 entries -> should live in journal, not compacted yet.
+	var firstID string
+	for i := 0; i < 10; i++ {
+		ent, err := RecordOCR(path, fmt.Sprintf("ocr-%d", i), "")
+		if err != nil {
+			t.Fatalf("RecordOCR %d failed: %v", i, err)
+		}
+		if i == 0 {
+			firstID = ent.ID
+		}
+	}
+	if _, err := os.Stat(jPath); err != nil {
+		t.Fatalf("expected journal file to exist before compaction: %v", err)
+	}
+
+	// Mutate via UpgradeOCRToTranslate, UpsertResult, ToggleStar.
+	if _, ok, err := UpgradeOCRToTranslate(path, firstID, "en", "zh-Hans", nil); err != nil || !ok {
+		t.Fatalf("UpgradeOCRToTranslate failed: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := UpsertResult(path, firstID, ResultItem{ServiceID: "apple", Text: "译文"}); err != nil || !ok {
+		t.Fatalf("UpsertResult failed: ok=%v err=%v", ok, err)
+	}
+	if _, err := ToggleStar(path, firstID); err != nil {
+		t.Fatalf("ToggleStar failed: %v", err)
+	}
+
+	// Append a corrupt trailing line to simulate mid-write crash, then clear in-memory cache to force disk replay.
+	f, err := os.OpenFile(jPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open journal failed: %v", err)
+	}
+	_, _ = f.WriteString(`{"op":"prepend","entry":{"id":"truncated`)
+	_ = f.Close()
+
+	storeMu.Lock()
+	delete(storeCache, filepath.Clean(path))
+	storeMu.Unlock()
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load replay failed: %v", err)
+	}
+	if len(loaded) != 10 {
+		t.Fatalf("expected 10 entries after replay, got %d", len(loaded))
+	}
+	last := loaded[9]
+	if last.ID != firstID || last.Kind != "ocr_translate" || !last.Starred || len(last.Results) != 1 || last.Results[0].Text != "译文" {
+		t.Fatalf("unexpected replayed entry: %+v", last)
+	}
+
+	// Push total journal ops to exactly 50 (13 existing + 37 more) to trigger automatic compaction.
+	for i := 10; i < 47; i++ {
+		if _, err := RecordOCR(path, fmt.Sprintf("ocr-%d", i), ""); err != nil {
+			t.Fatalf("RecordOCR %d failed: %v", i, err)
+		}
+	}
+	if _, err := os.Stat(jPath); !os.IsNotExist(err) {
+		t.Fatalf("expected journal file to be removed after compaction, got err=%v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected main file to exist after compaction: %v", err)
+	}
+}
+
+func TestTimestampNormalization(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "text_history.json")
+	// Write a legacy seconds-based entry directly to disk.
+	legacyJSON := `[{"id":"legacy","createdAt":1700000000,"kind":"ocr","starred":false,"sourceText":"hi","rawText":"hi","sourceLang":"","targetLang":"","results":[]}]`
+	if err := os.WriteFile(path, []byte(legacyJSON), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(got) != 1 || got[0].CreatedAt != 1700000000000 {
+		t.Fatalf("expected normalized ms timestamp 1700000000000, got %+v", got)
+	}
+}
+
+func BenchmarkHistoryRecord1000(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		path := filepath.Join(b.TempDir(), "text_history.json")
+		b.StartTimer()
+		for j := 0; j < 1000; j++ {
+			if _, err := RecordTranslation(path, Entry{
+				SourceText: fmt.Sprintf("source-%d", j),
+				SourceLang: "en",
+				TargetLang: "zh-Hans",
+				Results: []ResultItem{
+					{ServiceID: "apple", ServiceName: "系统翻译", Text: "译文"},
+				},
+			}); err != nil {
+				b.Fatalf("RecordTranslation failed: %v", err)
+			}
+		}
 	}
 }

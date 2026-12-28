@@ -79,9 +79,20 @@ func DetectSourceLang(text string) string {
 // family, it automatically flips to secondaryTarget (if target matches defaultTarget) or
 // back to defaultTarget (otherwise).
 func ResolveTargetLang(text, sourceLang, targetLang, defaultTarget, secondaryTarget string) (resolvedSource, resolvedTarget string) {
+	return ResolveTargetLangWithDetector(text, sourceLang, targetLang, defaultTarget, secondaryTarget, nil)
+}
+
+// ResolveTargetLangWithDetector resolves automatic source and target languages using
+// detectFn when provided (falling back to DetectSourceLang if detectFn is nil or returns "").
+func ResolveTargetLangWithDetector(text, sourceLang, targetLang, defaultTarget, secondaryTarget string, detectFn func(string) string) (resolvedSource, resolvedTarget string) {
 	autoSource := sourceLang == "" || sourceLang == "auto"
 	if autoSource {
-		resolvedSource = DetectSourceLang(text)
+		if detectFn != nil {
+			resolvedSource = detectFn(text)
+		}
+		if resolvedSource == "" {
+			resolvedSource = DetectSourceLang(text)
+		}
 	} else {
 		resolvedSource = sourceLang
 	}
@@ -224,6 +235,7 @@ type Request struct {
 	TargetLang      string `json:"target_lang"`
 	DefaultTarget   string `json:"default_target"`
 	SecondaryTarget string `json:"secondary_target"`
+	BypassCache     bool   `json:"bypass_cache,omitempty"`
 }
 
 // SectionUpdate represents a live streaming or completed UI section for a single service.

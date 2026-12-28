@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -671,5 +672,227 @@ func TestTranslateAllStrategiesAndTranslateSingle(t *testing.T) {
 	last := singleUpdates[len(singleUpdates)-1]
 	if last.IsStreaming || last.Idle || last.Collapsed || last.Body != "Single译文" {
 		t.Fatalf("unexpected final TranslateSingle update: %+v", last)
+	}
+}
+
+func TestTranslationCacheLRUAndTTL(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	cache := NewTranslationCache(2, 30*time.Minute)
+	cache.now = func() time.Time { return now }
+
+	k1 := CacheKey{ServiceID: "s1", NormalizedText: "a"}
+	k2 := CacheKey{ServiceID: "s1", NormalizedText: "b"}
+	k3 := CacheKey{ServiceID: "s1", NormalizedText: "c"}
+
+	cache.Set(k1, "1")
+	cache.Set(k2, "2")
+	// Access k1 so k2 becomes LRU.
+	if v, ok := cache.Get(k1); !ok || v != "1" {
+		t.Fatalf("expected hit for k1, got (%q, %v)", v, ok)
+	}
+	// Inserting k3 should evict k2.
+	cache.Set(k3, "3")
+	if _, ok := cache.Get(k2); ok {
+		t.Fatal("expected k2 to be evicted")
+	}
+	if v, ok := cache.Get(k1); !ok || v != "1" {
+		t.Fatalf("expected k1 still present, got (%q, %v)", v, ok)
+	}
+
+	// Advance past TTL -> k1 expires.
+	now = now.Add(31 * time.Minute)
+	if _, ok := cache.Get(k1); ok {
+		t.Fatal("expected k1 to expire after TTL")
+	}
+}
+
+func TestManagerCacheHitMissBypassAndSingleflight(t *testing.T) {
+	var calls atomic.Int32
+	gate := make(chan struct{})
+
+	mgr := &Manager{
+		Apple: &mockAppleTranslator{
+			available: true,
+			fn: func(ctx context.Context, text, src, tgt string) (string, error) {
+				calls.Add(1)
+				<-gate
+				return "译文:" + text, nil
+			},
+		},
+	}
+	svc := ServiceConfig{ID: "apple", Name: "Apple", Kind: KindApple, Enabled: true}
+
+	// Launch 5 concurrent identical requests -> singleflight should coalesce into 1 backend call.
+	var wg sync.WaitGroup
+	results := make([]Result, 5)
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = mgr.TranslateSingle(context.Background(), svc, Request{Text: "  hello  "}, nil)
+		}(i)
+	}
+	time.Sleep(15 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 backend call via singleflight, got %d", got)
+	}
+	for i, r := range results {
+		if r.IsError || r.Text != "译文:  hello  " {
+			t.Fatalf("unexpected result[%d]: %+v", i, r)
+		}
+	}
+
+	// Subsequent identical request (even with different surrounding whitespace) hits cache.
+	res2 := mgr.TranslateSingle(context.Background(), svc, Request{Text: "hello"}, nil)
+	if res2.IsError || res2.Text != "译文:  hello  " {
+		t.Fatalf("expected cache hit, got %+v", res2)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected cache hit without backend call, got calls=%d", got)
+	}
+
+	// BypassCache=true forces a fresh backend call.
+	res3 := mgr.TranslateSingle(context.Background(), svc, Request{Text: "hello", BypassCache: true}, nil)
+	if res3.IsError || res3.Text != "译文:hello" {
+		t.Fatalf("unexpected bypass result: %+v", res3)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected 2 backend calls after BypassCache, got %d", got)
+	}
+}
+
+func TestManagerDetectLangHook(t *testing.T) {
+	var seenSrc, seenTgt string
+	mgr := &Manager{
+		DetectLang: func(text string) string {
+			return "fr"
+		},
+		Apple: &mockAppleTranslator{
+			available: true,
+			fn: func(ctx context.Context, text, src, tgt string) (string, error) {
+				seenSrc = src
+				seenTgt = tgt
+				return "ok", nil
+			},
+		},
+	}
+	svc := ServiceConfig{ID: "apple", Name: "Apple", Kind: KindApple, Enabled: true}
+	res := mgr.TranslateSingle(context.Background(), svc, Request{
+		Text:       "hello", // heuristic would say "en", hook overrides to "fr"
+		SourceLang: "auto",
+		TargetLang: "zh-Hans",
+	}, nil)
+	if res.IsError || seenSrc != "fr" || seenTgt != "zh-Hans" {
+		t.Fatalf("expected DetectLang hook to resolve (fr, zh-Hans), got (%q, %q), res=%+v", seenSrc, seenTgt, res)
+	}
+
+	// Explicit SourceLang should not invoke DetectLang.
+	res2 := mgr.TranslateSingle(context.Background(), svc, Request{
+		Text:       "hello",
+		SourceLang: "de",
+		TargetLang: "en",
+	}, nil)
+	if res2.IsError || seenSrc != "de" || seenTgt != "en" {
+		t.Fatalf("expected explicit (de, en), got (%q, %q)", seenSrc, seenTgt)
+	}
+}
+
+func TestStreamingCoalescingAndTemperature(t *testing.T) {
+	var gotTemp *float64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req openAIChatRequest
+		_ = json.Unmarshal(body, &req)
+		gotTemp = req.Temperature
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		for i := 0; i < 100; i++ {
+			_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+			if flusher != nil && i%20 == 0 {
+				flusher.Flush()
+			}
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	mgr := &Manager{Client: srv.Client()}
+	svc := ServiceConfig{
+		ID:      "openai",
+		Name:    "OpenAI",
+		Kind:    KindOpenAI,
+		Enabled: true,
+		Mode:    ModeTranslate,
+		BaseURL: srv.URL,
+		Model:   "gpt-4.1-mini",
+	}
+
+	var updateCount atomic.Int32
+	var lastSnap []SectionUpdate
+	results := mgr.TranslateAll(context.Background(), []ServiceConfig{svc}, Request{Text: "hello"}, func(u []SectionUpdate) {
+		updateCount.Add(1)
+		lastSnap = u
+	})
+
+	if len(results) != 1 || results[0].IsError || len(results[0].Text) != 100 {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+	if gotTemp == nil || *gotTemp != 0.0 {
+		t.Fatalf("expected temperature 0.0 for ModeTranslate, got %v", gotTemp)
+	}
+	// With 100 rapid deltas and 20ms coalescing, updateCount should be far less than 100.
+	if c := updateCount.Load(); c >= 30 {
+		t.Fatalf("expected coalesced updates < 30 for 100 rapid tokens, got %d", c)
+	}
+	if len(lastSnap) != 1 || lastSnap[0].IsStreaming || len(lastSnap[0].Body) != 100 {
+		t.Fatalf("unexpected final snapshot: %+v", lastSnap)
+	}
+
+	// Verify NewOptimizedHTTPClient settings.
+	optClient := NewOptimizedHTTPClient()
+	if optClient.Timeout != 0 {
+		t.Fatalf("expected Timeout == 0 on optimized client, got %v", optClient.Timeout)
+	}
+	tr, ok := optClient.Transport.(*http.Transport)
+	if !ok || !tr.ForceAttemptHTTP2 || tr.MaxIdleConns != 32 || tr.MaxIdleConnsPerHost != 8 {
+		t.Fatalf("unexpected transport config: %+v", optClient.Transport)
+	}
+}
+
+func BenchmarkTranslateAllStreaming(b *testing.B) {
+	// Pre-build 500 SSE token lines.
+	var ssePayload strings.Builder
+	for i := 0; i < 500; i++ {
+		ssePayload.WriteString("data: {\"choices\":[{\"delta\":{\"content\":\"tok\"}}]}\n\n")
+	}
+	ssePayload.WriteString("data: [DONE]\n\n")
+	payloadBytes := []byte(ssePayload.String())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write(payloadBytes)
+	}))
+	defer srv.Close()
+
+	services := []ServiceConfig{
+		{ID: "svc1", Name: "S1", Kind: KindOpenAI, Enabled: true, Mode: ModeTranslate, BaseURL: srv.URL, Model: "m1"},
+		{ID: "svc2", Name: "S2", Kind: KindOpenAI, Enabled: true, Mode: ModeTranslate, BaseURL: srv.URL, Model: "m2"},
+		{ID: "svc3", Name: "S3", Kind: KindOpenAI, Enabled: true, Mode: ModeTranslate, BaseURL: srv.URL, Model: "m3"},
+	}
+
+	mgr := &Manager{Client: srv.Client()}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res := mgr.TranslateAll(context.Background(), services, Request{
+			Text:        "benchmark",
+			BypassCache: true,
+		}, func(u []SectionUpdate) {})
+		if len(res) != 3 {
+			b.Fatalf("expected 3 results, got %d", len(res))
+		}
 	}
 }

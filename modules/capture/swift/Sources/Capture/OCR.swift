@@ -21,20 +21,25 @@ struct OCRRecognitionResult: Equatable, Sendable {
 }
 
 enum OCR {
+    static let supportedRecognitionLanguages = [
+        "zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR", "fr-FR", "de-DE", "es-ES", "ru-RU"
+    ]
+
     static func recognize(_ image: CGImage) throws -> [String] {
         let res = try recognizeStructured(image)
         return res.isEmpty ? [] : [res.paragraphText]
     }
 
-    static func recognizeStructured(_ image: CGImage) throws -> OCRRecognitionResult {
-        try OCRWorkerClient.shared.recognize(image)
+    static func recognizeStructured(_ image: CGImage, bypassCache: Bool = false) throws -> OCRRecognitionResult {
+        try OCRWorkerClient.shared.recognize(image, bypassCache: bypassCache)
     }
 
     static func recognizeInProcess(_ image: CGImage) throws -> OCRRecognitionResult {
         let targetImage = upscaleIfNeeded(image)
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        request.recognitionLanguages = supportedRecognitionLanguages
+        // Keep false: enabling language auto-detection causes a ~28s cold stall on macOS.
         request.automaticallyDetectsLanguage = false
         request.usesLanguageCorrection = true
         try VNImageRequestHandler(cgImage: targetImage).perform([request])

@@ -146,6 +146,172 @@ final class OCRTests: XCTestCase {
         XCTAssertTrue(result.paragraphText.contains("Hello"), "Expected 'Hello' in \(result.paragraphText)")
     }
 
+    func testSHMFramingAndZeroCopyRoundtrip() throws {
+        let source = try renderTextImage(
+            text: "SHM Zero Copy",
+            size: CGSize(width: 320, height: 120),
+            fontSize: 28
+        )
+
+        let writer = OCRSharedMemoryWriter()
+        let reader = OCRSharedMemoryReader()
+        defer {
+            reader.unmap()
+            writer.close()
+        }
+
+        let shm = try XCTUnwrap(OCRWorkerProtocol.drawBGRA(source, into: writer))
+        XCTAssertEqual(shm.width, 320)
+        XCTAssertEqual(shm.height, 120)
+        XCTAssertGreaterThanOrEqual(shm.bytesPerRow, 320 * 4)
+        XCTAssertEqual(shm.dataLen, shm.bytesPerRow * 120)
+
+        let header = OCRWorkerRequestHeader(
+            mode: .shmBGRA,
+            width: UInt32(shm.width),
+            height: UInt32(shm.height),
+            bytesPerRow: UInt32(shm.bytesPerRow),
+            shmName: shm.name,
+            dataLen: UInt32(shm.dataLen)
+        )
+        let encoded = try XCTUnwrap(header.encode())
+
+        let pipe = Pipe()
+        XCTAssertTrue(OCRWorkerFraming.writeFrame(encoded, to: pipe.fileHandleForWriting.fileDescriptor))
+        try pipe.fileHandleForWriting.close()
+
+        guard case .frame(let frameData) = OCRWorkerFraming.readFrame(from: pipe.fileHandleForReading.fileDescriptor, timeoutMs: 2_000) else {
+            return XCTFail("Expected SHM frame")
+        }
+
+        let decodedHeader = try XCTUnwrap(OCRWorkerRequestHeader.decode(from: frameData))
+        XCTAssertEqual(decodedHeader.header, header)
+
+        let reconstructed = try XCTUnwrap(OCRWorkerProtocol.decodeImage(from: frameData, shmReader: reader))
+        XCTAssertEqual(reconstructed.width, 320)
+        XCTAssertEqual(reconstructed.height, 120)
+
+        let ocr = try OCR.recognizeInProcess(reconstructed)
+        XCTAssertTrue(ocr.paragraphText.contains("SHM"), "Expected 'SHM' in \(ocr.paragraphText)")
+
+        // Verify PNG fallback framing also decodes cleanly.
+        let pngData = try XCTUnwrap(OCRWorkerProtocol.encodePNG(source))
+        let pngHeader = OCRWorkerRequestHeader(
+            mode: .pngFallback,
+            width: UInt32(source.width),
+            height: UInt32(source.height),
+            bytesPerRow: 0,
+            shmName: "",
+            dataLen: UInt32(pngData.count)
+        )
+        let pngFrame = try XCTUnwrap(pngHeader.encode(pngPayload: pngData))
+        let decodedPNG = try XCTUnwrap(OCRWorkerProtocol.decodeImage(from: pngFrame, shmReader: reader))
+        XCTAssertEqual(decodedPNG.width, 320)
+        XCTAssertEqual(decodedPNG.height, 120)
+    }
+
+    func testOCRLRUCacheHitAndBypassCache() throws {
+        OCRWorkerClient.shared.cache.clear()
+        defer { OCRWorkerClient.shared.cache.clear() }
+
+        let image = try renderTextImage(
+            text: "Cache Test 42",
+            size: CGSize(width: 360, height: 120),
+            fontSize: 28
+        )
+
+        let first = try OCR.recognizeStructured(image)
+        XCTAssertEqual(OCRWorkerClient.shared.cache.count, 1)
+        XCTAssertEqual(OCRWorkerClient.shared.cache.hitCount, 0)
+
+        let second = try OCR.recognizeStructured(image)
+        XCTAssertEqual(second, first)
+        XCTAssertEqual(OCRWorkerClient.shared.cache.hitCount, 1)
+
+        let bypassed = try OCR.recognizeStructured(image, bypassCache: true)
+        XCTAssertEqual(bypassed, first)
+        XCTAssertEqual(OCRWorkerClient.shared.cache.hitCount, 1)
+
+        // Verify 32-entry LRU eviction.
+        let lru = OCRLRUCache(capacity: 32)
+        for i in 0..<35 {
+            let key = OCRLRUCache.Key(width: 100, height: 100, contentHash: UInt64(i))
+            lru.put(key, value: first)
+        }
+        XCTAssertEqual(lru.count, 32)
+        XCTAssertNil(lru.get(OCRLRUCache.Key(width: 100, height: 100, contentHash: 0)))
+        XCTAssertNotNil(lru.get(OCRLRUCache.Key(width: 100, height: 100, contentHash: 34)))
+    }
+
+    func testMultiLanguageOCRConfigurationAndRecognition() throws {
+        XCTAssertEqual(
+            OCR.supportedRecognitionLanguages,
+            ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR", "fr-FR", "de-DE", "es-ES", "ru-RU"]
+        )
+
+        let image = try renderTextImage(
+            text: "Tack こんにちは Bonjour",
+            size: CGSize(width: 640, height: 140),
+            fontSize: 30
+        )
+        let result = try OCR.recognizeStructured(image, bypassCache: true)
+        XCTAssertFalse(result.isEmpty)
+        XCTAssertTrue(result.paragraphText.contains("Tack"), "Expected 'Tack' in \(result.paragraphText)")
+    }
+
+    func testZeroRegexJoinLinesTrimming() {
+        XCTAssertEqual(
+            OCRParagraphProcessor.joinLines("Hello   \t\n", "  \t  World"),
+            "Hello World"
+        )
+        XCTAssertEqual(
+            OCRParagraphProcessor.joinLines("   ", "  OnlyRight "),
+            "OnlyRight "
+        )
+        XCTAssertEqual(
+            OCRParagraphProcessor.joinLines("OnlyLeft  ", "   \n"),
+            "OnlyLeft"
+        )
+        XCTAssertEqual(
+            OCRParagraphProcessor.joinLines("中文行尾  ", "  继续拼接"),
+            "中文行尾继续拼接"
+        )
+        XCTAssertEqual(
+            OCRParagraphProcessor.joinLines("inter-\t", " national"),
+            "international"
+        )
+    }
+
+    func testTwoColumnSorting() {
+        // Left column: x in [0.05, 0.40], Right column: x in [0.55, 0.90] (gutter = 0.15 >= 0.06)
+        let lines = [
+            OCRLine(text: "Right 1", minX: 0.55, minY: 0.80, width: 0.35, height: 0.05),
+            OCRLine(text: "Left 1", minX: 0.05, minY: 0.80, width: 0.35, height: 0.05),
+            OCRLine(text: "Right 2", minX: 0.55, minY: 0.70, width: 0.35, height: 0.05),
+            OCRLine(text: "Left 2", minX: 0.05, minY: 0.70, width: 0.35, height: 0.05),
+            OCRLine(text: "Left 3", minX: 0.05, minY: 0.60, width: 0.35, height: 0.05)
+        ]
+
+        let sorted = OCRParagraphProcessor.sortReadingOrder(lines)
+        XCTAssertEqual(sorted.map(\.text), ["Left 1", "Left 2", "Left 3", "Right 1", "Right 2"])
+    }
+
+    func testCodeBlockIndentationPreservedWithoutDoubleBlankLines() {
+        let lines = [
+            OCRLine(text: "func greet(name: String) {", minX: 0.10, minY: 0.80, width: 0.50, height: 0.04),
+            OCRLine(text: "    let msg = \"Hi \" + name", minX: 0.18, minY: 0.75, width: 0.45, height: 0.04),
+            OCRLine(text: "    return msg", minX: 0.18, minY: 0.70, width: 0.30, height: 0.04),
+            OCRLine(text: "}", minX: 0.10, minY: 0.65, width: 0.05, height: 0.04)
+        ]
+
+        let formatted = OCRParagraphProcessor.format(lines)
+        XCTAssertEqual(
+            formatted,
+            "func greet(name: String) {\n    let msg = \"Hi \" + name\n    return msg\n}"
+        )
+        XCTAssertFalse(formatted.contains("\n\n"))
+    }
+
     private func renderTextImage(text: String, size: CGSize, fontSize: CGFloat) throws -> CGImage {
         let w = Int(size.width)
         let h = Int(size.height)

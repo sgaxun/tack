@@ -5,21 +5,57 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
+	"time"
 )
+
+const streamCoalesceInterval = 20 * time.Millisecond
+
+var defaultOptimizedClient = NewOptimizedHTTPClient()
+
+// NewOptimizedHTTPClient returns an HTTP/2-capable client tuned for concurrent
+// translation API calls and SSE streaming (with no Client.Timeout; streaming
+// timeouts are controlled via context).
+func NewOptimizedHTTPClient() *http.Client {
+	transport := &http.Transport{
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       120 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+	}
+	return &http.Client{
+		Transport: transport,
+	}
+}
 
 // Manager orchestrates concurrent translation across configured services.
 type Manager struct {
-	Secrets SecretStore
-	Apple   AppleTranslator
-	Client  *http.Client
+	Secrets    SecretStore
+	Apple      AppleTranslator
+	Client     *http.Client
+	Cache      *TranslationCache
+	DetectLang func(text string) string
+
+	cacheMu sync.Mutex
 }
 
 func (m *Manager) httpClient() *http.Client {
 	if m.Client != nil {
 		return m.Client
 	}
-	return http.DefaultClient
+	return defaultOptimizedClient
+}
+
+func (m *Manager) getCache() *TranslationCache {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.Cache == nil {
+		m.Cache = NewTranslationCache(DefaultCacheCapacity, DefaultCacheTTL)
+	}
+	return m.Cache
 }
 
 func (m *Manager) getAPIKey(serviceID string) string {
@@ -45,7 +81,7 @@ func ShouldAutoTranslate(svc ServiceConfig) bool {
 	}
 }
 
-func (m *Manager) executeService(
+func (m *Manager) executeServiceBackend(
 	ctx context.Context,
 	svc ServiceConfig,
 	req Request,
@@ -73,16 +109,41 @@ func (m *Manager) executeService(
 	}
 }
 
+func (m *Manager) executeService(
+	ctx context.Context,
+	svc ServiceConfig,
+	req Request,
+	resolvedSource, resolvedTarget string,
+	onDelta func(string),
+) (string, error) {
+	cache := m.getCache()
+	key := BuildCacheKey(svc, resolvedSource, resolvedTarget, req.Text)
+
+	if req.BypassCache {
+		out, err := m.executeServiceBackend(ctx, svc, req, resolvedSource, resolvedTarget, onDelta)
+		if err == nil {
+			cache.Set(key, out)
+		}
+		return out, err
+	}
+
+	out, _, err := cache.Do(key, func() (string, error) {
+		return m.executeServiceBackend(ctx, svc, req, resolvedSource, resolvedTarget, onDelta)
+	})
+	return out, err
+}
+
 // TranslateAll runs all auto-translating active services concurrently, emits idle sections
 // for collapsed/pinned-to-bar services without firing requests, streams updates to onUpdate
 // in deterministic service order, and returns the final ordered results for executed services.
 func (m *Manager) TranslateAll(ctx context.Context, services []ServiceConfig, req Request, onUpdate func([]SectionUpdate)) []Result {
-	resolvedSource, resolvedTarget := ResolveTargetLang(
+	resolvedSource, resolvedTarget := ResolveTargetLangWithDetector(
 		req.Text,
 		req.SourceLang,
 		req.TargetLang,
 		req.DefaultTarget,
 		req.SecondaryTarget,
+		m.DetectLang,
 	)
 
 	var active []ServiceConfig
@@ -122,6 +183,8 @@ func (m *Manager) TranslateAll(ctx context.Context, services []ServiceConfig, re
 	}
 
 	sections := make([]SectionUpdate, len(active))
+	builders := make([]strings.Builder, len(active))
+	hasFirstDelta := make([]bool, len(active))
 	autoFlags := make([]bool, len(active))
 	for i, svc := range active {
 		strat := svc.EffectiveStrategy()
@@ -137,31 +200,50 @@ func (m *Manager) TranslateAll(ctx context.Context, services []ServiceConfig, re
 		}
 	}
 
-	var mu sync.Mutex
-	var notifyMu sync.Mutex
+	var (
+		mu       sync.Mutex
+		notifyMu sync.Mutex
+		dirty    bool
+		closed   bool
+		timer    *time.Timer
+	)
 
-	emit := func(updateFn func()) {
+	flush := func() {
+		if onUpdate == nil {
+			return
+		}
 		notifyMu.Lock()
 		defer notifyMu.Unlock()
 
 		mu.Lock()
-		if updateFn != nil {
-			updateFn()
+		if closed || !dirty {
+			mu.Unlock()
+			return
 		}
-		var snap []SectionUpdate
-		if onUpdate != nil {
-			snap = make([]SectionUpdate, len(sections))
-			copy(snap, sections)
+		dirty = false
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+		}
+		snap := make([]SectionUpdate, len(sections))
+		for i := range sections {
+			snap[i] = sections[i]
+			if sections[i].IsStreaming && builders[i].Len() > 0 {
+				snap[i].Body = builders[i].String()
+			}
 		}
 		mu.Unlock()
 
-		if onUpdate != nil {
-			onUpdate(snap)
-		}
+		onUpdate(snap)
 	}
 
 	// Emit initial state immediately.
-	emit(nil)
+	if onUpdate != nil {
+		mu.Lock()
+		dirty = true
+		mu.Unlock()
+		flush()
+	}
 
 	var wg sync.WaitGroup
 	for i, svc := range active {
@@ -172,26 +254,69 @@ func (m *Manager) TranslateAll(ctx context.Context, services []ServiceConfig, re
 		go func(idx int, s ServiceConfig) {
 			defer wg.Done()
 
-			out, err := m.executeService(ctx, s, req, resolvedSource, resolvedTarget, func(delta string) {
-				emit(func() {
-					sections[idx].Body += delta
-				})
-			})
-
-			emit(func() {
-				sections[idx].IsStreaming = false
-				if err != nil {
-					sections[idx].IsError = true
-					sections[idx].Body = err.Error()
-				} else {
-					sections[idx].IsError = false
-					sections[idx].Body = out
+			var deltaFn func(string)
+			if onUpdate != nil {
+				deltaFn = func(delta string) {
+					if delta == "" {
+						return
+					}
+					mu.Lock()
+					builders[idx].WriteString(delta)
+					dirty = true
+					immediate := !hasFirstDelta[idx]
+					if immediate {
+						hasFirstDelta[idx] = true
+						if timer != nil {
+							timer.Stop()
+							timer = nil
+						}
+						mu.Unlock()
+						flush()
+						return
+					}
+					if timer == nil {
+						timer = time.AfterFunc(streamCoalesceInterval, flush)
+					}
+					mu.Unlock()
 				}
-			})
+			}
+
+			out, err := m.executeService(ctx, s, req, resolvedSource, resolvedTarget, deltaFn)
+
+			mu.Lock()
+			sections[idx].IsStreaming = false
+			if err != nil {
+				sections[idx].IsError = true
+				sections[idx].Body = err.Error()
+			} else {
+				sections[idx].IsError = false
+				sections[idx].Body = out
+			}
+			dirty = true
+			if timer != nil {
+				timer.Stop()
+				timer = nil
+			}
+			mu.Unlock()
+
+			flush()
 		}(i, svc)
 	}
 
 	wg.Wait()
+
+	if onUpdate != nil {
+		flush()
+		notifyMu.Lock()
+		mu.Lock()
+		closed = true
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+		}
+		mu.Unlock()
+		notifyMu.Unlock()
+	}
 
 	results := make([]Result, 0, len(sections))
 	for i, sec := range sections {
@@ -211,12 +336,13 @@ func (m *Manager) TranslateAll(ctx context.Context, services []ServiceConfig, re
 // TranslateSingle runs a single service on demand (e.g. expanding an idle card, clicking a
 // pinned-to-bar icon, or retrying), streaming updates via onDelta and returning the final Result.
 func (m *Manager) TranslateSingle(ctx context.Context, svc ServiceConfig, req Request, onDelta func(SectionUpdate)) Result {
-	resolvedSource, resolvedTarget := ResolveTargetLang(
+	resolvedSource, resolvedTarget := ResolveTargetLangWithDetector(
 		req.Text,
 		req.SourceLang,
 		req.TargetLang,
 		req.DefaultTarget,
 		req.SecondaryTarget,
+		m.DetectLang,
 	)
 
 	strat := svc.EffectiveStrategy()
@@ -232,12 +358,20 @@ func (m *Manager) TranslateSingle(ctx context.Context, svc ServiceConfig, req Re
 		onDelta(sec)
 	}
 
-	out, err := m.executeService(ctx, svc, req, resolvedSource, resolvedTarget, func(delta string) {
-		sec.Body += delta
-		if onDelta != nil {
+	var bodyBuilder strings.Builder
+	var deltaFn func(string)
+	if onDelta != nil {
+		deltaFn = func(delta string) {
+			if delta == "" {
+				return
+			}
+			bodyBuilder.WriteString(delta)
+			sec.Body = bodyBuilder.String()
 			onDelta(sec)
 		}
-	})
+	}
+
+	out, err := m.executeService(ctx, svc, req, resolvedSource, resolvedTarget, deltaFn)
 
 	sec.IsStreaming = false
 	if err != nil {

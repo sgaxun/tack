@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"tack/internal/texthistory"
@@ -17,29 +18,68 @@ import (
 	capturemod "tack/modules/capture"
 )
 
+type secretCacheState struct {
+	mu    sync.RWMutex
+	cache map[string]string
+}
+
 type captureSecretStore struct {
-	svc capturemod.Service
+	svc   capturemod.Service
+	state *secretCacheState
+}
+
+func newCaptureSecretStore(svc capturemod.Service) captureSecretStore {
+	return captureSecretStore{
+		svc:   svc,
+		state: &secretCacheState{cache: make(map[string]string)},
+	}
 }
 
 func (s captureSecretStore) Get(key string) (string, error) {
 	if s.svc == nil {
 		return "", fmt.Errorf("capture service unavailable")
 	}
-	return s.svc.KeychainGet(key)
+	if s.state != nil {
+		s.state.mu.RLock()
+		val, ok := s.state.cache[key]
+		s.state.mu.RUnlock()
+		if ok {
+			return val, nil
+		}
+	}
+	val, err := s.svc.KeychainGet(key)
+	if err == nil && s.state != nil {
+		s.state.mu.Lock()
+		s.state.cache[key] = val
+		s.state.mu.Unlock()
+	}
+	return val, err
 }
 
 func (s captureSecretStore) Set(key, val string) error {
 	if s.svc == nil {
 		return fmt.Errorf("capture service unavailable")
 	}
-	return s.svc.KeychainSet(key, val)
+	err := s.svc.KeychainSet(key, val)
+	if err == nil && s.state != nil {
+		s.state.mu.Lock()
+		s.state.cache[key] = val
+		s.state.mu.Unlock()
+	}
+	return err
 }
 
 func (s captureSecretStore) Delete(key string) error {
 	if s.svc == nil {
 		return fmt.Errorf("capture service unavailable")
 	}
-	return s.svc.KeychainDelete(key)
+	err := s.svc.KeychainDelete(key)
+	if err == nil && s.state != nil {
+		s.state.mu.Lock()
+		delete(s.state.cache, key)
+		s.state.mu.Unlock()
+	}
+	return err
 }
 
 type captureAppleTranslator struct {
@@ -76,8 +116,15 @@ func newTranslateSessionID() string {
 	return fmt.Sprintf("tr-%d", time.Now().UnixNano())
 }
 
-func copyToClipboard(text string) {
+func (a *app) copyText(text string) {
 	if text == "" {
+		return
+	}
+	a.mu.Lock()
+	svc := a.captureSvc
+	a.mu.Unlock()
+	if svc != nil {
+		svc.CopyText(text)
 		return
 	}
 	cmd := exec.Command("pbcopy")
@@ -252,7 +299,7 @@ func (a *app) runSelectionTranslate() {
 		sessionID := newTranslateSessionID()
 		a.resetSessionState(sessionID, text, "auto", "auto", "", false)
 		svc.OpenTranslatePanel(sessionID, text, "auto", "auto", false)
-		a.startTranslation(sessionID, "translate", "", text, "auto", "auto")
+		a.startTranslation(sessionID, "translate", "", text, "", "auto", "auto")
 	}()
 }
 
@@ -490,16 +537,42 @@ func (a *app) handleTranslateEvent(ev capturemod.TranslateEvent) {
 		a.handleSetServiceStrategy(ev.ServiceID, translate.ServiceStrategy(ev.Strategy))
 	case "trigger_service":
 		a.handleTriggerService(ev)
+	case "ocr_record":
+		text := strings.TrimSpace(ev.Text)
+		if text == "" {
+			return
+		}
+		go a.recordOCRHistory(text, ev.Strategy)
 	case "translate_request", "ocr_translate":
 		text := strings.TrimSpace(ev.Text)
 		if text == "" {
 			return
 		}
 		kind := "translate"
+		rawText := ""
 		if ev.Kind == "ocr_translate" {
 			kind = "ocr_translate"
+			rawText = strings.TrimSpace(ev.Strategy)
 		}
-		a.startTranslation(ev.SessionID, kind, ev.HistoryID, text, ev.SourceLang, ev.TargetLang)
+		a.startTranslation(ev.SessionID, kind, ev.HistoryID, text, rawText, ev.SourceLang, ev.TargetLang)
+	}
+}
+
+func (a *app) recordOCRHistory(sourceText, rawText string) {
+	entry, err := texthistory.RecordOCR(textHistoryPath(), sourceText, rawText)
+	if err != nil {
+		log.Println("record ocr history:", err)
+		return
+	}
+	a.mu.Lock()
+	svc := a.captureSvc
+	syncFn := a.settingsTextHistorySync
+	a.mu.Unlock()
+	if svc != nil && entry.ID != "" {
+		svc.SetTranslateMeta("", "", "", entry.ID, entry.Starred)
+	}
+	if syncFn != nil {
+		syncFn()
 	}
 }
 
@@ -657,20 +730,25 @@ func (a *app) handleTriggerService(ev capturemod.TranslateEvent) {
 
 	sessionID := ev.SessionID
 	historyID := strings.TrimSpace(ev.HistoryID)
-	if historyID == "" {
-		a.translateMu.Lock()
-		if a.translateSessionID == sessionID {
-			historyID = a.lastTranslateHistoryID
-		}
-		a.translateMu.Unlock()
+	a.translateMu.Lock()
+	if historyID == "" && a.translateSessionID == sessionID {
+		historyID = a.lastTranslateHistoryID
 	}
+	isRetry := false
+	for _, cur := range a.lastTranslateSections {
+		if cur.ID == ev.ServiceID && (cur.IsError || !cur.Idle) {
+			isRetry = true
+			break
+		}
+	}
+	a.translateMu.Unlock()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 
-		resolvedSource, resolvedTarget := translate.ResolveTargetLang(
-			text, ev.SourceLang, ev.TargetLang, cfg.TranslateDefaultTarget, cfg.TranslateSecondaryTarget,
+		resolvedSource, resolvedTarget := translate.ResolveTargetLangWithDetector(
+			text, ev.SourceLang, ev.TargetLang, cfg.TranslateDefaultTarget, cfg.TranslateSecondaryTarget, mgr.DetectLang,
 		)
 		req := translate.Request{
 			Text:            text,
@@ -678,6 +756,7 @@ func (a *app) handleTriggerService(ev capturemod.TranslateEvent) {
 			TargetLang:      resolvedTarget,
 			DefaultTarget:   cfg.TranslateDefaultTarget,
 			SecondaryTarget: cfg.TranslateSecondaryTarget,
+			BypassCache:     isRetry,
 		}
 
 		updateSection := func(u translate.SectionUpdate) {
@@ -734,7 +813,7 @@ func (a *app) handleTriggerService(ev capturemod.TranslateEvent) {
 	}()
 }
 
-func (a *app) startTranslation(sessionID, kind, historyID, text, sourceLang, targetLang string) {
+func (a *app) startTranslation(sessionID, kind, historyID, text, rawText, sourceLang, targetLang string) {
 	a.mu.Lock()
 	svc := a.captureSvc
 	mgr := a.translateMgr
@@ -769,8 +848,8 @@ func (a *app) startTranslation(sessionID, kind, historyID, text, sourceLang, tar
 		services := make([]translate.ServiceConfig, len(cfg.TranslateServices))
 		copy(services, cfg.TranslateServices)
 
-		resolvedSource, resolvedTarget := translate.ResolveTargetLang(
-			text, sourceLang, targetLang, cfg.TranslateDefaultTarget, cfg.TranslateSecondaryTarget,
+		resolvedSource, resolvedTarget := translate.ResolveTargetLangWithDetector(
+			text, sourceLang, targetLang, cfg.TranslateDefaultTarget, cfg.TranslateSecondaryTarget, mgr.DetectLang,
 		)
 
 		a.translateMu.Lock()
@@ -784,7 +863,19 @@ func (a *app) startTranslation(sessionID, kind, historyID, text, sourceLang, tar
 			a.speakText(text, resolvedSource)
 		}
 		if prefs.AutoCopyOCR && kind == "ocr_translate" {
-			go copyToClipboard(text)
+			go a.copyText(text)
+		}
+
+		var dictSection *capturemod.TranslateSection
+		if kind == "translate" && !strings.ContainsAny(text, " \t\n\r") && len([]rune(text)) <= 32 {
+			if def := strings.TrimSpace(svc.LookupDictionary(text)); def != "" {
+				dictSection = &capturemod.TranslateSection{
+					ID:       "system-dictionary",
+					Title:    "系统词典",
+					Body:     def,
+					Strategy: string(translate.StrategyNormal),
+				}
+			}
 		}
 
 		req := translate.Request{
@@ -800,6 +891,9 @@ func (a *app) startTranslation(sessionID, kind, historyID, text, sourceLang, tar
 				return
 			}
 			sections := toCaptureSections(updates)
+			if dictSection != nil {
+				sections = append([]capturemod.TranslateSection{*dictSection}, sections...)
+			}
 			a.setSessionSections(sessionID, sections)
 			svc.UpdateTranslateSections(sessionID, sections)
 		})
@@ -808,10 +902,16 @@ func (a *app) startTranslation(sessionID, kind, historyID, text, sourceLang, tar
 			return
 		}
 
+		if len(results) == 0 && dictSection != nil {
+			sections := []capturemod.TranslateSection{*dictSection}
+			a.setSessionSections(sessionID, sections)
+			svc.UpdateTranslateSections(sessionID, sections)
+		}
+
 		if prefs.AutoCopyResult {
 			for _, r := range results {
 				if !r.IsError && strings.TrimSpace(r.Text) != "" {
-					go copyToClipboard(r.Text)
+					go a.copyText(r.Text)
 					break
 				}
 			}
@@ -831,6 +931,11 @@ func (a *app) startTranslation(sessionID, kind, historyID, text, sourceLang, tar
 			}
 		}
 
+		effectiveRaw := rawText
+		if effectiveRaw == "" {
+			effectiveRaw = text
+		}
+
 		path := textHistoryPath()
 		var savedEntry texthistory.Entry
 		if kind == "ocr_translate" && strings.TrimSpace(historyID) != "" {
@@ -839,7 +944,7 @@ func (a *app) startTranslation(sessionID, kind, historyID, text, sourceLang, tar
 			} else if rec, recErr := texthistory.RecordTranslation(path, texthistory.Entry{
 				Kind:       "ocr_translate",
 				SourceText: text,
-				RawText:    text,
+				RawText:    effectiveRaw,
 				SourceLang: resolvedSource,
 				TargetLang: resolvedTarget,
 				Results:    histResults,
@@ -852,7 +957,7 @@ func (a *app) startTranslation(sessionID, kind, historyID, text, sourceLang, tar
 			if rec, recErr := texthistory.RecordTranslation(path, texthistory.Entry{
 				Kind:       kind,
 				SourceText: text,
-				RawText:    text,
+				RawText:    effectiveRaw,
 				SourceLang: resolvedSource,
 				TargetLang: resolvedTarget,
 				Results:    histResults,

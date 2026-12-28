@@ -18,9 +18,10 @@ const (
 )
 
 type openAIChatRequest struct {
-	Model    string              `json:"model"`
-	Messages []openAIChatMessage `json:"messages"`
-	Stream   bool                `json:"stream"`
+	Model       string              `json:"model"`
+	Messages    []openAIChatMessage `json:"messages"`
+	Stream      bool                `json:"stream"`
+	Temperature *float64            `json:"temperature,omitempty"`
 }
 
 type openAIChatMessage struct {
@@ -130,10 +131,16 @@ func translateOpenAI(
 	}
 
 	endpoint := buildOpenAIURL(svc.BaseURL, svc.APIPath)
+	var temp *float64
+	if svc.Mode == "" || svc.Mode == ModeTranslate {
+		zero := 0.0
+		temp = &zero
+	}
 	reqBody := openAIChatRequest{
-		Model:    svc.Model,
-		Messages: buildOpenAIMessages(svc, text, sourceLang, targetLang),
-		Stream:   true,
+		Model:       svc.Model,
+		Messages:    buildOpenAIMessages(svc, text, sourceLang, targetLang),
+		Stream:      true,
+		Temperature: temp,
 	}
 
 	payload, err := json.Marshal(reqBody)
