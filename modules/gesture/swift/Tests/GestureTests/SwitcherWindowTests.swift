@@ -438,4 +438,185 @@ final class SwitcherWindowTests: XCTestCase {
             )
         )
     }
+
+    func testOtherSpaceCGWindowsFiltersGhostsAndDuplicates() {
+        let usedWin = WindowSwitcherController.CGWinInfo(
+            id: 100, frame: CGRect(x: 0, y: 0, width: 1200, height: 800), name: "Used", isOnscreen: false, alpha: 1.0
+        )
+        let onscreenWin = WindowSwitcherController.CGWinInfo(
+            id: 101, frame: CGRect(x: 0, y: 0, width: 1200, height: 800), name: "Onscreen", isOnscreen: true, alpha: 1.0
+        )
+        let invisibleWin = WindowSwitcherController.CGWinInfo(
+            id: 102, frame: CGRect(x: 0, y: 0, width: 1200, height: 800), name: "AlphaZero", isOnscreen: false, alpha: 0.0
+        )
+        let noSpaceGhost = WindowSwitcherController.CGWinInfo(
+            id: 103, frame: CGRect(x: 0, y: 0, width: 1200, height: 800), name: "NoSpace", isOnscreen: false, alpha: 1.0
+        )
+        let activeSpaceGhost = WindowSwitcherController.CGWinInfo(
+            id: 104, frame: CGRect(x: 0, y: 0, width: 1200, height: 800), name: "ActiveSpaceGhost", isOnscreen: false, alpha: 1.0
+        )
+        let otherDesktopWin = WindowSwitcherController.CGWinInfo(
+            id: 105, frame: CGRect(x: 100, y: 100, width: 1200, height: 800), name: "OtherDesktop", isOnscreen: false, alpha: 1.0
+        )
+        let fullscreenWin = WindowSwitcherController.CGWinInfo(
+            id: 106, frame: CGRect(x: -1800, y: 310, width: 1800, height: 1130), name: "", isOnscreen: false, alpha: 1.0
+        )
+
+        let inactiveMap: [Int: String] = [
+            3: "UUID-A",
+            55: "UUID-B",
+        ]
+        let fullscreenIDs: Set<Int> = [55]
+        let spacesMap: [CGWindowID: [Int]] = [
+            100: [3],
+            101: [3],
+            102: [3],
+            103: [],
+            104: [1],
+            105: [3],
+            106: [55],
+        ]
+
+        let result = WindowSwitcherController.otherSpaceCGWindows(
+            from: [usedWin, onscreenWin, invisibleWin, noSpaceGhost, activeSpaceGhost, otherDesktopWin, fullscreenWin],
+            excluding: [100],
+            inactiveSpaceDisplayUUID: inactiveMap,
+            fullscreenSpaceIDs: fullscreenIDs
+        ) { wid in
+            spacesMap[wid] ?? []
+        }
+
+        XCTAssertEqual(result, [
+            WindowSwitcherController.OtherSpaceCGWindow(cg: otherDesktopWin, displayUUID: "UUID-A", isFullscreen: false),
+            WindowSwitcherController.OtherSpaceCGWindow(cg: fullscreenWin, displayUUID: "UUID-B", isFullscreen: true),
+        ])
+    }
+
+    func testOtherSpaceWindowTitlePriority() {
+        XCTAssertEqual(
+            WindowSwitcherController.otherSpaceWindowTitle(
+                cgName: "  Live Title  ",
+                cachedTitle: "Cached Title",
+                isFullscreen: true,
+                index: 1
+            ),
+            "Live Title"
+        )
+        XCTAssertEqual(
+            WindowSwitcherController.otherSpaceWindowTitle(
+                cgName: "   ",
+                cachedTitle: "  Cached Title  ",
+                isFullscreen: false,
+                index: 2
+            ),
+            "Cached Title"
+        )
+        XCTAssertEqual(
+            WindowSwitcherController.otherSpaceWindowTitle(
+                cgName: "",
+                cachedTitle: nil,
+                isFullscreen: true,
+                index: 1
+            ),
+            "全屏窗口 1"
+        )
+        XCTAssertEqual(
+            WindowSwitcherController.otherSpaceWindowTitle(
+                cgName: "",
+                cachedTitle: "",
+                isFullscreen: false,
+                index: 3
+            ),
+            "窗口 3"
+        )
+    }
+
+    func testFilterIncludesOtherSpaceWindowWithDisplayOverride() {
+        let onA = WindowSwitcherController.ScreenFilterWindow(
+            frame: CGRect(x: 100, y: 100, width: 800, height: 600),
+            isCocoa: false,
+            minimized: false,
+            isOnscreen: true
+        )
+        // Negative offscreen coordinates (-1800, 310), attributed to Display A via overrideScreenIndex = 0
+        let fullscreenOtherSpaceOnA = WindowSwitcherController.ScreenFilterWindow(
+            frame: CGRect(x: -1800, y: 310, width: 1800, height: 1130),
+            isCocoa: false,
+            minimized: false,
+            isOnscreen: false,
+            isOnOtherSpace: true,
+            overrideScreenIndex: 0
+        )
+        // Plain offscreen ghost window should still be excluded
+        let ghost = WindowSwitcherController.ScreenFilterWindow(
+            frame: CGRect(x: 200, y: 200, width: 640, height: 480),
+            isCocoa: false,
+            minimized: false,
+            isOnscreen: false
+        )
+
+        let resA = WindowSwitcherController.filterWindows(
+            [onA, fullscreenOtherSpaceOnA, ghost],
+            appIsHidden: false,
+            targetScreenIndex: 0,
+            screenFramesCocoa: screens,
+            primaryTop: primaryTop
+        )
+        XCTAssertEqual(resA, .init(keptIndices: [0, 1], totalCount: 2, showApp: true))
+        XCTAssertEqual(WindowSwitcherController.windowBadgeText(visibleCount: resA.keptIndices.count, totalCount: resA.totalCount), "2")
+
+        // When attributed to Display B (overrideScreenIndex = 1), Display A shows 1/2
+        let fullscreenOtherSpaceOnB = WindowSwitcherController.ScreenFilterWindow(
+            frame: CGRect(x: -1800, y: 310, width: 1800, height: 1130),
+            isCocoa: false,
+            minimized: false,
+            isOnscreen: false,
+            isOnOtherSpace: true,
+            overrideScreenIndex: 1
+        )
+        let resSplitA = WindowSwitcherController.filterWindows(
+            [onA, fullscreenOtherSpaceOnB, ghost],
+            appIsHidden: false,
+            targetScreenIndex: 0,
+            screenFramesCocoa: screens,
+            primaryTop: primaryTop
+        )
+        XCTAssertEqual(resSplitA, .init(keptIndices: [0], totalCount: 2, showApp: true))
+        XCTAssertEqual(WindowSwitcherController.windowBadgeText(visibleCount: resSplitA.keptIndices.count, totalCount: resSplitA.totalCount), "1/2")
+    }
+
+    func testMissingThumbnailIDsPreservesOrderAndDeduplicates() {
+        let missing = WindowSwitcherController.missingThumbnailIDs(
+            requested: [10, 20, 30, 20, 40],
+            captured: [20, 99]
+        )
+        XCTAssertEqual(missing, [10, 30, 40])
+    }
+
+    func testDownscaleThumbnailPreservesAspectAndSkipsSmallImages() {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        func makeImage(width: Int, height: Int) -> CGImage {
+            let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            return ctx.makeImage()!
+        }
+
+        let small = makeImage(width: 200, height: 120)
+        let keptSmall = WindowSwitcherController.downscaleThumbnail(small, maxWidth: 336, maxHeight: 192)
+        XCTAssertEqual(keptSmall?.width, 200)
+        XCTAssertEqual(keptSmall?.height, 120)
+
+        let large = makeImage(width: 1920, height: 1080)
+        let scaled = WindowSwitcherController.downscaleThumbnail(large, maxWidth: 336, maxHeight: 192)
+        XCTAssertNotNil(scaled)
+        XCTAssertEqual(scaled?.width, 336)
+        XCTAssertEqual(scaled?.height, 189)
+    }
 }
