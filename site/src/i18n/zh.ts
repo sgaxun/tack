@@ -16,7 +16,7 @@ export const zhCopy: SiteCopy = {
     altLangLabel: 'English',
   },
   hero: {
-    eyebrow: 'v0.18.0 · 零拷贝 OCR、系统翻译会话池与 O(1) 历史记录',
+    eyebrow: 'v0.18.1 · 跨空间与全屏窗口切换、离屏缩略图预览',
     title: 'Tack',
     lede: [
       { text: '把十二项高频桌面工具，收进菜单栏的一枚图钉。' },
